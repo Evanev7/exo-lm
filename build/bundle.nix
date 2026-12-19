@@ -50,10 +50,6 @@ stdenvNoCC.mkDerivation {
       --python ${python313.interpreter} --python-platform aarch64-apple-darwin --python-version 3.13 \
       --target "$site" --constraints constraints.txt exo
 
-    # No bytecode in the tarball (it would add about a quarter to every download): the launcher compiles the
-    # bundle's Python once, at the first command after an unpack, with this script (launcher.sh).
-    cp ${./compile-bytecode.py} bundle/${name}/python/compile-bytecode.py
-
     # Console scripts name the build's Python; bin/ holds the bundle's own launcher instead.
     rm -rf "$site/bin"
     mkdir bundle/${name}/bin
