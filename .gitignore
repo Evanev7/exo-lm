@@ -43,3 +43,7 @@ tmp/models
 /.claude
 /.codex
 skills-lock.json
+
+# nix build
+result
+result-*

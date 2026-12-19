@@ -35,7 +35,7 @@ exo-lm = "exo.cli:main"
 dev = ["basedpyright>=1.29.0", "pytest>=8.4.0", "ruff>=0.11.13"]
 
 [build-system]
-requires = ["uv_build>=0.8.9,<0.9.0"]
+requires = ["uv_build>=0.8.9,<0.14.0"]
 build-backend = "uv_build"
 
 [tool.uv]
