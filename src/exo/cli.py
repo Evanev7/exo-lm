@@ -39,19 +39,14 @@ from loguru import logger
 from exo.shared.logging import InterceptLogger, logger_setup
 from exo.shared.types.group import GroupConfig, JacclGroup, RingGroup
 from exo.shared.types.model import (
-    ModelCard,
     ModelConfigError,
+    ModelSpec,
     SamplingDefaults,
     detect_vision,
     layer_count,
     read_config,
     resolve_model,
     weights_size,
-)
-from exo.shared.types.shards import (
-    PipelineShardMetadata,
-    ShardMetadata,
-    TensorShardMetadata,
 )
 
 if TYPE_CHECKING:
@@ -276,29 +271,50 @@ def build_group_config(args: Args) -> GroupConfig | None:
     return None
 
 
-def build_card(args: Args) -> tuple[ModelCard, dict[str, object]]:
+def build_spec(args: Args, world_size: int) -> tuple[ModelSpec, dict[str, object]]:
+    """The model and this rank's part of it, and the model's config.json"""
     model_id, model_path = resolve_model(args.model, args.revision)
     config = read_config(model_path)
-    vision = detect_vision(
-        config,
-        model_path,
-        weights_path=resolve_model(args.vision_weights)[1]
-        if args.vision_weights is not None
-        else None,
-        processor_path=resolve_model(args.vision_processor)[1]
-        if args.vision_processor is not None
-        else None,
-        model_type=args.vision_model_type,
-        image_token_id=args.image_token_id,
-    )
-    card = ModelCard(
+    n_layers = args.n_layers if args.n_layers is not None else layer_count(config)
+
+    if not 0 <= args.rank < world_size:
+        raise UsageError(f"--rank {args.rank} is not one of the {world_size} ranks")
+    start, end = 0, n_layers
+    if world_size > 1 and args.sharding == "pipeline":
+        if args.layers is not None:
+            try:
+                start, end = (int(part) for part in args.layers.split(":"))
+            except ValueError as error:
+                raise UsageError("--layers must be START:END") from error
+            if not 0 <= start < end <= n_layers:
+                raise UsageError(
+                    f"--layers {args.layers} is not a run of the model's {n_layers} layers"
+                )
+        else:
+            start = args.rank * n_layers // world_size
+            end = (args.rank + 1) * n_layers // world_size
+    elif args.layers is not None:
+        raise UsageError("--layers is for pipeline sharding across several ranks")
+
+    spec = ModelSpec(
         model_id=model_id,
         model_path=model_path,
-        n_layers=args.n_layers if args.n_layers is not None else layer_count(config),
+        n_layers=n_layers,
         storage_size=weights_size(model_path),
         context_length=args.context_length,
         trust_remote_code=args.trust_remote_code,
-        vision=vision,
+        vision=detect_vision(
+            config,
+            model_path,
+            weights_path=resolve_model(args.vision_weights)[1]
+            if args.vision_weights is not None
+            else None,
+            processor_path=resolve_model(args.vision_processor)[1]
+            if args.vision_processor is not None
+            else None,
+            model_type=args.vision_model_type,
+            image_token_id=args.image_token_id,
+        ),
         sampling_defaults=SamplingDefaults(
             temperature=args.temperature,
             top_p=args.top_p,
@@ -308,46 +324,13 @@ def build_card(args: Args) -> tuple[ModelCard, dict[str, object]]:
             presence_penalty=args.presence_penalty,
             frequency_penalty=args.frequency_penalty,
         ),
-    )
-    return card, config
-
-
-def build_shard(args: Args, card: ModelCard, world_size: int) -> ShardMetadata:
-    if not 0 <= args.rank < world_size:
-        raise UsageError(f"--rank {args.rank} is not one of the {world_size} ranks")
-    n_layers = card.n_layers
-    if world_size == 1 or args.sharding == "tensor":
-        if args.layers is not None:
-            raise UsageError("--layers is for pipeline sharding across several ranks")
-        shard_type = PipelineShardMetadata if world_size == 1 else TensorShardMetadata
-        return shard_type(
-            model_card=card,
-            device_rank=args.rank,
-            world_size=world_size,
-            start_layer=0,
-            end_layer=n_layers,
-            n_layers=n_layers,
-        )
-    if args.layers is not None:
-        try:
-            start, end = (int(part) for part in args.layers.split(":"))
-        except ValueError as error:
-            raise UsageError("--layers must be START:END") from error
-        if not 0 <= start < end <= n_layers:
-            raise UsageError(
-                f"--layers {args.layers} is not a run of the model's {n_layers} layers"
-            )
-    else:
-        start = args.rank * n_layers // world_size
-        end = (args.rank + 1) * n_layers // world_size
-    return PipelineShardMetadata(
-        model_card=card,
         device_rank=args.rank,
         world_size=world_size,
+        sharding=args.sharding if world_size > 1 else "pipeline",
         start_layer=start,
         end_layer=end,
-        n_layers=n_layers,
     )
+    return spec, config
 
 
 def serve_api(app: "FastAPI", args: Args, streams: "Streams") -> None:
@@ -395,11 +378,10 @@ def _exit(status: int) -> NoReturn:
 
 
 def run(args: Args) -> NoReturn:
-    card, config = build_card(args)
     group_config = build_group_config(args)
     world_size = 1 if group_config is None else group_config.world_size
-    shard = build_shard(args, card, world_size)
-    served_names = args.served_model_name or [str(card.model_id)]
+    spec, config = build_spec(args, world_size)
+    served_names = args.served_model_name or [str(spec.model_id)]
 
     # Ctrl-C ends the process even while the model's thread is inside MLX
     signal.signal(signal.SIGINT, signal.SIG_DFL)
@@ -428,8 +410,8 @@ def run(args: Args) -> NoReturn:
     from exo.shared.types.common import CommandId
 
     logger.info(
-        f"{card.model_id} from {card.model_path}: rank {args.rank} of {world_size}, "
-        f"layers {shard.start_layer}:{shard.end_layer} of {card.n_layers}"
+        f"{spec.model_id} from {spec.model_path}: rank {args.rank} of {world_size}, "
+        f"layers {spec.start_layer}:{spec.end_layer} of {spec.n_layers}"
         + (f", {args.sharding} sharding" if world_size > 1 else "")
         + f", fast synch {'on' if fast_synch else 'off'}"
     )
@@ -474,7 +456,7 @@ def run(args: Args) -> NoReturn:
 
     try:
         engine = load_engine(
-            shard,
+            spec,
             group,
             mailbox,
             emit=emit,
@@ -485,7 +467,7 @@ def run(args: Args) -> NoReturn:
         if streams is not None:
             app = create_app(
                 streams,
-                card,
+                spec,
                 served_names,
                 context_length=engine.context_length,
                 vision=engine.vision_processor is not None,

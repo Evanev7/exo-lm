@@ -69,7 +69,7 @@ from exo.api.types.ollama_api import (
 from exo.api.types.openai_responses import ResponsesRequest
 from exo.shared.types.chunks import PrefillProgressChunk, TokenChunk, ToolCallChunk
 from exo.shared.types.common import CommandId
-from exo.shared.types.model import ModelCard
+from exo.shared.types.model import ModelSpec
 from exo.shared.types.text_generation import TextGenerationTaskParams
 
 _STREAM_HEADERS = {
@@ -81,13 +81,13 @@ _STREAM_HEADERS = {
 
 def create_app(
     streams: Streams,
-    card: ModelCard,
+    spec: ModelSpec,
     served_names: list[str],
     *,
     context_length: int,
     vision: bool,
 ) -> FastAPI:
-    """The API for the model `card`, which requests name by any of `served_names`. `vision`
+    """The API for the model `spec`, which requests name by any of `served_names`. `vision`
     is whether the model's vision tower loaded."""
     app = FastAPI(title="exo")
     app.add_middleware(
@@ -124,8 +124,8 @@ def create_app(
             )
         return streams.start(
             task_params.model_copy(
-                update={"model": card.model_id}
-            ).with_sampling_defaults(card.sampling_defaults)
+                update={"model": spec.model_id}
+            ).with_sampling_defaults(spec.sampling_defaults)
         )
 
     def sse(body: AsyncGenerator[str]) -> StreamingResponse:
@@ -161,10 +161,10 @@ def create_app(
             data=[
                 ModelListModel(
                     id=served_name,
-                    hugging_face_id=card.model_id,
-                    name=card.model_id.short(),
+                    hugging_face_id=spec.model_id,
+                    name=spec.model_id.short(),
                     context_length=context_length,
-                    storage_size_megabytes=round(card.storage_size / 1024**2),
+                    storage_size_megabytes=round(spec.storage_size / 1024**2),
                     capabilities=["text", *(["vision"] if vision else [])],
                 )
                 for served_name in served_names
@@ -313,7 +313,7 @@ def create_app(
                     name=served_name,
                     model=served_name,
                     modified_at=now,
-                    size=card.storage_size,
+                    size=spec.storage_size,
                     digest="sha256:000000000000",
                     details=OllamaModelDetails(),
                 )
@@ -339,12 +339,12 @@ def create_app(
             capabilities.append("vision")
         model_info: dict[str, Any] = {
             "general.architecture": "unknown",
-            "general.basename": str(card.model_id),
+            "general.basename": str(spec.model_id),
         }
         if context_length > 0:
             model_info["unknown.context_length"] = context_length
         return OllamaShowResponse(
-            modelfile=f"FROM {card.model_id}",
+            modelfile=f"FROM {spec.model_id}",
             template="{{ .Prompt }}",
             details=OllamaModelDetails(),
             model_info=model_info,

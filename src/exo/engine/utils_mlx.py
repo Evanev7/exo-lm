@@ -57,23 +57,9 @@ from exo.engine.auto_parallel import (
 )
 from exo.engine.sharding.pipeline import get_inner_model, get_layers
 from exo.engine.types import Model
+from exo.shared.types.model import ModelSpec
 from exo.shared.types.runner_response import ModelLoadingResponse
-from exo.shared.types.shards import (
-    PipelineShardMetadata,
-    ShardMetadata,
-    TensorShardMetadata,
-)
 from exo.shared.types.text_generation import ChatTemplateValue, TextGenerationTaskParams
-
-
-def get_weights_size(model_shard_meta: ShardMetadata) -> int:
-    """Bytes of weights this rank holds"""
-    share = (
-        model_shard_meta.end_layer - model_shard_meta.start_layer
-    ) / model_shard_meta.n_layers
-    if not isinstance(model_shard_meta, PipelineShardMetadata):
-        share /= model_shard_meta.world_size
-    return round(share * model_shard_meta.model_card.storage_size)
 
 
 class MissingWeightsError(ValueError):
@@ -128,16 +114,15 @@ def load_model_checked(model_path: Path) -> nn.Module:
 
 
 def load_mlx_items(
-    shard: ShardMetadata,
+    spec: ModelSpec,
     group: mx.distributed.Group | None,
 ) -> Generator[
     ModelLoadingResponse, None, tuple[Model, TokenizerWrapper, "VisionProcessor | None"]
 ]:
     """Load this rank's part of the model, its tokenizer and its vision tower, reporting
     progress layer by layer."""
-    card = shard.model_card
-    model_path = card.model_path
-    set_wired_limit_for_model(get_weights_size(shard))
+    model_path = spec.model_path
+    set_wired_limit_for_model(spec.weights_bytes)
 
     start_time = time.perf_counter()
     if group is None:
@@ -156,20 +141,20 @@ def load_mlx_items(
             )
         mx.eval(model)
         run_post_load(model, model_path)
-        tokenizer = get_tokenizer(model_path, shard)
+        tokenizer = get_tokenizer(spec)
     else:
-        model, tokenizer = yield from shard_and_load(shard, group=group)
+        model, tokenizer = yield from shard_and_load(spec, group=group)
     logger.info(f"Time taken to load model: {(time.perf_counter() - start_time):.2f}s")
 
     mx.clear_cache()
 
     vision_processor: VisionProcessor | None = None
-    if card.vision is not None:
+    if spec.vision is not None:
         from exo.engine.vision import VisionProcessor as LoadedVisionProcessor
 
         vision_start_time = time.perf_counter()
         try:
-            vision_processor = LoadedVisionProcessor(card.vision, model_path)
+            vision_processor = LoadedVisionProcessor(spec.vision, model_path)
             vision_processor.load()
             logger.info(
                 f"Time taken to load vision weights: {(time.perf_counter() - vision_start_time):.2f}s"
@@ -191,27 +176,25 @@ def run_post_load(model: nn.Module, model_path: Path) -> None:
 
 
 def shard_and_load(
-    shard_metadata: ShardMetadata,
+    spec: ModelSpec,
     group: mx.distributed.Group,
 ) -> Generator[ModelLoadingResponse, None, tuple[nn.Module, TokenizerWrapper]]:
-    model_path = shard_metadata.model_card.model_path
+    model_path = spec.model_path
 
     model = load_model_checked(model_path)
     logger.debug(model)
     assert isinstance(model, nn.Module)
 
-    tokenizer = get_tokenizer(model_path, shard_metadata)
+    tokenizer = get_tokenizer(spec)
 
     logger.info(f"Group size: {group.size()}, group rank: {group.rank()}")
 
-    match shard_metadata:
-        case TensorShardMetadata():
-            logger.info(f"loading model from {model_path} with tensor parallelism")
-            model = yield from tensor_auto_parallel(model, group)
-        case PipelineShardMetadata():
-            logger.info(f"loading model from {model_path} with pipeline parallelism")
-            model = yield from pipeline_auto_parallel(model, group, shard_metadata)
-            mx.eval(model.parameters())
+    logger.info(f"loading model from {model_path} with {spec.sharding} parallelism")
+    if spec.sharding == "tensor":
+        model = yield from tensor_auto_parallel(model, group)
+    else:
+        model = yield from pipeline_auto_parallel(model, group, spec)
+        mx.eval(model.parameters())
 
     # TODO: Do we need this?
     mx.eval(model)
@@ -226,12 +209,9 @@ def shard_and_load(
     return model, tokenizer
 
 
-def get_tokenizer(model_path: Path, shard_metadata: ShardMetadata) -> TokenizerWrapper:
-    """Load tokenizer for a model shard. Delegates to load_tokenizer_for_model_id."""
+def get_tokenizer(spec: ModelSpec) -> TokenizerWrapper:
     return load_tokenizer_for_model_id(
-        shard_metadata.model_card.model_id,
-        model_path,
-        trust_remote_code=shard_metadata.model_card.trust_remote_code,
+        spec.model_id, spec.model_path, trust_remote_code=spec.trust_remote_code
     )
 
 

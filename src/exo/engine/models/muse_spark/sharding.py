@@ -16,7 +16,7 @@ from exo.engine.sharding.pipeline import (
 )
 from exo.engine.sharding.tensor import TensorParallelShardingStrategy
 from exo.shared.types.runner_response import ModelLoadingResponse
-from exo.shared.types.shards import PipelineShardMetadata
+from exo.shared.types.model import ModelSpec
 
 
 class MuseSparkShardingStrategy(TensorParallelShardingStrategy):
@@ -98,7 +98,7 @@ class _PreNormedInput(CustomMlxLayer):
 def pipeline_parallel(
     model: nn.Module,
     group: mx.distributed.Group,
-    model_shard_meta: PipelineShardMetadata,
+    model_shard_meta: ModelSpec,
 ) -> Generator[ModelLoadingResponse, None, nn.Module]:
     """The generic split (PipelineFirstLayer / PipelineLastLayer around the node's layers)
     on the language model, whose layer list the outer model only exposes as a read-only

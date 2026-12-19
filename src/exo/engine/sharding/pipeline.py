@@ -7,8 +7,8 @@ from mlx import nn
 from mlx_lm.models.cache import ArraysCache, KVCache
 
 from exo.engine.sharding.blocks import CustomMlxLayer, LayerCallable
+from exo.shared.types.model import ModelSpec
 from exo.shared.types.runner_response import ModelLoadingResponse
-from exo.shared.types.shards import PipelineShardMetadata
 
 _pending_prefill_sends: list[tuple[mx.array, int, mx.distributed.Group]] = []
 
@@ -248,7 +248,7 @@ class PipelineParallel(Protocol):
         self,
         model: nn.Module,
         group: mx.distributed.Group,
-        model_shard_meta: PipelineShardMetadata,
+        model_shard_meta: ModelSpec,
     ) -> Generator[ModelLoadingResponse, None, nn.Module]: ...
 
 

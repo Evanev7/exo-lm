@@ -20,14 +20,14 @@ from exo.engine.sharding.pipeline import (
     patch_pipeline_model,
 )
 from exo.engine.sharding.tensor import patch_tensor_model
+from exo.shared.types.model import ModelSpec
 from exo.shared.types.runner_response import ModelLoadingResponse
-from exo.shared.types.shards import PipelineShardMetadata
 
 
 def pipeline_auto_parallel(
     model: nn.Module,
     group: mx.distributed.Group,
-    model_shard_meta: PipelineShardMetadata,
+    model_shard_meta: ModelSpec,
 ) -> Generator[ModelLoadingResponse, None, nn.Module]:
     """
     Automatically parallelize a model across multiple devices.

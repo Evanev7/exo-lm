@@ -29,7 +29,7 @@ from exo.engine.patches import apply_mlx_patches
 from exo.engine.utils_mlx import load_mlx_items, use_generation_stream_by_default
 from exo.shared.types.chunks import Chunk
 from exo.shared.types.common import CommandId
-from exo.shared.types.shards import ShardMetadata
+from exo.shared.types.model import ModelSpec
 
 # Takes a request's chunks, then None when the request is over
 Deliver = Callable[[CommandId, Chunk | None], None]
@@ -42,7 +42,7 @@ def prepare_mlx() -> None:
 
 
 def load_engine(
-    shard: ShardMetadata,
+    spec: ModelSpec,
     group: mx.distributed.Group | None,
     mailbox: Mailbox,
     emit: Emit,
@@ -52,8 +52,7 @@ def load_engine(
 ) -> Engine:
     """Load this rank's shard of the model and warm it up. With a group, every rank must be
     here at once: loading and warming up are collective."""
-    card = shard.model_card
-    loading = load_mlx_items(shard, group)
+    loading = load_mlx_items(spec, group)
     try:
         while True:
             progress = next(loading)
@@ -61,7 +60,7 @@ def load_engine(
     except StopIteration as loaded:
         model, tokenizer, vision_processor = loaded.value
 
-    context_length = read_model_context_length(card.model_path, card.context_length)
+    context_length = read_model_context_length(spec.model_path, spec.context_length)
     logger.info(f"Model takes up to {context_length} tokens of context")
 
     tool_parser = None
@@ -85,7 +84,7 @@ def load_engine(
             group=group,
             tool_parser=tool_parser,
             kv_prefix_cache=KVPrefixCache(group),
-            model_id=card.model_id,
+            model_id=spec.model_id,
             mailbox=mailbox,
             emit=emit,
             vision_processor=vision_processor,
@@ -99,7 +98,7 @@ def load_engine(
             group=group,
             tool_parser=tool_parser,
             kv_prefix_cache=KVPrefixCache(group),
-            model_id=card.model_id,
+            model_id=spec.model_id,
             mailbox=mailbox,
             emit=emit,
             vision_processor=vision_processor,

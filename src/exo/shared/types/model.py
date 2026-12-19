@@ -8,7 +8,7 @@ its default sampling) comes from flags.
 import json
 import re
 from pathlib import Path
-from typing import cast
+from typing import Literal, cast
 
 from huggingface_hub import snapshot_download  # pyright: ignore[reportUnknownVariableType]
 from huggingface_hub.errors import HFValidationError, LocalEntryNotFoundError
@@ -54,7 +54,9 @@ class SamplingDefaults(FrozenModel):
     frequency_penalty: float | None = None
 
 
-class ModelCard(FrozenModel):
+class ModelSpec(FrozenModel):
+    """The model, and the part of it this rank runs."""
+
     # The model's Hugging Face id. Model families are recognised by it (a tokenizer, extra
     # end-of-sequence tokens), so it must be the model's own even when it is served by another name.
     model_id: ModelId
@@ -67,6 +69,23 @@ class ModelCard(FrozenModel):
     trust_remote_code: bool = True
     vision: VisionCardConfig | None = None
     sampling_defaults: SamplingDefaults = SamplingDefaults()
+
+    # This rank, of the world_size the model is split across
+    device_rank: int = 0
+    world_size: int = 1
+    # tensor: every rank runs a share of every layer. pipeline: this rank runs the layers
+    # [start_layer, end_layer), and the ranks run one after the other.
+    sharding: Literal["tensor", "pipeline"] = "pipeline"
+    start_layer: int
+    end_layer: int
+
+    @property
+    def weights_bytes(self) -> int:
+        """Bytes of weights this rank holds"""
+        share = (self.end_layer - self.start_layer) / self.n_layers
+        if self.sharding == "tensor":
+            share /= self.world_size
+        return round(share * self.storage_size)
 
 
 def resolve_model(model: str, revision: str | None = None) -> tuple[ModelId, Path]:

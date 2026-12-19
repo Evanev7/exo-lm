@@ -6,7 +6,7 @@ from mlx import nn
 from exo.engine.models.deepseek_v41.model import Model, PipelineStage
 from exo.engine.sharding.tensor import TensorParallelShardingStrategy
 from exo.shared.types.runner_response import ModelLoadingResponse
-from exo.shared.types.shards import PipelineShardMetadata
+from exo.shared.types.model import ModelSpec
 
 
 class DeepseekV41ShardingStrategy(TensorParallelShardingStrategy):
@@ -30,7 +30,7 @@ class DeepseekV41ShardingStrategy(TensorParallelShardingStrategy):
 def pipeline_parallel(
     model: nn.Module,
     group: mx.distributed.Group,
-    model_shard_meta: PipelineShardMetadata,
+    model_shard_meta: ModelSpec,
 ) -> Generator[ModelLoadingResponse, None, nn.Module]:
     """Keep the node's layers and let the model pass its streams, pre_mix and the shared
     compressed KV / index keys / top-k state to the next stage itself (rank r runs the
