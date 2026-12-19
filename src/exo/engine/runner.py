@@ -23,9 +23,9 @@ from exo.engine.llm_inference.batch_generator import (
     SequentialGenerator,
 )
 from exo.engine.llm_inference.tool_parsers import make_mlx_parser
-from exo.engine.mailbox import Mailbox
 from exo.engine.models.registry import architecture_for_model
 from exo.engine.patches import apply_mlx_patches
+from exo.engine.ranks import Mailbox
 from exo.engine.utils_mlx import load_mlx_items, use_generation_stream_by_default
 from exo.shared.types.model import ModelSpec
 

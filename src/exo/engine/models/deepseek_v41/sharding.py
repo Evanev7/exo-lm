@@ -5,8 +5,8 @@ from mlx import nn
 
 from exo.engine.models.deepseek_v41.model import Model, PipelineStage
 from exo.engine.sharding.tensor import TensorParallelShardingStrategy
-from exo.shared.types.runner_response import ModelLoadingResponse
 from exo.shared.types.model import ModelSpec
+from exo.shared.types.runner_response import ModelLoadingResponse
 
 
 class DeepseekV41ShardingStrategy(TensorParallelShardingStrategy):

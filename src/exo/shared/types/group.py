@@ -1,4 +1,4 @@
-"""How the ranks of a model split across machines reach each other (exo.engine.group)."""
+"""How the ranks of a model split across machines reach each other (exo.engine.ranks)."""
 
 from exo.utils.pydantic_ext import FrozenModel
 

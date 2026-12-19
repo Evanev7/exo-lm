@@ -8,7 +8,7 @@ import asyncio
 from collections.abc import AsyncGenerator
 from dataclasses import dataclass, field
 
-from exo.engine.mailbox import Mailbox
+from exo.engine.ranks import Mailbox
 from exo.shared.request_errors import INTERRUPTED
 from exo.shared.types.chunks import (
     Chunk,

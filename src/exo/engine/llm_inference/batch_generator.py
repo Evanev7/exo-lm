@@ -24,8 +24,8 @@ from exo.engine.generator.generate import (
     mlx_generate,
     warmup_inference,
 )
-from exo.engine.mailbox import Mailbox
 from exo.engine.models.registry import model_type_of
+from exo.engine.ranks import Mailbox
 from exo.engine.types import Model
 from exo.engine.utils_mlx import apply_chat_template
 from exo.engine.vision import VisionProcessor

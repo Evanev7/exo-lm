@@ -402,8 +402,7 @@ def run(args: Args) -> NoReturn:
     from exo.api.app import create_app
     from exo.api.streams import Streams
     from exo.engine.failures import describe_failure
-    from exo.engine.group import connect
-    from exo.engine.mailbox import Mailbox
+    from exo.engine.ranks import Mailbox, connect
     from exo.engine.runner import Watchdog, load_engine, prepare_mlx, run_engine
     from exo.shared.request_errors import DEVICE_DISCONNECTED, MODEL_STALLED
     from exo.shared.types.chunks import Chunk
