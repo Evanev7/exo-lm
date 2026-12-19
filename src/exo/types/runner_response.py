@@ -39,6 +39,10 @@ class ToolCallResponse(_Response):
     usage: Usage | None
     stats: GenerationStats | None = None
 
+    def __post_init__(self) -> None:
+        # Its own list: the parsers go on to clear and refill the one they pass in
+        object.__setattr__(self, "tool_calls", list(self.tool_calls))
+
 
 @dataclass(frozen=True, kw_only=True)
 class ModelLoadingResponse:
