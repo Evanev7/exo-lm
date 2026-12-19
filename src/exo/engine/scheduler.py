@@ -24,25 +24,24 @@ from exo.engine.generator.generate import (
     mlx_generate,
     warmup_inference,
 )
+from exo.engine.model_output_parsers import apply_all_parsers, map_responses_to_chunks
 from exo.engine.models.registry import model_type_of
 from exo.engine.ranks import Mailbox
+from exo.engine.tool_parsers import ToolParser
 from exo.engine.types import Model
 from exo.engine.utils_mlx import apply_chat_template
 from exo.engine.vision import VisionProcessor
-from exo.shared.request_errors import user_facing_detail
-from exo.shared.types.chunks import (
+from exo.request_errors import user_facing_detail
+from exo.types.chunks import (
     Chunk,
     ErrorChunk,
     GenerationChunk,
     PrefillProgressChunk,
 )
-from exo.shared.types.common import CommandId, ModelId
-from exo.shared.types.runner_response import GenerationResponse
-from exo.shared.types.tasks import TextGeneration
-from exo.shared.types.text_generation import TextGenerationTaskParams
-
-from .model_output_parsers import apply_all_parsers, map_responses_to_chunks
-from .tool_parsers import ToolParser
+from exo.types.common import CommandId, ModelId
+from exo.types.runner_response import GenerationResponse
+from exo.types.tasks import TextGeneration
+from exo.types.text_generation import TextGenerationTaskParams
 
 # Takes what the model says of a request: a chunk of its reply (or of its prefill's progress),
 # then None once the model is done with it (after its last chunk, or with none if it was

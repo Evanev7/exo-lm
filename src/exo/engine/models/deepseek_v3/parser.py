@@ -3,7 +3,7 @@ from collections.abc import Callable, Generator
 from loguru import logger
 
 from exo.api.types import ToolCallItem
-from exo.shared.types.runner_response import GenerationResponse, ToolCallResponse
+from exo.types.runner_response import GenerationResponse, ToolCallResponse
 
 
 def parse_deepseek_v32(

@@ -16,18 +16,18 @@ from loguru import logger
 
 from exo.engine.cache import KVPrefixCache
 from exo.engine.context_length import read_model_context_length
-from exo.engine.llm_inference.batch_generator import (
+from exo.engine.models.registry import architecture_for_model
+from exo.engine.patches import apply_mlx_patches
+from exo.engine.ranks import Mailbox
+from exo.engine.scheduler import (
     BatchGenerator,
     Emit,
     Engine,
     SequentialGenerator,
 )
-from exo.engine.llm_inference.tool_parsers import make_mlx_parser
-from exo.engine.models.registry import architecture_for_model
-from exo.engine.patches import apply_mlx_patches
-from exo.engine.ranks import Mailbox
+from exo.engine.tool_parsers import make_mlx_parser
 from exo.engine.utils_mlx import load_mlx_items, use_generation_stream_by_default
-from exo.shared.types.model import ModelSpec
+from exo.types.model import ModelSpec
 
 
 def prepare_mlx() -> None:

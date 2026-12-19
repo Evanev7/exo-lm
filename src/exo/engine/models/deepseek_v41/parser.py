@@ -2,7 +2,7 @@ from collections.abc import Generator
 
 from exo.api.types import ToolCallItem
 from exo.engine.models.deepseek_v3.parser import parse_dsml_stream
-from exo.shared.types.runner_response import GenerationResponse, ToolCallResponse
+from exo.types.runner_response import GenerationResponse, ToolCallResponse
 
 # DeepSeek V4.1's DSML tool-call tags have a space before the tag name (V4's do not).
 DSML_TOKEN = "｜DSML｜"

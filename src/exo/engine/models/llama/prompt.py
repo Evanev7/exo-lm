@@ -10,7 +10,7 @@ right after it, as the model writes them: a call, then its ipython result.
 from typing import Any, cast
 
 from exo.engine.models.llama.spec import LLAMA_3_MODEL_ID_SUBSTRINGS
-from exo.shared.types.text_generation import TextGenerationTaskParams
+from exo.types.text_generation import TextGenerationTaskParams
 
 # Llama 3.x checkpoints with a chat template of their own that renders several calls in
 # one message (<TOOLCALL>[...]).

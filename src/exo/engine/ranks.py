@@ -23,10 +23,10 @@ import numpy as np
 from loguru import logger
 from pydantic import Field
 
-from exo.shared.types.common import CommandId
-from exo.shared.types.group import GroupConfig, JacclGroup, RingGroup
-from exo.shared.types.tasks import TextGeneration
-from exo.utils.pydantic_ext import FrozenModel
+from exo.types.base import FrozenModel
+from exo.types.common import CommandId
+from exo.types.group import GroupConfig, JacclGroup, RingGroup
+from exo.types.tasks import TextGeneration
 
 
 def connect(rank: int, config: GroupConfig) -> mx.distributed.Group:

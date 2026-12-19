@@ -14,7 +14,7 @@
 """
 
 from exo.engine.models.family import ReasoningEffortHook, TemplateKwargsHook
-from exo.shared.types.text_generation import TextGenerationTaskParams
+from exo.types.text_generation import TextGenerationTaskParams
 
 THINKING_OFF_SUFFIX = "</mm:think>"
 

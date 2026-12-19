@@ -9,15 +9,15 @@ from collections.abc import AsyncGenerator
 from dataclasses import dataclass, field
 
 from exo.engine.ranks import Mailbox
-from exo.shared.request_errors import INTERRUPTED
-from exo.shared.types.chunks import (
+from exo.request_errors import INTERRUPTED
+from exo.types.chunks import (
     Chunk,
     ErrorChunk,
     PrefillProgressChunk,
 )
-from exo.shared.types.common import CommandId, ModelId
-from exo.shared.types.tasks import TextGeneration
-from exo.shared.types.text_generation import TextGenerationTaskParams
+from exo.types.common import CommandId, ModelId
+from exo.types.tasks import TextGeneration
+from exo.types.text_generation import TextGenerationTaskParams
 
 
 @dataclass(eq=False)

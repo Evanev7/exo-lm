@@ -17,7 +17,7 @@ from typing import cast, final
 
 from loguru import logger
 
-from exo.shared.request_errors import CONTEXT_LENGTH_EXCEEDED, INVALID_REQUEST
+from exo.request_errors import CONTEXT_LENGTH_EXCEEDED, INVALID_REQUEST
 
 
 class RequestRefusedError(Exception):

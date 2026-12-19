@@ -36,7 +36,7 @@ from exo.engine.models.spec_registry import (
     added_eos_tokens_for_model_id,
     eos_token_ids_for_model_id,
 )
-from exo.shared.types.common import ModelId
+from exo.types.common import ModelId
 
 try:
     from mlx_lm.tokenizer_utils import load_tokenizer
@@ -57,9 +57,9 @@ from exo.engine.auto_parallel import (
 )
 from exo.engine.sharding.pipeline import get_inner_model, get_layers
 from exo.engine.types import Model
-from exo.shared.types.model import ModelSpec
-from exo.shared.types.runner_response import ModelLoadingResponse
-from exo.shared.types.text_generation import ChatTemplateValue, TextGenerationTaskParams
+from exo.types.model import ModelSpec
+from exo.types.runner_response import ModelLoadingResponse
+from exo.types.text_generation import ChatTemplateValue, TextGenerationTaskParams
 
 
 class MissingWeightsError(ValueError):

@@ -29,9 +29,9 @@ from typing import Literal, NoReturn, cast
 
 from loguru import logger
 
-from exo.shared.logging import logger_setup
-from exo.shared.types.group import GroupConfig, JacclGroup, RingGroup
-from exo.shared.types.model import (
+from exo.log import logger_setup
+from exo.types.group import GroupConfig, JacclGroup, RingGroup
+from exo.types.model import (
     ModelConfigError,
     ModelSpec,
     SamplingDefaults,

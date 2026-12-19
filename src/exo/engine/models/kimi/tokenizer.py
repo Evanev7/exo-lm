@@ -8,7 +8,7 @@ from typing import Any
 
 from mlx_lm.tokenizer_utils import TokenizerWrapper
 
-from exo.shared.types.common import ModelId
+from exo.types.common import ModelId
 
 
 def applies_to(model_id: ModelId) -> bool:

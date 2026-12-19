@@ -55,8 +55,8 @@ from exo.engine.vision import (
     VisionResult,
     prepare_vision,
 )
-from exo.shared.types.runner_response import GenerationResponse
-from exo.shared.types.text_generation import TextGenerationTaskParams
+from exo.types.runner_response import GenerationResponse
+from exo.types.text_generation import TextGenerationTaskParams
 
 _MIN_PREFIX_HIT_RATIO_TO_UPDATE = 0.5
 

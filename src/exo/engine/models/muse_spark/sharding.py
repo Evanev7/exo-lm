@@ -15,8 +15,8 @@ from exo.engine.sharding.pipeline import (
     patch_pipeline_model,
 )
 from exo.engine.sharding.tensor import TensorParallelShardingStrategy
-from exo.shared.types.model import ModelSpec
-from exo.shared.types.runner_response import ModelLoadingResponse
+from exo.types.model import ModelSpec
+from exo.types.runner_response import ModelLoadingResponse
 
 
 class MuseSparkShardingStrategy(TensorParallelShardingStrategy):

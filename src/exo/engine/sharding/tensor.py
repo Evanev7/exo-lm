@@ -5,7 +5,7 @@ from inspect import signature
 import mlx.core as mx
 from mlx import nn
 
-from exo.shared.types.runner_response import ModelLoadingResponse
+from exo.types.runner_response import ModelLoadingResponse
 
 
 def patch_tensor_model[T](model: T) -> T:

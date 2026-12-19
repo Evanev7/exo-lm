@@ -17,9 +17,9 @@ from exo.engine.sharding.pipeline import (
     PipelineShardFixup,
 )
 from exo.engine.sharding.tensor import TensorParallelShardingStrategy
-from exo.shared.types.common import ModelId
-from exo.shared.types.runner_response import GenerationResponse, ToolCallResponse
-from exo.shared.types.text_generation import TextGenerationTaskParams
+from exo.types.common import ModelId
+from exo.types.runner_response import GenerationResponse, ToolCallResponse
+from exo.types.text_generation import TextGenerationTaskParams
 
 
 def _any_model_id(_normalized_model_id: str) -> bool:

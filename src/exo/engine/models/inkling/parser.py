@@ -22,7 +22,7 @@ from typing import Final, Literal, cast
 from loguru import logger
 
 from exo.api.types import ToolCallItem
-from exo.shared.types.runner_response import GenerationResponse, ToolCallResponse
+from exo.types.runner_response import GenerationResponse, ToolCallResponse
 
 MESSAGE_MODEL: Final = 200001
 CONTENT_TEXT: Final = 200004

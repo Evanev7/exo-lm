@@ -32,9 +32,9 @@ from exo.engine.utils_mlx import (
     fix_unmatched_think_end_tokens,
     render_chat_template,
 )
-from exo.shared.types.common import ModelId
-from exo.shared.types.model import VisionCardConfig
-from exo.shared.types.text_generation import Base64Image, TextGenerationTaskParams
+from exo.types.common import ModelId
+from exo.types.model import VisionCardConfig
+from exo.types.text_generation import Base64Image, TextGenerationTaskParams
 
 _video_processor_patched = False
 

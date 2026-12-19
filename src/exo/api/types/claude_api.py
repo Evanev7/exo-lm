@@ -4,7 +4,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
-from exo.shared.types.common import ModelId
+from exo.types.common import ModelId
 
 # Tool definition types
 ClaudeToolInputSchema = dict[str, Any]
@@ -233,7 +233,7 @@ class ClaudeMessageStopEvent(BaseModel, frozen=True):
 
 class ClaudeErrorDetail(BaseModel, frozen=True):
     """The error in an error event. code is exo's, for a failed generation: see
-    exo.shared.request_errors."""
+    exo.request_errors."""
 
     type: str
     message: str

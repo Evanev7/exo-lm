@@ -2,7 +2,7 @@ from collections.abc import Generator
 
 from exo.engine.models.deepseek_v3.dsml_encoding import parse_dsml_output
 from exo.engine.models.deepseek_v3.parser import parse_dsml_stream
-from exo.shared.types.runner_response import GenerationResponse, ToolCallResponse
+from exo.types.runner_response import GenerationResponse, ToolCallResponse
 
 
 def parse_deepseek_v4(

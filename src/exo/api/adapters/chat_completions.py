@@ -26,15 +26,15 @@ from exo.api.types import (
     ToolCall,
     Usage,
 )
-from exo.shared.request_errors import generation_error_code
-from exo.shared.types.chunks import (
+from exo.request_errors import generation_error_code
+from exo.types.chunks import (
     ErrorChunk,
     PrefillProgressChunk,
     TokenChunk,
     ToolCallChunk,
 )
-from exo.shared.types.common import CommandId
-from exo.shared.types.text_generation import (
+from exo.types.common import CommandId
+from exo.types.text_generation import (
     Base64Image,
     InputMessage,
     InputMessageContent,

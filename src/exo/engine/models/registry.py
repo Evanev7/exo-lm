@@ -40,8 +40,8 @@ from exo.engine.models.nemotron_h.family import FAMILY as NEMOTRON_H
 from exo.engine.models.qwen3.family import FAMILY as QWEN3
 from exo.engine.models.spec_registry import FAMILY_SPECS
 from exo.engine.models.step.family import FAMILY as STEP
-from exo.shared.types.common import ModelId
-from exo.shared.types.text_generation import TextGenerationTaskParams
+from exo.types.common import ModelId
+from exo.types.text_generation import TextGenerationTaskParams
 
 # Same order as spec_registry.FAMILY_SPECS: model-id rules (prompt encoders, tokenizer
 # loaders) are tried in this order, first match wins.

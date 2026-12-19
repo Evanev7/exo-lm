@@ -1,7 +1,7 @@
 import re
 from typing import Any, cast
 
-from exo.shared.types.text_generation import TextGenerationTaskParams
+from exo.types.text_generation import TextGenerationTaskParams
 
 # exo's reasoning efforts on the encoder's ("low" = 50, "high" = 75, "max" = 100 on its
 # numeric 1-100 scale). None renders the encoder's default, "high". "medium" is what exo

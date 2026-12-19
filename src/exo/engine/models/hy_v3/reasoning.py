@@ -15,7 +15,7 @@ turned thinking on did not think.
 
 from exo.engine.models.family import ReasoningEffortHook
 from exo.engine.models.hy_v3.model_ids import is_hy3_model_id
-from exo.shared.types.text_generation import (
+from exo.types.text_generation import (
     TextGenerationTaskParams,
     resolve_reasoning_params,
 )

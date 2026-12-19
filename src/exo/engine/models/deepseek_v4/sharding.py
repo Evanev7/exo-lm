@@ -9,7 +9,7 @@ from exo.engine.models.deepseek_v4.model import DeepseekV4MoE, V4Attention
 from exo.engine.models.deepseek_v4.model import Model as DeepseekV4Model
 from exo.engine.sharding.blocks import CustomMlxLayer, LayerCallable
 from exo.engine.sharding.tensor import TensorParallelShardingStrategy
-from exo.shared.types.runner_response import ModelLoadingResponse
+from exo.types.runner_response import ModelLoadingResponse
 
 
 class ShardedMoEV4(CustomMlxLayer):

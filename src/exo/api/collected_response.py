@@ -5,7 +5,7 @@ from starlette.responses import StreamingResponse
 from starlette.types import Send
 
 from exo.api.types import ErrorInfo, ErrorResponse
-from exo.shared.request_errors import GenerationErrorCode, generation_error_code
+from exo.request_errors import GenerationErrorCode, generation_error_code
 
 
 def request_error(message: str) -> ErrorInfo | None:

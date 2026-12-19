@@ -32,7 +32,7 @@ from typing import Final, Literal, cast, final
 from loguru import logger
 
 from exo.api.types import ToolCallItem
-from exo.shared.types.runner_response import GenerationResponse, ToolCallResponse
+from exo.types.runner_response import GenerationResponse, ToolCallResponse
 
 PYTHON_TAG: Final = "<|python_tag|>"
 # The tokens that end a message or the text, or start the next one. The first three are

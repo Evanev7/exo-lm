@@ -7,7 +7,7 @@ from mlx import nn
 from exo.engine.models.hy_v3.model import MLP, Model, MoE
 from exo.engine.sharding.blocks import ShardedMoE
 from exo.engine.sharding.tensor import TensorParallelShardingStrategy
-from exo.shared.types.runner_response import ModelLoadingResponse
+from exo.types.runner_response import ModelLoadingResponse
 
 
 class HyV3ShardingStrategy(TensorParallelShardingStrategy):

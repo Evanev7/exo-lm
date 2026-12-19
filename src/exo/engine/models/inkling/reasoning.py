@@ -9,7 +9,7 @@ so no suffix is needed.
 """
 
 from exo.engine.models.family import ReasoningEffortHook
-from exo.shared.types.text_generation import TextGenerationTaskParams
+from exo.types.text_generation import TextGenerationTaskParams
 
 
 def applies_to(task_params: TextGenerationTaskParams) -> bool:

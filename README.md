@@ -54,7 +54,7 @@ instead of RDMA: every rank's address in rank order, as this rank reaches it.
   event loop.
 - Every rank runs every request, so every rank must hear of it. Rank 0 broadcasts requests and
   cancellations to the others over the same MLX group the model's tensors travel on
-  (`exo.engine.group.broadcast`); there is no other connection between the ranks. An idle
+  (`exo.engine.ranks`); there is no other connection between the ranks. An idle
   model's ranks check for a request every `--idle-sync-ms` (5).
 - Nothing restarts. When the model fails, or makes no progress for `--stall-timeout` seconds
   (another rank is gone, say), requests in flight end with an error and the process exits with

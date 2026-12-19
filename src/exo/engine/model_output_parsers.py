@@ -5,24 +5,24 @@ from loguru import logger
 from mlx_lm.tokenizer_utils import TokenizerWrapper
 
 from exo.api.types import ToolCallItem
-from exo.engine.llm_inference.tool_parsers import (
+from exo.engine.models.registry import architecture_for_model_class
+from exo.engine.tool_parsers import (
     ToolParser,
     coerce_tool_calls_to_schemas,
     tool_names,
 )
-from exo.engine.models.registry import architecture_for_model_class
 from exo.engine.types import Model
 from exo.engine.utils_mlx import (
     detect_thinking_prompt_suffix,
 )
-from exo.shared.types.chunks import (
+from exo.types.chunks import (
     ErrorChunk,
     GenerationChunk,
     TokenChunk,
     ToolCallChunk,
 )
-from exo.shared.types.common import ModelId
-from exo.shared.types.runner_response import GenerationResponse, ToolCallResponse
+from exo.types.common import ModelId
+from exo.types.runner_response import GenerationResponse, ToolCallResponse
 
 
 def count_reasoning_tokens(

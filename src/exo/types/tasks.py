@@ -1,6 +1,6 @@
-from exo.shared.types.common import CommandId
-from exo.shared.types.text_generation import TextGenerationTaskParams
-from exo.utils.pydantic_ext import FrozenModel
+from exo.types.base import FrozenModel
+from exo.types.common import CommandId
+from exo.types.text_generation import TextGenerationTaskParams
 
 
 class TextGeneration(FrozenModel):

@@ -11,7 +11,7 @@ from exo.engine.models.inkling.model import ModelArgs as InklingModelArgs
 from exo.engine.models.inkling.parser import parse_inkling
 from exo.engine.models.inkling.sharding import InklingShardingStrategy
 from exo.engine.models.inkling.spec import SPEC
-from exo.shared.types.text_generation import TextGenerationTaskParams
+from exo.types.text_generation import TextGenerationTaskParams
 
 
 def _is_inkling(normalized_model_id: str) -> bool:

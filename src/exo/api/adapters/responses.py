@@ -70,16 +70,16 @@ from exo.api.types.openai_responses import (
     ToolSearchOutputInputItem,
     WebSearchCallInputItem,
 )
-from exo.shared.logging import logger
-from exo.shared.request_errors import generation_error_code
-from exo.shared.types.chunks import (
+from exo.log import logger
+from exo.request_errors import generation_error_code
+from exo.types.chunks import (
     ErrorChunk,
     PrefillProgressChunk,
     TokenChunk,
     ToolCallChunk,
 )
-from exo.shared.types.common import CommandId
-from exo.shared.types.text_generation import (
+from exo.types.common import CommandId
+from exo.types.text_generation import (
     Base64Image,
     InputMessage,
     InputMessageContent,

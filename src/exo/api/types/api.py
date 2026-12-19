@@ -4,8 +4,8 @@ from uuid import uuid4
 
 from pydantic import BaseModel, Field
 
-from exo.shared.types.common import CommandId, ModelId
-from exo.shared.types.text_generation import ReasoningEffort
+from exo.types.common import CommandId, ModelId
+from exo.types.text_generation import ReasoningEffort
 
 FinishReason = Literal[
     "stop", "length", "tool_calls", "content_filter", "function_call", "error"

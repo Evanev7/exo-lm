@@ -1,13 +1,13 @@
 """What a request is told when the model fails while serving it.
 
 The error is often MLX's own words for a low-level fault. The log keeps those; the request gets
-one short sentence the user can act on (exo.shared.request_errors, which also gives the stable
+one short sentence the user can act on (exo.request_errors, which also gives the stable
 code API clients see).
 """
 
 import re
 
-from exo.shared.request_errors import (
+from exo.request_errors import (
     DEVICE_DISCONNECTED,
     GPU_TIMEOUT,
     MODEL_FAILED,

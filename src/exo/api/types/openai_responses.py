@@ -3,7 +3,7 @@
 These types model the OpenAI Responses API request/response format.
 ResponsesRequest is the API-level wire type; for the canonical internal
 task params type used by the inference pipeline, see
-``exo.shared.types.text_generation.TextGenerationTaskParams``.
+``exo.types.text_generation.TextGenerationTaskParams``.
 """
 
 import time
@@ -11,8 +11,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
-from exo.shared.types.common import ModelId
-from exo.shared.types.text_generation import ReasoningEffort
+from exo.types.common import ModelId
+from exo.types.text_generation import ReasoningEffort
 
 # Type aliases
 ResponseStatus = Literal["completed", "failed", "in_progress", "incomplete"]
@@ -430,7 +430,7 @@ class ResponseUsage(BaseModel, frozen=True):
 
 
 class ResponseError(BaseModel, frozen=True):
-    """Why a response failed. code is exo's error code (see exo.shared.request_errors), or
+    """Why a response failed. code is exo's error code (see exo.request_errors), or
     "server_error"."""
 
     code: str

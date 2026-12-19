@@ -31,7 +31,7 @@ from mlx_lm.tokenizer_utils import BPEStreamingDetokenizer, TokenizerWrapper
 from transformers import AutoTokenizer, PreTrainedTokenizerFast
 
 from exo.engine.models.hy_v3.model_ids import is_hy3_model_id
-from exo.shared.types.common import ModelId
+from exo.types.common import ModelId
 
 _SUFFIX = ":opensource"
 # Optional tag suffix, so Hy3-preview's unsuffixed tags parse too.

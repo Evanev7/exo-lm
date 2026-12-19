@@ -15,7 +15,7 @@ High, as "medium" does; without the mapping it would run at the templates' defau
 from typing import Literal
 
 from exo.engine.models.family import ReasoningEffortHook
-from exo.shared.types.text_generation import TextGenerationTaskParams
+from exo.types.text_generation import TextGenerationTaskParams
 
 GlmReasoningTemplate = Literal["glm-5.2", "glm-5.3"]
 

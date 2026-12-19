@@ -14,9 +14,9 @@ from typing import TYPE_CHECKING, NoReturn, cast
 
 from loguru import logger
 
-from exo.shared.logging import InterceptLogger
-from exo.shared.types.group import GroupConfig, JacclGroup
-from exo.shared.types.model import ModelSpec
+from exo.log import InterceptLogger
+from exo.types.group import GroupConfig, JacclGroup
+from exo.types.model import ModelSpec
 
 if TYPE_CHECKING:
     from fastapi import FastAPI
@@ -103,9 +103,9 @@ def run(
     from exo.engine.failures import describe_failure
     from exo.engine.ranks import Mailbox, connect
     from exo.engine.runner import Watchdog, load_engine, prepare_mlx, run_engine
-    from exo.shared.request_errors import DEVICE_DISCONNECTED, MODEL_STALLED
-    from exo.shared.types.chunks import Chunk
-    from exo.shared.types.common import CommandId
+    from exo.request_errors import DEVICE_DISCONNECTED, MODEL_STALLED
+    from exo.types.chunks import Chunk
+    from exo.types.common import CommandId
 
     logger.info(
         f"{spec.model_id} from {spec.model_path}: rank {args.rank} of {world_size}, "

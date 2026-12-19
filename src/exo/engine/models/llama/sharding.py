@@ -6,7 +6,7 @@ from mlx import nn
 from mlx_lm.models.llama import Model as LlamaModel
 
 from exo.engine.sharding.tensor import TensorParallelShardingStrategy
-from exo.shared.types.runner_response import ModelLoadingResponse
+from exo.types.runner_response import ModelLoadingResponse
 
 
 class LlamaShardingStrategy(TensorParallelShardingStrategy):

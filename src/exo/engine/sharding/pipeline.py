@@ -7,8 +7,8 @@ from mlx import nn
 from mlx_lm.models.cache import ArraysCache, KVCache
 
 from exo.engine.sharding.blocks import CustomMlxLayer, LayerCallable
-from exo.shared.types.model import ModelSpec
-from exo.shared.types.runner_response import ModelLoadingResponse
+from exo.types.model import ModelSpec
+from exo.types.runner_response import ModelLoadingResponse
 
 _pending_prefill_sends: list[tuple[mx.array, int, mx.distributed.Group]] = []
 

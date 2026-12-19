@@ -63,11 +63,11 @@ from exo.engine.vision import (
     get_inner_model,
     prepare_vision,
 )
-from exo.shared.types.common import ModelId
-from exo.shared.types.runner_response import (
+from exo.types.common import ModelId
+from exo.types.runner_response import (
     GenerationResponse,
 )
-from exo.shared.types.text_generation import (
+from exo.types.text_generation import (
     InputMessage,
     InputMessageContent,
     TextGenerationTaskParams,

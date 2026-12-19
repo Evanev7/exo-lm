@@ -14,7 +14,7 @@ from mlx_lm.models.nemotron_h import NemotronHModel as NemotronHInnerModel
 from exo.engine.sharding.blocks import LayerCallable, ShardedMoE
 from exo.engine.sharding.pipeline import patch_hybrid_cache
 from exo.engine.sharding.tensor import TensorParallelShardingStrategy
-from exo.shared.types.runner_response import ModelLoadingResponse
+from exo.types.runner_response import ModelLoadingResponse
 
 
 class NemotronHShardingStrategy(TensorParallelShardingStrategy):

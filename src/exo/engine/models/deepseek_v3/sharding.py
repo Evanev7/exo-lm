@@ -9,7 +9,7 @@ from mlx_lm.models.deepseek_v32 import DeepseekV32MLP
 
 from exo.engine.sharding.blocks import ShardedMoE
 from exo.engine.sharding.tensor import TensorParallelShardingStrategy
-from exo.shared.types.runner_response import ModelLoadingResponse
+from exo.types.runner_response import ModelLoadingResponse
 
 
 class DeepSeekShardingStrategy(TensorParallelShardingStrategy):

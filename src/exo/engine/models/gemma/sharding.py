@@ -8,7 +8,7 @@ from mlx_lm.models.gemma4 import Model as Gemma4Model
 
 from exo.engine.sharding.blocks import CustomMlxLayer, LayerCallable
 from exo.engine.sharding.tensor import TensorParallelShardingStrategy
-from exo.shared.types.runner_response import ModelLoadingResponse
+from exo.types.runner_response import ModelLoadingResponse
 
 
 class WrappedGemma4Experts(CustomMlxLayer):

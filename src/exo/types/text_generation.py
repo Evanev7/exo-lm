@@ -8,10 +8,10 @@ from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 from pydantic import BaseModel, Field, WrapValidator
 
-from exo.shared.types.common import ModelId, TruncatingString
+from exo.types.common import ModelId, TruncatingString
 
 if TYPE_CHECKING:
-    from exo.shared.types.model import SamplingDefaults
+    from exo.types.model import SamplingDefaults
 
 MessageRole = Literal["user", "assistant", "system", "developer", "tool"]
 ReasoningEffort = Literal["none", "minimal", "low", "medium", "high", "xhigh"]

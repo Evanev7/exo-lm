@@ -9,7 +9,7 @@ from mlx_lm.models.step3p5 import Step3p5Model as Step35InnerModel
 
 from exo.engine.sharding.blocks import LayerCallable
 from exo.engine.sharding.tensor import TensorParallelShardingStrategy
-from exo.shared.types.runner_response import ModelLoadingResponse
+from exo.types.runner_response import ModelLoadingResponse
 
 
 class Step35ShardingStrategy(TensorParallelShardingStrategy):

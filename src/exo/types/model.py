@@ -13,8 +13,8 @@ from typing import Literal, cast
 from huggingface_hub import snapshot_download  # pyright: ignore[reportUnknownVariableType]
 from huggingface_hub.errors import HFValidationError, LocalEntryNotFoundError
 
-from exo.shared.types.common import ModelId
-from exo.utils.pydantic_ext import FrozenModel
+from exo.types.base import FrozenModel
+from exo.types.common import ModelId
 
 _LAYER_COUNT_KEYS = (
     "num_hidden_layers",

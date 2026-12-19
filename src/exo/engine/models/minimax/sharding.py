@@ -16,7 +16,7 @@ from exo.engine.sharding.blocks import (
     ShardedMoE,
 )
 from exo.engine.sharding.tensor import TensorParallelShardingStrategy
-from exo.shared.types.runner_response import ModelLoadingResponse
+from exo.types.runner_response import ModelLoadingResponse
 
 if TYPE_CHECKING:
     from mlx_lm.models.cache import Cache

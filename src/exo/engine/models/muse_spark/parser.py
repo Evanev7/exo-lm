@@ -29,7 +29,7 @@ from collections.abc import Generator
 from typing import Literal
 
 from exo.api.types import ToolCallItem
-from exo.shared.types.runner_response import GenerationResponse, ToolCallResponse
+from exo.types.runner_response import GenerationResponse, ToolCallResponse
 
 START = "<|start|>"
 MESSAGE = "<|message|>"

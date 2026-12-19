@@ -67,10 +67,10 @@ from exo.api.types.ollama_api import (
     OllamaTagsResponse,
 )
 from exo.api.types.openai_responses import ResponsesRequest
-from exo.shared.types.chunks import PrefillProgressChunk, TokenChunk, ToolCallChunk
-from exo.shared.types.common import CommandId
-from exo.shared.types.model import ModelSpec
-from exo.shared.types.text_generation import TextGenerationTaskParams
+from exo.types.chunks import PrefillProgressChunk, TokenChunk, ToolCallChunk
+from exo.types.common import CommandId
+from exo.types.model import ModelSpec
+from exo.types.text_generation import TextGenerationTaskParams
 
 _STREAM_HEADERS = {
     "Cache-Control": "no-cache",

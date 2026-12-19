@@ -8,7 +8,7 @@ from mlx_lm.models.laguna import Model as LagunaCausalModel
 
 from exo.engine.sharding.blocks import LayerCallable, ShardedMoE
 from exo.engine.sharding.tensor import TensorParallelShardingStrategy
-from exo.shared.types.runner_response import ModelLoadingResponse
+from exo.types.runner_response import ModelLoadingResponse
 
 
 class LagunaShardingStrategy(TensorParallelShardingStrategy):

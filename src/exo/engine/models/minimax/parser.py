@@ -23,7 +23,7 @@ from dataclasses import dataclass, field
 
 from exo.api.types import ToolCallItem
 from exo.engine.models.deepseek_v3.parser import parse_dsml_stream
-from exo.shared.types.runner_response import GenerationResponse, ToolCallResponse
+from exo.types.runner_response import GenerationResponse, ToolCallResponse
 
 THINK_START = "<mm:think>"
 THINK_END = "</mm:think>"

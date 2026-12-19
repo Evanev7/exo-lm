@@ -8,7 +8,7 @@ With thinking off it ignores the effort.
 """
 
 from exo.engine.models.family import ReasoningEffortHook
-from exo.shared.types.text_generation import ReasoningEffort, TextGenerationTaskParams
+from exo.types.text_generation import ReasoningEffort, TextGenerationTaskParams
 
 _TEMPLATE_EFFORT: dict[ReasoningEffort, str] = {
     "minimal": "low",
