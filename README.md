@@ -15,7 +15,7 @@ cache. Nothing is downloaded. `exo-lm --help` lists every flag.
 ## The bundle
 
 `nix build` makes `result/exo-lm-macos-arm64-<rev>.tar.gz`: a relocatable CPython with everything
-installed, for macOS 15+ on Apple silicon. It needs nothing on the machine it runs on. Unpack it
+installed, for macOS 26+ on Apple silicon. It needs nothing on the machine it runs on. Unpack it
 anywhere and run `exo-lm-macos-arm64/bin/exo-lm` (or a symlink to it). Any system with Nix builds
 it; `build/bundle.nix` says how.
 

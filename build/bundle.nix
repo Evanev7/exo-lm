@@ -42,10 +42,10 @@ stdenvNoCC.mkDerivation {
     tar -xzf ${python-standalone} -C bundle/${name}
     site=bundle/${name}/python/lib/python3.13/site-packages
 
-    # For macOS 15 on arm64, resolved from the two folders alone and held to the lock's versions: a requirement the
-    # lock does not satisfy fails here. ${python313.interpreter} is only asked about itself; the target's tags and
-    # markers are the flags'.
-    MACOSX_DEPLOYMENT_TARGET=15.0 uv pip install --offline --no-index --no-compile \
+    # For macOS 26 on arm64, resolved from the two folders alone and held to the lock's versions: a requirement the
+    # lock does not satisfy fails here. Not for an older macOS: MLX's wheel for macOS 15 has no JACCL, so no RDMA
+    # between Macs. ${python313.interpreter} is only asked about itself; the target's tags and markers are the flags'.
+    MACOSX_DEPLOYMENT_TARGET=26.0 uv pip install --offline --no-index --no-compile \
       --find-links ${lock-wheels} ${lib.concatMapStringsSep " " (wheel: "--find-links ${wheel}") wheels} \
       --python ${python313.interpreter} --python-platform aarch64-apple-darwin --python-version 3.13 \
       --target "$site" --constraints constraints.txt exo
