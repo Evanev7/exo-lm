@@ -18,6 +18,7 @@ from exo.engine.cache import KVPrefixCache
 from exo.engine.context_length import read_model_context_length
 from exo.engine.models.registry import architecture_for_model
 from exo.engine.patches import apply_mlx_patches
+from exo.engine.progress import progress
 from exo.engine.ranks import Mailbox
 from exo.engine.scheduler import (
     BatchGenerator,
@@ -46,14 +47,23 @@ def load_engine(
     batch: bool,
 ) -> Engine:
     """Load this rank's shard of the model and warm it up. With a group, every rank must be
-    here at once: loading and warming up are collective."""
+    here at once: loading and warming up are collective. Reports its stages, and the weights
+    as they load, to exo.engine.progress."""
+    progress.stage("weights")
+    progress.load(0, spec.weights_bytes)
     loading = load_mlx_items(spec, group)
     try:
         while True:
-            progress = next(loading)
-            logger.debug(f"Loaded {progress.layers_loaded + 1}/{progress.total} layers")
+            loaded_layers = next(loading)
+            # MLX reads the weights as each layer is evaluated: the bytes are the layers' share
+            done = loaded_layers.layers_loaded + 1
+            progress.load(
+                spec.weights_bytes * done // max(loaded_layers.total, 1),
+                spec.weights_bytes,
+            )
     except StopIteration as loaded:
         model, tokenizer = loaded.value
+    progress.load(spec.weights_bytes, spec.weights_bytes)
 
     context_length = read_model_context_length(spec.model_path, spec.context_length)
     logger.info(f"Model takes up to {context_length} tokens of context")
@@ -97,18 +107,23 @@ def load_engine(
             emit=emit,
             context_length=context_length,
         )
+    progress.stage("warmup")
     engine.warmup()
     return engine
 
 
 class Watchdog:
     """Notices that the model's thread has stopped making progress, and calls `on_stall`
-    (from a thread of its own, once).
+    (from a thread of its own, once). It watches from the start of the process: joining the
+    other ranks, loading and warming up get the same time between two signs of life as a
+    running model does.
 
     Nothing else can: a rank whose peer is gone waits in a collective for good (over RDMA no
     error ever comes), and the thread stuck there can't notice anything. A running model makes
     progress at every step (a token) and every chunk of a prefill, and so does an idle one that
     has other ranks (it syncs with them); only a model alone and idle makes none (`resting`).
+    Before it is ready, each layer loaded and each warm-up token is progress; joining the
+    other ranks is one wait with none, so they have the timeout to arrive.
     """
 
     def __init__(self, timeout_seconds: float, on_stall: Callable[[], None]):

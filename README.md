@@ -31,6 +31,25 @@ it; `build/bundle.nix` says how.
 It listens on `--host`/`--port` (127.0.0.1:8000) or on a unix socket with `--uds`. The socket
 exists once the model is loaded and warmed up, so its appearing means the server is ready.
 
+## Start-up progress
+
+From the start of the process, before the API exists, a rank says where it is in its start on a
+listener of its own: `<uds>.metrics`, or the port after `--port`:
+
+```
+curl --unix-socket /tmp/qwen.sock.metrics http://x/
+{"began": ..., "now": ..., "elapsed_s": 13.8, "ranks": {"0": {"stage": "warmup", "at": ...,
+  "seconds": {"front": 2.9, "weights": 6.4, "warmup": 4.6},
+  "bytes_read": 20402204271, "bytes_total": 20402204271, "prompt_progress": {}}}}
+```
+
+`GET /events` is the same as Server-Sent Events (`state`, then each `stage` and `load`), and
+`GET /metrics` as Prometheus text (`exo_lm_*`). The stages are `front`, `connect` (several
+ranks), `weights`, `warmup` and `ready`. A rank reports only itself; a rank other than 0 listens
+only if it is given `--uds` or `--port`. Two limits: the bytes are the loaded layers' share of
+the weights, not bytes counted off the disk, and while a rank waits for the others to connect
+(`connect`) the listener doesn't answer, because MLX holds the interpreter there.
+
 ## Several machines
 
 Run the same command on each machine with its own `--rank`. Rank 0 serves the API; the other
@@ -63,8 +82,10 @@ instead of RDMA: every rank's address in rank order, as this rank reaches it.
   cancellations to the others over the same MLX group the model's tensors travel on
   (`exo.engine.ranks`); there is no other connection between the ranks. An idle
   model's ranks check for a request every `--idle-sync-ms` (5).
-- Nothing restarts. When the model fails, or makes no progress for `--stall-timeout` seconds
-  (another rank is gone, say), requests in flight end with an error and the process exits with
-  status 1. Whatever started it decides what happens next.
+- Nothing restarts. When the model fails, or shows no sign of life for `--stall-timeout` seconds,
+  requests in flight end with an error and the process exits with status 1. Whatever started it
+  decides what happens next. The timeout runs from the start of the process, so it is also how
+  long the other ranks have to join (start rank 0 first: the others connect to it), and it must
+  cover the model's first forward pass.
 - Model families (`exo.engine.models`) are recognised by the model's Hugging Face id, so serve
   a model under another name with `--served-model-name`, not by renaming its directory.

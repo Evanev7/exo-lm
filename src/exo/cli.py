@@ -47,7 +47,7 @@ class Args(argparse.Namespace):
     revision: str | None
     served_model_name: list[str] | None
     host: str
-    port: int
+    port: int | None
     uds: Path | None
     rank: int
     sharding: Literal["tensor", "pipeline"]
@@ -93,9 +93,12 @@ def parse_args(argv: list[str]) -> Args:
         help="the name(s) requests give for the model (default: its id)",
     )
 
-    listen = parser.add_argument_group("where the API listens (rank 0)")
+    listen = parser.add_argument_group(
+        "where it listens",
+        "Rank 0 serves the API here once the model is ready. From the start of the process, a rank also reports its start-up progress beside it: on PATH.metrics, or on the port after --port. A rank other than 0 does so only if it is given --uds or --port.",
+    )
     listen.add_argument("--host", default="127.0.0.1")
-    listen.add_argument("--port", type=int, default=8000)
+    listen.add_argument("--port", type=int, help="default: 8000")
     listen.add_argument(
         "--uds",
         type=Path,
@@ -194,7 +197,7 @@ def parse_args(argv: list[str]) -> Args:
         type=float,
         default=90.0,
         metavar="SECONDS",
-        help="exit when the model makes no progress for this long (another rank is gone, or the GPU is stuck) (default: 90)",
+        help="exit when the model shows no sign of life for this long: while serving (another rank is gone, or the GPU is stuck), and from the start (the other ranks have this long to join; a layer loaded or a warm-up token counts) (default: 90)",
     )
     parser.add_argument("-v", "--verbose", action="count", default=0)
     parser.add_argument("-q", "--quiet", action="store_true")

@@ -40,6 +40,7 @@ from exo.engine.constants import (
 )
 from exo.engine.context_length import check_context_length
 from exo.engine.models.registry import keeps_think_tags, model_type_of
+from exo.engine.progress import progress
 from exo.engine.sharding.pipeline import (
     PipelineFirstLayer,
     PipelineLastLayer,
@@ -323,6 +324,8 @@ def warmup_inference(
     group: mx.distributed.Group | None,
     model_id: ModelId,
 ) -> int:
+    """Generate a few tokens, so that the first request doesn't pay for what the first
+    forward pass does."""
     logger.info(f"warming up inference for instance: {model_id}")
 
     content = InputMessageContent(
@@ -359,6 +362,7 @@ def warmup_inference(
         group=group,
     ):
         tokens_generated += 1
+        progress.tick()
 
     check_for_cancel_every = min(
         math.ceil(tokens_generated / min(time.monotonic() - t, 0.001)), 100

@@ -19,6 +19,7 @@ from exo.types.group import GroupConfig, JacclGroup
 from exo.types.model import ModelSpec
 
 if TYPE_CHECKING:
+    import mlx.core as mx
     from fastapi import FastAPI
 
     from exo.api.streams import Streams
@@ -35,7 +36,11 @@ def serve_api(app: "FastAPI", args: "Args", streams: "Streams") -> None:
     from hypercorn.config import Config
 
     config = Config()
-    bind = f"unix:{args.uds}" if args.uds is not None else f"{args.host}:{args.port}"
+    bind = (
+        f"unix:{args.uds}"
+        if args.uds is not None
+        else f"{args.host}:{args.port or 8000}"
+    )
     config.bind = [bind]
     config.accesslog = None
     config.errorlog = "-"
@@ -99,8 +104,10 @@ def run(
     os.environ["MLX_METAL_FAST_SYNCH"] = "1" if fast_synch else "0"
 
     from exo.api.app import create_app
+    from exo.api.progress import serve_progress
     from exo.api.streams import Streams
     from exo.engine.failures import describe_failure
+    from exo.engine.progress import READY, progress
     from exo.engine.ranks import Mailbox, connect
     from exo.engine.runner import Watchdog, load_engine, prepare_mlx, run_engine
     from exo.request_errors import DEVICE_DISCONNECTED, MODEL_STALLED
@@ -113,23 +120,13 @@ def run(
         + (f", {args.sharding} sharding" if world_size > 1 else "")
         + f", fast synch {'on' if fast_synch else 'off'}"
     )
-    prepare_mlx()
-    try:
-        group = connect(args.rank, group_config) if group_config is not None else None
-    except RuntimeError as error:
-        logger.error(f"Couldn't join the other ranks: {error}")
-        _exit(1)
-    mailbox = Mailbox(group)
-    # Only rank 0 has requests to answer; the other ranks' chunks go nowhere
-    streams = Streams(mailbox) if args.rank == 0 else None
-
-    watchdog: Watchdog | None = None
+    group: mx.distributed.Group | None = None
+    streams: Streams | None = None
 
     def emit(command_id: CommandId, chunk: Chunk | None) -> None:
         # Anything the model says of a request means it is alive, on every rank; only rank 0
         # has someone to tell
-        if watchdog is not None:
-            watchdog.progress()
+        progress.tick()
         if streams is not None:
             streams.deliver(command_id, chunk)
 
@@ -142,12 +139,42 @@ def run(
 
     def on_stall() -> None:
         logger.error(
-            f"The model made no progress for {args.stall_timeout:.0f}s "
-            + ("(is another rank gone?)" if group is not None else "")
+            f"The model made no progress for {args.stall_timeout:.0f}s"
+            + (" (is another rank missing?)" if world_size > 1 else "")
         )
         # Where the model's thread is stuck
         faulthandler.dump_traceback(all_threads=True)
-        fail(DEVICE_DISCONNECTED if group is not None else MODEL_STALLED)
+        fail(DEVICE_DISCONNECTED if world_size > 1 else MODEL_STALLED)
+
+    # From here on, --stall-timeout without a sign of life ends the process: while joining the
+    # other ranks, loading and warming up as much as while serving
+    watchdog = Watchdog(args.stall_timeout, on_stall)
+    progress.rank = args.rank
+    progress.on_tick = watchdog.progress
+    # Rank 0 has the API's address; another rank reports its start only if it is given one
+    if args.rank == 0 or args.uds is not None or args.port is not None:
+        serve_progress(progress, uds=args.uds, host=args.host, port=args.port or 8000)
+
+    prepare_mlx()
+    if group_config is not None:
+        progress.stage("connect")
+        logger.info(
+            f"Joining the other ranks; giving up after {args.stall_timeout:.0f}s"
+        )
+        # MLX holds the GIL while it waits for the other ranks, so no Python thread (the
+        # watchdog's) can run to give up on them: faulthandler's timer needs no GIL
+        faulthandler.dump_traceback_later(args.stall_timeout, exit=True)
+        try:
+            with watchdog.resting():
+                group = connect(args.rank, group_config)
+        except RuntimeError as error:
+            logger.error(f"Couldn't join the other ranks: {error}")
+            _exit(1)
+        finally:
+            faulthandler.cancel_dump_traceback_later()
+    mailbox = Mailbox(group)
+    # Only rank 0 has requests to answer; the other ranks' chunks go nowhere
+    streams = Streams(mailbox) if args.rank == 0 else None
 
     try:
         engine = load_engine(
@@ -167,7 +194,7 @@ def run(
                 context_length=engine.context_length,
             )
             serve_api(app, args, streams)
-        watchdog = Watchdog(args.stall_timeout, on_stall)
+        progress.stage(READY)
         run_engine(
             engine, mailbox, watchdog, idle_sync_seconds=args.idle_sync_ms / 1000
         )
