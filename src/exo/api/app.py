@@ -1,0 +1,369 @@
+"""The HTTP API of one served model: OpenAI Chat Completions and Responses, Claude Messages
+and Ollama, each an adapter (exo.api.adapters) over the same stream of chunks from the model.
+"""
+
+import time
+from collections.abc import AsyncGenerator
+from http import HTTPStatus
+from typing import Any
+from uuid import uuid4
+
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse, StreamingResponse
+
+from exo.api.adapters.chat_completions import (
+    chat_request_to_text_generation,
+    collect_chat_response,
+    generate_chat_stream,
+)
+from exo.api.adapters.claude import (
+    claude_request_to_text_generation,
+    collect_claude_response,
+    generate_claude_stream,
+)
+from exo.api.adapters.ollama import (
+    collect_ollama_chat_response,
+    collect_ollama_generate_response,
+    generate_ollama_chat_stream,
+    generate_ollama_generate_stream,
+    ollama_generate_request_to_text_generation,
+    ollama_request_to_text_generation,
+)
+from exo.api.adapters.responses import (
+    collect_responses_response,
+    generate_responses_stream,
+    responses_request_to_text_generation,
+)
+from exo.api.collected_response import CollectedResponse
+from exo.api.keepalive import with_sse_keepalive
+from exo.api.streams import Streams, TokenStream
+from exo.api.types import (
+    BenchChatCompletionRequest,
+    BenchChatCompletionResponse,
+    CancelCommandResponse,
+    ChatCompletionChoice,
+    ChatCompletionMessage,
+    ChatCompletionRequest,
+    ErrorInfo,
+    ErrorResponse,
+    FinishReason,
+    GenerationStats,
+    ModelList,
+    ModelListModel,
+    ToolCall,
+)
+from exo.api.types.claude_api import ClaudeMessagesRequest
+from exo.api.types.ollama_api import (
+    OllamaCapability,
+    OllamaChatRequest,
+    OllamaGenerateRequest,
+    OllamaModelDetails,
+    OllamaModelTag,
+    OllamaPsModel,
+    OllamaPsResponse,
+    OllamaShowRequest,
+    OllamaShowResponse,
+    OllamaTagsResponse,
+)
+from exo.api.types.openai_responses import ResponsesRequest
+from exo.shared.types.chunks import PrefillProgressChunk, TokenChunk, ToolCallChunk
+from exo.shared.types.common import CommandId
+from exo.shared.types.model import ModelCard
+from exo.shared.types.text_generation import TextGenerationTaskParams
+
+_STREAM_HEADERS = {
+    "Cache-Control": "no-cache",
+    "Connection": "close",
+    "X-Accel-Buffering": "no",
+}
+
+
+def create_app(
+    streams: Streams,
+    card: ModelCard,
+    served_names: list[str],
+    *,
+    context_length: int,
+    vision: bool,
+) -> FastAPI:
+    """The API for the model `card`, which requests name by any of `served_names`. `vision`
+    is whether the model's vision tower loaded."""
+    app = FastAPI(title="exo")
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+    name = served_names[0]
+
+    @app.exception_handler(HTTPException)
+    async def http_exception_handler(_: Request, exc: HTTPException) -> JSONResponse:  # pyright: ignore[reportUnusedFunction]
+        error = ErrorResponse(
+            error=ErrorInfo(
+                message=str(exc.detail),
+                type=HTTPStatus(exc.status_code).phrase,
+                code=exc.status_code,
+            )
+        )
+        return JSONResponse(
+            error.model_dump(), status_code=exc.status_code, headers=exc.headers
+        )
+
+    def start(task_params: TextGenerationTaskParams) -> TokenStream:
+        if task_params.model not in served_names:
+            raise HTTPException(
+                status_code=HTTPStatus.NOT_FOUND,
+                detail=f"No model {str(task_params.model)!r} here: this server serves {name!r}",
+            )
+        if streams.failure is not None:
+            raise HTTPException(
+                status_code=HTTPStatus.SERVICE_UNAVAILABLE, detail=streams.failure
+            )
+        return streams.start(
+            task_params.model_copy(
+                update={"model": card.model_id}
+            ).with_sampling_defaults(card.sampling_defaults)
+        )
+
+    def sse(body: AsyncGenerator[str]) -> StreamingResponse:
+        return StreamingResponse(
+            with_sse_keepalive(body),
+            media_type="text/event-stream",
+            headers=_STREAM_HEADERS,
+        )
+
+    def ndjson(body: AsyncGenerator[str]) -> StreamingResponse:
+        return StreamingResponse(
+            body, media_type="application/x-ndjson", headers=_STREAM_HEADERS
+        )
+
+    def collected(body: AsyncGenerator[str]) -> CollectedResponse:
+        return CollectedResponse(body, media_type="application/json")
+
+    # --- the server ---------------------------------------------------------------------------
+
+    @app.get("/health")
+    async def health() -> JSONResponse:  # pyright: ignore[reportUnusedFunction]
+        """200 while the model takes requests (the server starts once it is loaded)"""
+        if streams.failure is not None:
+            raise HTTPException(
+                status_code=HTTPStatus.SERVICE_UNAVAILABLE, detail=streams.failure
+            )
+        return JSONResponse({"status": "ok"})
+
+    @app.get("/models")
+    @app.get("/v1/models")
+    async def list_models() -> ModelList:  # pyright: ignore[reportUnusedFunction]
+        return ModelList(
+            data=[
+                ModelListModel(
+                    id=served_name,
+                    hugging_face_id=card.model_id,
+                    name=card.model_id.short(),
+                    context_length=context_length,
+                    storage_size_megabytes=card.storage_size.in_mb,
+                    capabilities=["text", *(["vision"] if vision else [])],
+                )
+                for served_name in served_names
+            ]
+        )
+
+    @app.post("/v1/cancel/{command_id}")
+    async def cancel(command_id: CommandId) -> CancelCommandResponse:  # pyright: ignore[reportUnusedFunction]
+        if not streams.cancel(command_id):
+            raise HTTPException(
+                status_code=HTTPStatus.NOT_FOUND,
+                detail="Command not found or already completed",
+            )
+        return CancelCommandResponse(
+            message="Command cancelled.", command_id=command_id
+        )
+
+    # --- OpenAI -------------------------------------------------------------------------------
+
+    @app.post("/v1/chat/completions", response_model=None)
+    async def chat_completions(payload: ChatCompletionRequest):  # pyright: ignore[reportUnusedFunction]
+        stream = start(await chat_request_to_text_generation(payload))
+        chunks = streams.chunks(stream)
+        if payload.stream:
+            return sse(generate_chat_stream(stream.command_id, chunks))
+        return collected(collect_chat_response(stream.command_id, chunks))
+
+    @app.post("/bench/chat/completions", response_model=None)
+    async def bench_chat_completions(payload: BenchChatCompletionRequest):  # pyright: ignore[reportUnusedFunction]
+        """A chat completion whose text isn't parsed (no tool calls, no thinking), answered
+        with the generation's statistics"""
+        task_params = await chat_request_to_text_generation(payload)
+        stream = start(
+            task_params.model_copy(
+                update={
+                    "stream": False,
+                    "bench": True,
+                    "use_prefix_cache": payload.use_prefix_cache,
+                }
+            )
+        )
+        if payload.stream:
+            return sse(generate_chat_stream(stream.command_id, streams.chunks(stream)))
+        return await collect_bench_response(stream)
+
+    async def collect_bench_response(
+        stream: TokenStream,
+    ) -> BenchChatCompletionResponse:
+        text_parts: list[str] = []
+        tool_calls: list[ToolCall] = []
+        finish_reason: FinishReason | None = None
+        stats: GenerationStats | None = None
+
+        async for chunk in streams.chunks(stream):
+            if isinstance(chunk, PrefillProgressChunk):
+                continue
+            if chunk.finish_reason == "error":
+                raise HTTPException(
+                    status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
+                    detail=chunk.error_message or "Internal server error",
+                )
+            if isinstance(chunk, TokenChunk):
+                text_parts.append(chunk.text)
+            if isinstance(chunk, ToolCallChunk):
+                tool_calls.extend(
+                    ToolCall(id=str(uuid4()), index=i, function=tool)
+                    for i, tool in enumerate(chunk.tool_calls)
+                )
+            stats = chunk.stats or stats
+            if chunk.finish_reason is not None:
+                finish_reason = chunk.finish_reason
+
+        return BenchChatCompletionResponse(
+            id=stream.command_id,
+            created=int(time.time()),
+            model=stream.model,
+            choices=[
+                ChatCompletionChoice(
+                    index=0,
+                    message=ChatCompletionMessage(
+                        role="assistant",
+                        content="".join(text_parts),
+                        tool_calls=tool_calls if tool_calls else None,
+                    ),
+                    finish_reason=finish_reason,
+                )
+            ],
+            generation_stats=stats,
+        )
+
+    @app.post("/v1/responses", response_model=None)
+    async def openai_responses(payload: ResponsesRequest):  # pyright: ignore[reportUnusedFunction]
+        stream = start(await responses_request_to_text_generation(payload))
+        chunks = streams.chunks(stream)
+        if payload.stream:
+            return sse(
+                generate_responses_stream(stream.command_id, payload.model, chunks)
+            )
+        return collected(
+            collect_responses_response(stream.command_id, payload.model, chunks)
+        )
+
+    # --- Claude -------------------------------------------------------------------------------
+
+    @app.post("/v1/messages", response_model=None)
+    async def claude_messages(payload: ClaudeMessagesRequest):  # pyright: ignore[reportUnusedFunction]
+        stream = start(await claude_request_to_text_generation(payload))
+        chunks = streams.chunks(stream)
+        if payload.stream:
+            return sse(generate_claude_stream(stream.command_id, payload.model, chunks))
+        return collected(
+            collect_claude_response(stream.command_id, payload.model, chunks)
+        )
+
+    # --- Ollama: the request is read from the body whatever its Content-Type ---------------
+
+    @app.post("/ollama/api/chat", response_model=None)
+    @app.post("/ollama/api/api/chat", response_model=None)
+    @app.post("/ollama/api/v1/chat", response_model=None)
+    @app.post("/ollama/v1/chat/completions", response_model=None)
+    async def ollama_chat(request: Request):  # pyright: ignore[reportUnusedFunction]
+        payload = OllamaChatRequest.model_validate_json(await request.body())
+        stream = start(ollama_request_to_text_generation(payload))
+        chunks = streams.chunks(stream)
+        if payload.stream:
+            return ndjson(generate_ollama_chat_stream(stream.command_id, chunks))
+        return collected(collect_ollama_chat_response(stream.command_id, chunks))
+
+    @app.post("/ollama/api/generate", response_model=None)
+    async def ollama_generate(request: Request):  # pyright: ignore[reportUnusedFunction]
+        payload = OllamaGenerateRequest.model_validate_json(await request.body())
+        stream = start(ollama_generate_request_to_text_generation(payload))
+        chunks = streams.chunks(stream)
+        if payload.stream:
+            return ndjson(generate_ollama_generate_stream(stream.command_id, chunks))
+        return collected(collect_ollama_generate_response(stream.command_id, chunks))
+
+    @app.get("/ollama/api/tags")
+    @app.get("/ollama/api/api/tags")
+    @app.get("/ollama/api/v1/tags")
+    async def ollama_tags() -> OllamaTagsResponse:  # pyright: ignore[reportUnusedFunction]
+        now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        return OllamaTagsResponse(
+            models=[
+                OllamaModelTag(
+                    name=served_name,
+                    model=served_name,
+                    modified_at=now,
+                    size=card.storage_size.in_bytes,
+                    digest="sha256:000000000000",
+                    details=OllamaModelDetails(),
+                )
+                for served_name in served_names
+            ]
+        )
+
+    @app.post("/ollama/api/show")
+    async def ollama_show(request: Request) -> OllamaShowResponse:  # pyright: ignore[reportUnusedFunction]
+        payload = OllamaShowRequest.model_validate_json(await request.body())
+        model_name = payload.name or payload.model
+        if not model_name:
+            raise HTTPException(
+                status_code=HTTPStatus.BAD_REQUEST, detail="name or model is required"
+            )
+        if model_name not in served_names:
+            raise HTTPException(
+                status_code=HTTPStatus.NOT_FOUND,
+                detail=f"Model not found: {model_name}",
+            )
+        capabilities: list[OllamaCapability] = ["completion", "tools"]
+        if vision:
+            capabilities.append("vision")
+        model_info: dict[str, Any] = {
+            "general.architecture": "unknown",
+            "general.basename": str(card.model_id),
+        }
+        if context_length > 0:
+            model_info["unknown.context_length"] = context_length
+        return OllamaShowResponse(
+            modelfile=f"FROM {card.model_id}",
+            template="{{ .Prompt }}",
+            details=OllamaModelDetails(),
+            model_info=model_info,
+            capabilities=capabilities,
+        )
+
+    @app.get("/ollama/api/ps")
+    async def ollama_ps() -> OllamaPsResponse:  # pyright: ignore[reportUnusedFunction]
+        return OllamaPsResponse(
+            models=[
+                OllamaPsModel(name=served_name, model=served_name, size=0)
+                for served_name in served_names
+            ]
+        )
+
+    @app.head("/ollama/")
+    @app.head("/ollama/api/version")
+    @app.get("/ollama/api/version")
+    async def ollama_version() -> dict[str, str]:  # pyright: ignore[reportUnusedFunction]
+        return {"version": "1.0.0"}
+
+    return app

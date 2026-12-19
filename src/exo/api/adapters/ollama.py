@@ -184,9 +184,9 @@ def ollama_request_to_text_generation(
 async def generate_ollama_chat_stream(
     _command_id: CommandId,
     chunk_stream: AsyncGenerator[
-        ErrorChunk | ToolCallChunk | TokenChunk | PrefillProgressChunk, None
+        ErrorChunk | ToolCallChunk | TokenChunk | PrefillProgressChunk
     ],
-) -> AsyncGenerator[str, None]:
+) -> AsyncGenerator[str]:
     """Generate streaming responses in Ollama format (newline-delimited JSON)."""
     thinking_parts: list[str] = []
 
@@ -267,7 +267,7 @@ async def generate_ollama_chat_stream(
 async def collect_ollama_chat_response(
     _command_id: CommandId,
     chunk_stream: AsyncGenerator[
-        ErrorChunk | ToolCallChunk | TokenChunk | PrefillProgressChunk, None
+        ErrorChunk | ToolCallChunk | TokenChunk | PrefillProgressChunk
     ],
 ) -> AsyncGenerator[str]:
     """Collect streaming chunks into a single non-streaming Ollama response.
@@ -372,9 +372,9 @@ def ollama_generate_request_to_text_generation(
 async def generate_ollama_generate_stream(
     _command_id: CommandId,
     chunk_stream: AsyncGenerator[
-        ErrorChunk | ToolCallChunk | TokenChunk | PrefillProgressChunk, None
+        ErrorChunk | ToolCallChunk | TokenChunk | PrefillProgressChunk
     ],
-) -> AsyncGenerator[str, None]:
+) -> AsyncGenerator[str]:
     """Generate streaming responses for /api/generate in Ollama NDJSON format."""
     thinking_parts: list[str] = []
 
@@ -445,7 +445,7 @@ async def generate_ollama_generate_stream(
 async def collect_ollama_generate_response(
     _command_id: CommandId,
     chunk_stream: AsyncGenerator[
-        ErrorChunk | ToolCallChunk | TokenChunk | PrefillProgressChunk, None
+        ErrorChunk | ToolCallChunk | TokenChunk | PrefillProgressChunk
     ],
 ) -> AsyncGenerator[str]:
     """Collect chunks into a single non-streaming /api/generate response."""

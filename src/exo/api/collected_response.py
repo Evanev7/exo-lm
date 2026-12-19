@@ -27,16 +27,6 @@ class GenerationFailedError(ValueError):
         self.code: GenerationErrorCode | None = generation_error_code(message)
 
 
-# The HTTP status of a whole response whose generation failed, for the errors that aren't
-# the server's fault (500 otherwise)
-_STATUS_OF_CODE: dict[GenerationErrorCode, HTTPStatus] = {
-    # No ready instance by the time the request reached the master
-    "model_not_ready": HTTPStatus.SERVICE_UNAVAILABLE,
-    # A device serving the model can't be reached now: worth trying again later
-    "device_unreachable": HTTPStatus.SERVICE_UNAVAILABLE,
-}
-
-
 class CollectedResponse(StreamingResponse):
     """A non-streaming response that sends nothing until its body is complete.
 
@@ -56,11 +46,7 @@ class CollectedResponse(StreamingResponse):
                 await self._send(send, body)
                 return
             code = error.code if isinstance(error, GenerationFailedError) else None
-            status = (
-                _STATUS_OF_CODE.get(code, HTTPStatus.INTERNAL_SERVER_ERROR)
-                if code is not None
-                else HTTPStatus.INTERNAL_SERVER_ERROR
-            )
+            status = HTTPStatus.INTERNAL_SERVER_ERROR
             self.status_code = status
             body = ErrorResponse(
                 error=ErrorInfo(

@@ -4,12 +4,14 @@ All external API formats (Chat Completions, Claude Messages, OpenAI Responses)
 are converted to TextGenerationTaskParams at the API boundary via adapters.
 """
 
-from typing import Annotated, Any, Literal
+from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 from pydantic import BaseModel, Field, WrapValidator
 
-from exo.shared.logging import logger
 from exo.shared.types.common import ModelId, TruncatingString
+
+if TYPE_CHECKING:
+    from exo.shared.types.model import SamplingDefaults
 
 MessageRole = Literal["user", "assistant", "system", "developer", "tool"]
 ReasoningEffort = Literal["none", "minimal", "low", "medium", "high", "xhigh"]
@@ -99,7 +101,7 @@ class TextGenerationTaskParams(BaseModel, frozen=True):
     """Canonical internal task params for text generation.
 
     Every API adapter converts its wire type into this before handing
-    off to the master/worker pipeline.
+    off to the engine.
     """
 
     model: ModelId
@@ -125,43 +127,16 @@ class TextGenerationTaskParams(BaseModel, frozen=True):
     repetition_context_size: int | None = None
     presence_penalty: float | None = None
     frequency_penalty: float | None = None
-    # Sent inline with the request to the nodes that run it
+    # Sent inline with the request to the ranks that run it
     images: list[Base64Image] = Field(default_factory=list)
 
-    prefill_endpoint: str | None = None
-
-    def with_card_sampling_defaults(self) -> "TextGenerationTaskParams":
-        from exo.shared.models import model_cards
-
-        card = model_cards.card_cache.get(self.model)
-        if card is None:
-            return self
-
-        flat = card.sampling_defaults
-        if self.enable_thinking is True and flat.thinking is not None:
-            card_values = flat.thinking
-        elif self.enable_thinking is False and flat.non_thinking is not None:
-            card_values = flat.non_thinking
-        else:
-            card_values = flat
-
-        def resolve[T](request: T | None, card_value: T | None) -> T | None:
-            return request if request is not None else card_value
-
+    def with_sampling_defaults(
+        self, defaults: "SamplingDefaults"
+    ) -> "TextGenerationTaskParams":
+        """This request, with the server's value for each sampling parameter it doesn't set"""
         updates = {
-            "temperature": resolve(self.temperature, card_values.temperature),
-            "top_p": resolve(self.top_p, card_values.top_p),
-            "top_k": resolve(self.top_k, card_values.top_k),
-            "min_p": resolve(self.min_p, card_values.min_p),
-            "repetition_penalty": resolve(
-                self.repetition_penalty, card_values.repetition_penalty
-            ),
-            "presence_penalty": resolve(
-                self.presence_penalty, card_values.presence_penalty
-            ),
-            "frequency_penalty": resolve(
-                self.frequency_penalty, card_values.frequency_penalty
-            ),
+            name: value
+            for name, value in defaults.model_dump().items()
+            if value is not None and getattr(self, name) is None
         }
-        logger.debug(f"Using sampling params for {self.model}:\n{updates}")
-        return self.model_copy(update=updates)
+        return self.model_copy(update=updates) if updates else self

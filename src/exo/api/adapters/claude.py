@@ -267,7 +267,7 @@ async def collect_claude_response(
     command_id: CommandId,
     model: str,
     chunk_stream: AsyncGenerator[
-        ErrorChunk | ToolCallChunk | TokenChunk | PrefillProgressChunk, None
+        ErrorChunk | ToolCallChunk | TokenChunk | PrefillProgressChunk
     ],
 ) -> AsyncGenerator[str]:
     # This is an AsyncGenerator[str] rather than returning a ChatCompletionReponse because
@@ -349,9 +349,9 @@ async def generate_claude_stream(
     command_id: CommandId,
     model: str,
     chunk_stream: AsyncGenerator[
-        ErrorChunk | ToolCallChunk | TokenChunk | PrefillProgressChunk, None
+        ErrorChunk | ToolCallChunk | TokenChunk | PrefillProgressChunk
     ],
-) -> AsyncGenerator[str, None]:
+) -> AsyncGenerator[str]:
     """Generate Claude Messages API streaming events from TokenChunks."""
     # Initial message_start event
     initial_message = ClaudeMessageStart(

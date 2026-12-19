@@ -6,6 +6,8 @@ import time
 from collections.abc import AsyncGenerator
 from typing import Any
 
+import httpx
+
 from exo.api.collected_response import GenerationFailedError, request_error
 from exo.api.types import (
     ChatCompletionChoice,
@@ -23,7 +25,6 @@ from exo.api.types import (
     ToolCall,
     Usage,
 )
-from exo.download.download_utils import create_http_session
 from exo.shared.request_errors import generation_error_code
 from exo.shared.types.chunks import (
     ErrorChunk,
@@ -50,13 +51,10 @@ def extract_base64_from_data_url(data_url: str) -> Base64Image:
 
 async def fetch_image_url(url: str) -> Base64Image:
     headers = {"User-Agent": "exo/1.0"}
-    async with (
-        create_http_session(timeout_profile="short") as session,
-        session.get(url, headers=headers) as resp,
-    ):
-        resp.raise_for_status()
-        data = await resp.read()
-        return Base64Image(base64.b64encode(data).decode("ascii"))
+    async with httpx.AsyncClient(timeout=30, follow_redirects=True) as client:
+        response = await client.get(url, headers=headers)
+        response.raise_for_status()
+        return Base64Image(base64.b64encode(response.content).decode("ascii"))
 
 
 async def chat_request_to_text_generation(
@@ -220,9 +218,9 @@ def chunk_to_response(
 async def generate_chat_stream(
     command_id: CommandId,
     chunk_stream: AsyncGenerator[
-        PrefillProgressChunk | ErrorChunk | ToolCallChunk | TokenChunk, None
+        PrefillProgressChunk | ErrorChunk | ToolCallChunk | TokenChunk
     ],
-) -> AsyncGenerator[str, None]:
+) -> AsyncGenerator[str]:
     """Generate Chat Completions API streaming events from chunks."""
     last_usage: Usage | None = None
 
@@ -299,7 +297,7 @@ async def generate_chat_stream(
 async def collect_chat_response(
     command_id: CommandId,
     chunk_stream: AsyncGenerator[
-        ErrorChunk | ToolCallChunk | TokenChunk | PrefillProgressChunk, None
+        ErrorChunk | ToolCallChunk | TokenChunk | PrefillProgressChunk
     ],
 ) -> AsyncGenerator[str]:
     # This is an AsyncGenerator[str] rather than returning a ChatCompletionReponse because

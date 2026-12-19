@@ -1,34 +1,33 @@
-from collections.abc import AsyncIterator
-from typing import Final
-
-import anyio
-
-_DONE: Final = object()
+import asyncio
+from collections.abc import AsyncGenerator
 
 
 async def with_sse_keepalive(
-    generator: AsyncIterator[str],
+    generator: AsyncGenerator[str],
     keepalive_message: str = ": keep-alive\n\n",
     interval: float = 10.0,
-) -> AsyncIterator[str]:
+) -> AsyncGenerator[str]:
+    """`generator`'s items, with an SSE comment whenever it has been quiet for `interval`
+    seconds (a long prefill, say), so that nothing between the client and here drops the
+    connection. Closing it (the client left) closes `generator`."""
     yield keepalive_message
-    send, recv = anyio.create_memory_object_stream[str | object]()
-
-    async def _consume() -> None:
-        async for item in generator:
-            await send.send(item)
-        await send.send(_DONE)
-
-    async with anyio.create_task_group() as tg:
-        tg.start_soon(_consume)
+    pending: asyncio.Task[str] | None = None
+    try:
         while True:
-            item: str | object | None = None
-            with anyio.move_on_after(interval):
-                item = await recv.receive()
-            if item is None:
+            if pending is None:
+                pending = asyncio.ensure_future(anext(generator))
+            done, _ = await asyncio.wait({pending}, timeout=interval)
+            if not done:
                 yield keepalive_message
-            elif item is _DONE:
-                break
-            else:
-                assert isinstance(item, str)
-                yield item
+                continue
+            finished, pending = pending, None
+            try:
+                item = finished.result()
+            except StopAsyncIteration:
+                return
+            yield item
+    finally:
+        if pending is not None:
+            pending.cancel()
+            await asyncio.wait({pending})
+        await generator.aclose()

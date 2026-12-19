@@ -82,10 +82,10 @@ class Memory(FrozenModel):
             return Memory.from_bytes(self.in_bytes - other.in_bytes)
         return NotImplemented
 
-    def __mul__(self, other: int | float):
+    def __mul__(self, other: float):
         return Memory.from_bytes(round(self.in_bytes * other))
 
-    def __rmul__(self, other: int | float):
+    def __rmul__(self, other: float):
         return self * other
 
     @overload

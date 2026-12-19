@@ -402,7 +402,7 @@ async def collect_responses_response(
     command_id: CommandId,
     model: str,
     chunk_stream: AsyncGenerator[
-        ErrorChunk | ToolCallChunk | TokenChunk | PrefillProgressChunk, None
+        ErrorChunk | ToolCallChunk | TokenChunk | PrefillProgressChunk
     ],
 ) -> AsyncGenerator[str]:
     # This is an AsyncGenerator[str] rather than returning a ChatCompletionReponse because
@@ -483,9 +483,9 @@ async def generate_responses_stream(
     command_id: CommandId,
     model: str,
     chunk_stream: AsyncGenerator[
-        ErrorChunk | ToolCallChunk | TokenChunk | PrefillProgressChunk, None
+        ErrorChunk | ToolCallChunk | TokenChunk | PrefillProgressChunk
     ],
-) -> AsyncGenerator[str, None]:
+) -> AsyncGenerator[str]:
     """Generate OpenAI Responses API streaming events from TokenChunks."""
     response_id = f"resp_{command_id}"
     item_id = f"item_{command_id}"

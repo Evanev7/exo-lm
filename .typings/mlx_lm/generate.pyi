@@ -44,6 +44,7 @@ def wired_limit(
     to exiting the context manager.
     """
     ...
+
 @dataclass
 class GenerationResponse:
     """
@@ -226,6 +227,7 @@ def generate(
     ...
 
 def _merge_caches(caches: List[List[Any]]) -> List[Any]: ...
+
 @dataclass
 class BatchStats:
     """

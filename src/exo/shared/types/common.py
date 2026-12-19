@@ -1,10 +1,8 @@
 from typing import Any, Self
 from uuid import uuid4
 
-from pydantic import GetCoreSchemaHandler, field_validator
+from pydantic import GetCoreSchemaHandler
 from pydantic_core import CoreSchema, core_schema
-
-from exo.utils.pydantic_ext import FrozenModel
 
 
 class Id(str):
@@ -21,14 +19,6 @@ class Id(str):
         )
 
 
-class NodeId(Id):
-    pass
-
-
-class SystemId(Id):
-    pass
-
-
 class ModelId(Id):
     def normalize(self) -> str:
         """This id as a single file or directory name (e.g. the model's folder).
@@ -43,10 +33,6 @@ class ModelId(Id):
 
     def short(self) -> str:
         return self.split("/")[-1]
-
-
-class DeploymentId(Id):
-    """A model a user launched, which the cluster keeps running (exo.shared.types.deployments)"""
 
 
 class CommandId(Id):
@@ -69,23 +55,3 @@ class TruncatingString(str):
         return (
             f"<{type(self).__name__}: {self[:tl] + '...' if len(self) > tl else self}>"
         )
-
-
-class SessionId(FrozenModel):
-    master_node_id: NodeId
-    election_clock: int
-
-
-class Host(FrozenModel):
-    ip: str
-    port: int
-
-    def __str__(self) -> str:
-        return f"{self.ip}:{self.port}"
-
-    @field_validator("port")
-    @classmethod
-    def check_port(cls, v: int) -> int:
-        if not (0 <= v <= 65535):
-            raise ValueError("Port must be between 0 and 65535")
-        return v

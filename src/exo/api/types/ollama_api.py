@@ -5,7 +5,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
-from exo.shared.models.model_cards import ModelId
+from exo.shared.types.common import ModelId
 
 # https://github.com/ollama/ollama/blob/main/docs/api.md
 
