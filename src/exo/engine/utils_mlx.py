@@ -20,8 +20,6 @@ try:
 except ImportError:
     pass  # transformers < 5.0 or bytes_to_unicode not available
 
-from mlx_lm.models.cache import KVCache
-from mlx_lm.models.deepseek_v3 import DeepseekV3Model
 from mlx_lm.tokenizer_utils import TokenizerWrapper
 
 from exo.engine.constants import TRUST_REMOTE_CODE
@@ -204,23 +202,6 @@ def shard_and_load(
 
     model = load_model_checked(model_path)
     logger.debug(model)
-    if hasattr(model, "model") and isinstance(model.model, DeepseekV3Model):  # type: ignore
-        pass
-        # TODO: See if we should quantize the model.
-        # def is_attention_layer(path: str) -> bool:
-        #     path = path.lower()
-
-        #     return "self_attn" in path and "layernorm" not in path
-
-        # def quant_predicate(path: str, module: nn.Module):
-        #     if not isinstance(module, nn.Linear):
-        #         return False
-
-        #     return is_attention_layer(path)
-        # model, config = quantize_model(
-        #        model, config, group_size=KV_GROUP_SIZE, bits=ATTENTION_KV_BITS, quant_predicate=quant_predicate, mode=QUANTIZE_MODEL_MODE
-        #    )
-
     assert isinstance(model, nn.Module)
 
     tokenizer = get_tokenizer(model_path, shard_metadata)
@@ -664,45 +645,6 @@ def fix_unmatched_think_end_tokens(
 
         result.append(token)
     return mx.array(result)
-
-
-class NullKVCache(KVCache):
-    """
-    A KVCache that pretends to exist but holds zero tokens.
-    It satisfies .state/.meta_state and never allocates real keys/values.
-    """
-
-    def __init__(self, dtype: mx.Dtype = mx.float16):
-        super().__init__()
-        # zero-length K/V so shapes/dtypes are defined but empty
-        self.keys = mx.zeros((1, 1, 0, 1), dtype=dtype)
-        self.values = mx.zeros((1, 1, 0, 1), dtype=dtype)
-        self.offset = 0
-
-    @property
-    def state(self) -> tuple[mx.array, mx.array]:
-        # matches what mx.save_safetensors / mx.eval expect
-        assert self.keys is not None and self.values is not None
-        return self.keys, self.values
-
-    @state.setter
-    def state(self, v: tuple[mx.array, mx.array]) -> None:
-        raise NotImplementedError("We should not be setting a NullKVCache.")
-
-
-def mlx_force_oom(size: int = 200000) -> None:
-    """
-    Force an Out-Of-Memory (OOM) error in MLX by performing large tensor operations.
-    """
-    mx.set_default_device(mx.gpu)
-    a = mx.random.uniform(shape=(size, size), dtype=mx.float32)
-    b = mx.random.uniform(shape=(size, size), dtype=mx.float32)
-    mx.eval(a, b)
-    c = mx.matmul(a, b)
-    d = mx.matmul(a, c)
-    e = mx.matmul(b, c)
-    f = mx.sigmoid(d + e)
-    mx.eval(f)
 
 
 def set_wired_limit_for_model(model_size: Memory):
