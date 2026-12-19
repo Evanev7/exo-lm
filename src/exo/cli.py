@@ -35,7 +35,6 @@ from exo.types.model import (
     ModelConfigError,
     ModelSpec,
     SamplingDefaults,
-    detect_vision,
     layer_count,
     read_config,
     resolve_model,
@@ -60,10 +59,6 @@ class Args(argparse.Namespace):
     n_layers: int | None
     context_length: int
     trust_remote_code: bool
-    vision_weights: str | None
-    vision_processor: str | None
-    vision_model_type: str | None
-    image_token_id: int | None
     temperature: float | None
     top_p: float | None
     top_k: int | None
@@ -162,18 +157,6 @@ def parse_args(argv: list[str]) -> Args:
         default=True,
         help="let the tokenizer run code from the model's directory (default: yes)",
     )
-    model.add_argument(
-        "--vision-weights",
-        metavar="MODEL",
-        help="the vision tower's weights, for a model that doesn't hold them (a directory or cached Hugging Face id)",
-    )
-    model.add_argument(
-        "--vision-processor",
-        metavar="MODEL",
-        help="the image processor, when it isn't with the vision weights",
-    )
-    model.add_argument("--vision-model-type", help="e.g. kimi_vl")
-    model.add_argument("--image-token-id", type=int)
 
     sampling = parser.add_argument_group(
         "sampling", "What a request that doesn't set a parameter gets"
@@ -288,18 +271,6 @@ def build_spec(args: Args, world_size: int) -> tuple[ModelSpec, dict[str, object
         storage_size=weights_size(model_path),
         context_length=args.context_length,
         trust_remote_code=args.trust_remote_code,
-        vision=detect_vision(
-            config,
-            model_path,
-            weights_path=resolve_model(args.vision_weights)[1]
-            if args.vision_weights is not None
-            else None,
-            processor_path=resolve_model(args.vision_processor)[1]
-            if args.vision_processor is not None
-            else None,
-            model_type=args.vision_model_type,
-            image_token_id=args.image_token_id,
-        ),
         sampling_defaults=SamplingDefaults(
             temperature=args.temperature,
             top_p=args.top_p,

@@ -30,7 +30,6 @@ from exo.engine.ranks import Mailbox
 from exo.engine.tool_parsers import ToolParser
 from exo.engine.types import Model
 from exo.engine.utils_mlx import apply_chat_template
-from exo.engine.vision import VisionProcessor
 from exo.request_errors import user_facing_detail
 from exo.types.chunks import (
     Chunk,
@@ -87,7 +86,6 @@ class Engine(ABC):
     model_id: ModelId
     mailbox: Mailbox
     emit: Emit
-    vision_processor: VisionProcessor | None = None
     # The longest context the model takes; 0 if unknown (see context_length)
     context_length: int = 0
     check_for_cancel_every: int = 50
@@ -264,7 +262,6 @@ class SequentialGenerator(Engine):
             distributed_prompt_progress_callback=sync_and_check_cancelled,
             on_generation_token=on_generation_token,
             group=self.group,
-            vision_processor=self.vision_processor,
             context_length=self.context_length,
         )
 
@@ -293,7 +290,6 @@ class BatchGenerator(Engine):
             tokenizer=self.tokenizer,
             group=self.group,
             kv_prefix_cache=self.kv_prefix_cache,
-            vision_processor=self.vision_processor,
             context_length=self.context_length,
         )
 

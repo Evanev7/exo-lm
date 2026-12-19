@@ -85,10 +85,8 @@ def create_app(
     served_names: list[str],
     *,
     context_length: int,
-    vision: bool,
 ) -> FastAPI:
-    """The API for the model `spec`, which requests name by any of `served_names`. `vision`
-    is whether the model's vision tower loaded."""
+    """The API for the model `spec`, which requests name by any of `served_names`."""
     app = FastAPI(title="exo")
     app.add_middleware(
         CORSMiddleware,
@@ -117,6 +115,11 @@ def create_app(
             raise HTTPException(
                 status_code=HTTPStatus.NOT_FOUND,
                 detail=f"No model {str(task_params.model)!r} here: this server serves {name!r}",
+            )
+        if task_params.images:
+            raise HTTPException(
+                status_code=HTTPStatus.BAD_REQUEST,
+                detail="This server takes text only: the request has images",
             )
         if streams.failure is not None:
             raise HTTPException(
@@ -165,7 +168,7 @@ def create_app(
                     name=spec.model_id.short(),
                     context_length=context_length,
                     storage_size_megabytes=round(spec.storage_size / 1024**2),
-                    capabilities=["text", *(["vision"] if vision else [])],
+                    capabilities=["text"],
                 )
                 for served_name in served_names
             ]
@@ -335,8 +338,6 @@ def create_app(
                 detail=f"Model not found: {model_name}",
             )
         capabilities: list[OllamaCapability] = ["completion", "tools"]
-        if vision:
-            capabilities.append("vision")
         model_info: dict[str, Any] = {
             "general.architecture": "unknown",
             "general.basename": str(spec.model_id),

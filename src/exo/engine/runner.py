@@ -53,7 +53,7 @@ def load_engine(
             progress = next(loading)
             logger.debug(f"Loaded {progress.layers_loaded + 1}/{progress.total} layers")
     except StopIteration as loaded:
-        model, tokenizer, vision_processor = loaded.value
+        model, tokenizer = loaded.value
 
     context_length = read_model_context_length(spec.model_path, spec.context_length)
     logger.info(f"Model takes up to {context_length} tokens of context")
@@ -82,7 +82,6 @@ def load_engine(
             model_id=spec.model_id,
             mailbox=mailbox,
             emit=emit,
-            vision_processor=vision_processor,
             context_length=context_length,
             max_concurrent=max_concurrent,
         )
@@ -96,7 +95,6 @@ def load_engine(
             model_id=spec.model_id,
             mailbox=mailbox,
             emit=emit,
-            vision_processor=vision_processor,
             context_length=context_length,
         )
     engine.warmup()

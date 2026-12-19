@@ -1,8 +1,8 @@
 """The model this process serves, as the command line and the model's directory describe it.
 
 Nothing is downloaded: the weights are a directory on this machine (a snapshot in the Hugging
-Face cache, usually), and what exo's model cards used to say about a model (its vision weights,
-its default sampling) comes from flags.
+Face cache, usually), and what exo's model cards used to say about a model (its default
+sampling) comes from flags.
 """
 
 import json
@@ -32,16 +32,6 @@ class ModelConfigError(ValueError):
     """The model's directory doesn't say what is needed to serve it"""
 
 
-class VisionCardConfig(FrozenModel):
-    image_token_id: int
-    model_type: str
-    # Directory with the vision tower's weights and config
-    weights_path: Path
-    image_token: str | None = None
-    # Directory with the image processor, when it isn't with the weights
-    processor_path: Path | None = None
-
-
 class SamplingDefaults(FrozenModel):
     """What a request that doesn't set a sampling parameter gets"""
 
@@ -67,7 +57,6 @@ class ModelSpec(FrozenModel):
     # 0 if unknown; the model's config.json is read for it too (exo.engine.context_length)
     context_length: int = 0
     trust_remote_code: bool = True
-    vision: VisionCardConfig | None = None
     sampling_defaults: SamplingDefaults = SamplingDefaults()
 
     # This rank, of the world_size the model is split across
@@ -145,45 +134,6 @@ def layer_count(config: dict[str, object]) -> int:
         return len(cast(list[object], block_types))
     raise ModelConfigError(
         "config.json doesn't give the model's number of layers; pass --n-layers"
-    )
-
-
-def detect_vision(
-    config: dict[str, object],
-    model_path: Path,
-    *,
-    weights_path: Path | None = None,
-    processor_path: Path | None = None,
-    model_type: str | None = None,
-    image_token_id: int | None = None,
-) -> VisionCardConfig | None:
-    """The model's vision tower, or None for a model without one.
-
-    A checkpoint that comes with its vision tower says so in its config.json (`vision_config`
-    and `image_token_id`). One whose tower is kept apart (Kimi's text-only MLX conversions)
-    names it on the command line: the weights' directory, and whatever of the rest that
-    directory's config.json doesn't say."""
-    if weights_path is not None and "vision_config" not in config:
-        config = read_config(weights_path)
-    vision_config = config.get("vision_config")
-    if image_token_id is None:
-        found = config.get("image_token_id")
-        image_token_id = found if isinstance(found, int) else None
-    if model_type is None and isinstance(vision_config, dict):
-        vision_config = cast(dict[str, object], vision_config)
-        model_type = str(config.get("model_type", vision_config.get("model_type", "")))
-    if image_token_id is None or model_type is None:
-        if weights_path is not None:
-            raise ModelConfigError(
-                "The vision weights' config.json doesn't say how to use them; "
-                "pass --vision-model-type and --image-token-id"
-            )
-        return None
-    return VisionCardConfig(
-        image_token_id=image_token_id,
-        model_type=model_type,
-        weights_path=weights_path if weights_path is not None else model_path,
-        processor_path=processor_path,
     )
 
 

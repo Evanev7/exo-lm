@@ -1,7 +1,7 @@
 """What the master and the API need to know about a model family.
 
 Pure Python: the master runs without MLX (the ``mlx-none`` extra), so nothing here, and
-nothing in any family's ``spec.py``, may import mlx, mlx-lm or mlx-vlm.
+nothing in any family's ``spec.py``, may import mlx or mlx-lm.
 """
 
 from dataclasses import dataclass
@@ -62,9 +62,6 @@ class FamilySpec:
     placement: PlacementRules = PlacementRules()
     eos_rules: tuple[EosRule, ...] = ()
     added_eos_tokens: tuple[AddedEosTokens, ...] = ()
-    # mlx-vlm module to load the vision tower from, for vision model_types whose module
-    # has another name: (model_type, mlx-vlm module).
-    mlx_vlm_model_type_aliases: tuple[tuple[str, str], ...] = ()
     # False when the family's models must run without MLX fast synch (GPU work that spins on
     # shared memory for CPU results, which exo turns on for RDMA instances): e.g. when their
     # tensor-parallel graphs can deadlock with it.

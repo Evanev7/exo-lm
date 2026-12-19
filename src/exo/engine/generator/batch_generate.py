@@ -1,4 +1,3 @@
-import contextlib
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -36,7 +35,6 @@ from exo.engine.generator.generate import (
     ban_token_ids,
     eos_ids_from_tokenizer,
     extract_top_logprobs,
-    patch_embed_tokens,
     prefill,
 )
 from exo.engine.models.registry import keeps_think_tags, model_type_of
@@ -48,12 +46,6 @@ from exo.engine.types import KVCacheType, Model
 from exo.engine.utils_mlx import (
     fix_unmatched_think_end_tokens,
     system_prompt_token_count,
-)
-from exo.engine.vision import (
-    MediaRegion,
-    VisionProcessor,
-    VisionResult,
-    prepare_vision,
 )
 from exo.types.runner_response import GenerationResponse
 from exo.types.text_generation import TextGenerationTaskParams
@@ -84,7 +76,6 @@ class _EngineTask:
     generation_start_time: float = 0.0
     prefill_tps: float = 0.0
     prefix_cache_hit: Literal["none", "partial", "exact"] = "none"
-    media_regions: list[MediaRegion] = field(default_factory=list)
     first_gen_token_time: float | None = None
     last_gen_token_time: float | None = None
 
@@ -95,7 +86,6 @@ class ExoBatchGenerator:
     tokenizer: TokenizerWrapper
     group: mx.distributed.Group | None
     kv_prefix_cache: KVPrefixCache | None
-    vision_processor: VisionProcessor | None = None
     # The longest context the model takes; 0 if unknown
     context_length: int = 0
 
@@ -135,28 +125,6 @@ class ExoBatchGenerator:
                 all_prompt_tokens, self.tokenizer
             )
 
-        vision: VisionResult | None = None
-        media_regions: list[MediaRegion] = []
-
-        if self.vision_processor is not None:
-            try:
-                vision = prepare_vision(
-                    images=task_params.images,
-                    chat_template_messages=task_params.chat_template_messages,
-                    vision_processor=self.vision_processor,
-                    tokenizer=self.tokenizer,
-                    model=self.model,
-                    model_id=task_params.model,
-                    task_params=task_params,
-                )
-            except Exception:
-                logger.opt(exception=True).warning(
-                    "Vision processing failed, falling back to text-only"
-                )
-
-        if vision is not None:
-            all_prompt_tokens = vision.prompt_tokens
-            media_regions = vision.media_regions
         # Before any work on a request the model can't take (and any collective)
         check_context_length(
             len(all_prompt_tokens), task_params.max_output_tokens, self.context_length
@@ -173,9 +141,7 @@ class ExoBatchGenerator:
             not is_bench or task_params.use_prefix_cache
         ):
             cache, remaining_tokens, matched_index, is_exact_hit = (
-                self.kv_prefix_cache.get_kv_cache(
-                    self.model, all_prompt_tokens, media_regions=media_regions
-                )
+                self.kv_prefix_cache.get_kv_cache(self.model, all_prompt_tokens)
             )
             prefix_hit_length = len(all_prompt_tokens) - len(remaining_tokens)
             if prefix_hit_length > 0:
@@ -199,28 +165,16 @@ class ExoBatchGenerator:
             top_k=task_params.top_k if task_params.top_k is not None else 0,
         )
 
-        vision_ctx = (
-            patch_embed_tokens(
-                self.model,
-                vision.embeddings,
-                prefix_hit_length,
-                len(prompt_tokens) - 1,
-                image_token_id=vision.image_token_id,
-            )
-            if vision is not None
-            else contextlib.nullcontext()
+        _prefill_tps, _prefill_tokens, cache_snapshots = prefill(
+            self.model,
+            self.tokenizer,
+            sampler,
+            prompt_tokens[:-1],
+            cache,
+            self.group,
+            on_prefill_progress,
+            distributed_prompt_progress_callback,
         )
-        with vision_ctx:
-            _prefill_tps, _prefill_tokens, cache_snapshots = prefill(
-                self.model,
-                self.tokenizer,
-                sampler,
-                prompt_tokens[:-1],
-                cache,
-                self.group,
-                on_prefill_progress,
-                distributed_prompt_progress_callback,
-            )
 
         prefix_cache_hit: Literal["none", "partial", "exact"] = "none"
         if matched_index is not None and prefix_hit_length > 0:
@@ -255,7 +209,6 @@ class ExoBatchGenerator:
                 prefix_hit_length,
                 matched_index,
                 min_prefix_hit_length,
-                media_regions,
                 prefill_tps=_prefill_tps,
             )
 
@@ -301,7 +254,6 @@ class ExoBatchGenerator:
             generation_start_time=time.perf_counter(),
             prefill_tps=_prefill_tps,
             prefix_cache_hit=prefix_cache_hit,
-            media_regions=media_regions,
         )
 
         return uid
@@ -494,7 +446,6 @@ class ExoBatchGenerator:
         prefix_hit_length: int,
         matched_index: int | None,
         min_prefix_hit_length: int = 1000,
-        media_regions: list[MediaRegion] | None = None,
         prefill_tps: float = 0.0,
     ) -> None:
         if self.kv_prefix_cache is None:
@@ -516,7 +467,6 @@ class ExoBatchGenerator:
                     cache,
                     cache_snapshots,
                     restore_pos=prefix_hit_length,
-                    media_regions=media_regions,
                     prefill_tps=prefill_tps,
                 )
             else:
@@ -524,7 +474,6 @@ class ExoBatchGenerator:
                     all_prompt_tokens,
                     cache,
                     cache_snapshots,
-                    media_regions=media_regions,
                     prefill_tps=prefill_tps,
                 )
         except Exception:

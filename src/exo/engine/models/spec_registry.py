@@ -109,11 +109,3 @@ def added_eos_tokens_for_model_id(model_id: str) -> tuple[tuple[int, str], ...]:
             ):
                 return rule.tokens
     return ()
-
-
-def mlx_vlm_model_type_aliases() -> dict[str, str]:
-    return {
-        model_type: module
-        for spec in FAMILY_SPECS
-        for model_type, module in spec.mlx_vlm_model_type_aliases
-    }

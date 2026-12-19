@@ -1,7 +1,7 @@
 import gc
 import os
 from copy import deepcopy
-from typing import TYPE_CHECKING, cast
+from typing import cast
 
 import mlx.core as mx
 import numpy as np
@@ -24,9 +24,6 @@ from exo.engine.models.deepseek_v4.model import (
     DeepseekV4Cache,
 )
 from exo.engine.types import KVCacheType, Model, SnapshotCache
-
-if TYPE_CHECKING:
-    from exo.engine.vision import MediaRegion
 
 
 # Fraction of device memory above which LRU eviction kicks in.
@@ -188,7 +185,6 @@ class KVPrefixCache:
         self.prompts: list[mx.array] = []  # mx array of tokens (ints)
         self.caches: list[KVCacheType] = []
         self._snapshots: list[list[CacheSnapshot] | None] = []
-        self._media_regions: list[list[MediaRegion]] = []
         self._last_used: list[int] = []  # monotonic counter of last access per entry
         self._entry_bytes: list[int] = []
         self.prefill_tps: list[float] = []
@@ -200,7 +196,6 @@ class KVPrefixCache:
         self.prompts.clear()
         self.caches.clear()
         self._snapshots.clear()
-        self._media_regions.clear()
         self._last_used.clear()
         self._entry_bytes.clear()
         self.prefill_tps.clear()
@@ -210,7 +205,6 @@ class KVPrefixCache:
         prompt_tokens: mx.array,
         cache: KVCacheType,
         ssm_snapshots: list[CacheSnapshot] | None = None,
-        media_regions: list["MediaRegion"] | None = None,
         prefill_tps: float = 0.0,
     ):
         """Add a new cache entry. Evicts LRU entries if memory is high or the cache is full."""
@@ -219,7 +213,6 @@ class KVPrefixCache:
         self.prompts.append(prompt_tokens)
         self.caches.append(deepcopy(cache))
         self._snapshots.append(ssm_snapshots)
-        self._media_regions.append(media_regions or [])
         self.prefill_tps.append(prefill_tps)
         self._access_counter += 1
         self._last_used.append(self._access_counter)
@@ -233,7 +226,6 @@ class KVPrefixCache:
         cache: KVCacheType,
         snapshots: list[CacheSnapshot] | None,
         restore_pos: int,
-        media_regions: list["MediaRegion"] | None = None,
         prefill_tps: float = 0.0,
     ):
         """Update an existing cache entry in-place."""
@@ -247,7 +239,6 @@ class KVPrefixCache:
         self.prompts[index] = prompt_tokens
         self.caches[index] = deepcopy(cache)
         self._snapshots[index] = merged or None
-        self._media_regions[index] = media_regions or []
         self.prefill_tps[index] = prefill_tps
         self._access_counter += 1
         self._last_used[index] = self._access_counter
@@ -274,7 +265,6 @@ class KVPrefixCache:
         self,
         model: Model,
         prompt_tokens: mx.array,
-        media_regions: list["MediaRegion"] | None = None,
     ) -> tuple[KVCacheType, mx.array, int | None, bool]:
         """Get KV cache for prompt, returning remaining tokens to prefill.
 
@@ -288,13 +278,8 @@ class KVPrefixCache:
         For models with SSM layers (which are ArraysCache in mlx), the cache is trimmed to the
         nearest SSM snapshot position at or before the match point for correctness.
         Same for rotating KV Cache.
-
-        Media region validation: if the token-level prefix match extends into
-        a cached media region whose content_hash differs from the query's, the
-        match is truncated to the start of that region.
         """
         max_length = len(prompt_tokens)
-        query_regions = media_regions or []
 
         best_index: int | None = None
         best_length = 0
@@ -303,12 +288,6 @@ class KVPrefixCache:
         # Find best cache match
         for i, cached_prompt in enumerate(self.prompts):
             length = get_prefix_length(prompt_tokens, cached_prompt)
-            if length > 0:
-                length = self._validate_media_match(
-                    length,
-                    self._media_regions[i],
-                    query_regions,
-                )
             if length >= max_length - 1:
                 best_index, best_length = i, length
                 is_exact = True
@@ -354,35 +333,6 @@ class KVPrefixCache:
 
         return prompt_cache, remaining, best_index, is_exact
 
-    @staticmethod
-    def _validate_media_match(
-        match_length: int,
-        cached_regions: list["MediaRegion"],
-        query_regions: list["MediaRegion"],
-    ) -> int:
-        if not cached_regions:
-            return match_length
-
-        query_by_start: dict[int, MediaRegion] = {r.start_pos: r for r in query_regions}
-
-        for cached_r in cached_regions:
-            if cached_r.start_pos >= match_length:
-                break
-            query_r = query_by_start.get(cached_r.start_pos)
-            if query_r is None:
-                continue
-            if query_r.content_hash != cached_r.content_hash:
-                logger.info(
-                    f"Media region mismatch at pos {cached_r.start_pos}: "
-                    f"cached={cached_r.content_hash[:12]}... "
-                    f"query={query_r.content_hash[:12]}... — "
-                    f"truncating match from {match_length} to {cached_r.start_pos}"
-                )
-                match_length = cached_r.start_pos
-                break
-
-        return match_length
-
     def _evict_if_needed(self, incoming_bytes: int = 0):
         """Evict least recently used entries while memory usage is high, or while adding
         an entry of incoming_bytes would take the cache over its size limits."""
@@ -397,7 +347,6 @@ class KVPrefixCache:
             self.prompts.pop(lru_index)
             self.caches.pop(lru_index)
             self._snapshots.pop(lru_index)
-            self._media_regions.pop(lru_index)
             self._last_used.pop(lru_index)
             self._entry_bytes.pop(lru_index)
             self.prefill_tps.pop(lru_index)

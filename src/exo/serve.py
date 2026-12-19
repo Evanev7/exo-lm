@@ -165,7 +165,6 @@ def run(
                 spec,
                 served_names,
                 context_length=engine.context_length,
-                vision=engine.vision_processor is not None,
             )
             serve_api(app, args, streams)
         watchdog = Watchdog(args.stall_timeout, on_stall)

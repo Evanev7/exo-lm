@@ -3,10 +3,7 @@ import re
 import time
 from collections.abc import Generator, Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Protocol, cast
-
-if TYPE_CHECKING:
-    from exo.engine.vision import VisionProcessor
+from typing import Any, Protocol, cast
 
 # Monkey-patch for transformers 5.x compatibility
 # Kimi's tokenization_kimi.py imports bytes_to_unicode from the old location
@@ -117,9 +114,9 @@ def load_mlx_items(
     spec: ModelSpec,
     group: mx.distributed.Group | None,
 ) -> Generator[
-    ModelLoadingResponse, None, tuple[Model, TokenizerWrapper, "VisionProcessor | None"]
+    ModelLoadingResponse, None, tuple[Model, TokenizerWrapper]
 ]:
-    """Load this rank's part of the model, its tokenizer and its vision tower, reporting
+    """Load this rank's part of the model, and its tokenizer, reporting
     progress layer by layer."""
     model_path = spec.model_path
     set_wired_limit_for_model(spec.weights_bytes)
@@ -148,24 +145,7 @@ def load_mlx_items(
 
     mx.clear_cache()
 
-    vision_processor: VisionProcessor | None = None
-    if spec.vision is not None:
-        from exo.engine.vision import VisionProcessor as LoadedVisionProcessor
-
-        vision_start_time = time.perf_counter()
-        try:
-            vision_processor = LoadedVisionProcessor(spec.vision, model_path)
-            vision_processor.load()
-            logger.info(
-                f"Time taken to load vision weights: {(time.perf_counter() - vision_start_time):.2f}s"
-            )
-        except Exception as e:
-            logger.opt(exception=e).error(
-                "Failed to load vision weights — vision is off for this model"
-            )
-            vision_processor = None
-
-    return cast(Model, model), tokenizer, vision_processor
+    return cast(Model, model), tokenizer
 
 
 def run_post_load(model: nn.Module, model_path: Path) -> None:
