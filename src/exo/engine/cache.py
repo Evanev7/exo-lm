@@ -24,7 +24,6 @@ from exo.engine.models.deepseek_v4.model import (
     DeepseekV4Cache,
 )
 from exo.engine.types import KVCacheType, Model, SnapshotCache
-from exo.shared.types.memory import Memory
 
 if TYPE_CHECKING:
     from exo.engine.vision import MediaRegion
@@ -33,7 +32,7 @@ if TYPE_CHECKING:
 # Fraction of device memory above which LRU eviction kicks in.
 # Smaller machines need more aggressive eviction.
 def _default_memory_threshold() -> float:
-    total_gb = Memory.from_bytes(psutil.virtual_memory().total).in_gb
+    total_gb = psutil.virtual_memory().total / 1024**3
     if total_gb >= 128:
         return 0.85
     if total_gb >= 64:
@@ -542,11 +541,6 @@ def get_prefix_length(prompt: mx.array, cached_prompt: mx.array) -> int:
     if different.any():
         return int(np.argmax(different))
     return n
-
-
-def get_available_memory() -> Memory:
-    mem: int = psutil.virtual_memory().available
-    return Memory.from_bytes(mem)
 
 
 def get_memory_used_percentage() -> float:

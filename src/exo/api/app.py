@@ -164,7 +164,7 @@ def create_app(
                     hugging_face_id=card.model_id,
                     name=card.model_id.short(),
                     context_length=context_length,
-                    storage_size_megabytes=card.storage_size.in_mb,
+                    storage_size_megabytes=round(card.storage_size / 1024**2),
                     capabilities=["text", *(["vision"] if vision else [])],
                 )
                 for served_name in served_names
@@ -313,7 +313,7 @@ def create_app(
                     name=served_name,
                     model=served_name,
                     modified_at=now,
-                    size=card.storage_size.in_bytes,
+                    size=card.storage_size,
                     digest="sha256:000000000000",
                     details=OllamaModelDetails(),
                 )

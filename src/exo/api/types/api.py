@@ -5,7 +5,6 @@ from uuid import uuid4
 from pydantic import BaseModel, Field
 
 from exo.shared.types.common import CommandId, ModelId
-from exo.shared.types.memory import Memory
 from exo.shared.types.text_generation import ReasoningEffort
 
 FinishReason = Literal[
@@ -153,7 +152,8 @@ class GenerationStats(BaseModel):
     generation_tps: float
     prompt_tokens: int
     generation_tokens: int
-    peak_memory_usage: Memory
+    # Bytes
+    peak_memory_usage: int
     prefix_cache_hit: Literal["none", "partial", "exact"] = "none"
 
 

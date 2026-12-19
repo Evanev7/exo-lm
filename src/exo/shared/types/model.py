@@ -14,7 +14,6 @@ from huggingface_hub import snapshot_download  # pyright: ignore[reportUnknownVa
 from huggingface_hub.errors import HFValidationError, LocalEntryNotFoundError
 
 from exo.shared.types.common import ModelId
-from exo.shared.types.memory import Memory
 from exo.utils.pydantic_ext import FrozenModel
 
 _LAYER_COUNT_KEYS = (
@@ -62,7 +61,7 @@ class ModelCard(FrozenModel):
     model_path: Path
     n_layers: int
     # Bytes of weights in model_path
-    storage_size: Memory
+    storage_size: int
     # 0 if unknown; the model's config.json is read for it too (exo.engine.context_length)
     context_length: int = 0
     trust_remote_code: bool = True
@@ -169,7 +168,5 @@ def detect_vision(
     )
 
 
-def weights_size(model_path: Path) -> Memory:
-    return Memory.from_bytes(
-        sum(file.stat().st_size for file in model_path.glob("*.safetensors"))
-    )
+def weights_size(model_path: Path) -> int:
+    return sum(file.stat().st_size for file in model_path.glob("*.safetensors"))

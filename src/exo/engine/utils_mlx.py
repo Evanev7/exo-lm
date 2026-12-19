@@ -57,7 +57,6 @@ from exo.engine.auto_parallel import (
 )
 from exo.engine.sharding.pipeline import get_inner_model, get_layers
 from exo.engine.types import Model
-from exo.shared.types.memory import Memory
 from exo.shared.types.runner_response import ModelLoadingResponse
 from exo.shared.types.shards import (
     PipelineShardMetadata,
@@ -67,17 +66,14 @@ from exo.shared.types.shards import (
 from exo.shared.types.text_generation import ChatTemplateValue, TextGenerationTaskParams
 
 
-def get_weights_size(model_shard_meta: ShardMetadata) -> Memory:
-    return Memory.from_float_kb(
-        (model_shard_meta.end_layer - model_shard_meta.start_layer)
-        / model_shard_meta.n_layers
-        * model_shard_meta.model_card.storage_size.in_kb
-        / (
-            1
-            if isinstance(model_shard_meta, PipelineShardMetadata)
-            else model_shard_meta.world_size
-        )
-    )
+def get_weights_size(model_shard_meta: ShardMetadata) -> int:
+    """Bytes of weights this rank holds"""
+    share = (
+        model_shard_meta.end_layer - model_shard_meta.start_layer
+    ) / model_shard_meta.n_layers
+    if not isinstance(model_shard_meta, PipelineShardMetadata):
+        share /= model_shard_meta.world_size
+    return round(share * model_shard_meta.model_card.storage_size)
 
 
 class MissingWeightsError(ValueError):
@@ -647,29 +643,22 @@ def fix_unmatched_think_end_tokens(
     return mx.array(result)
 
 
-def set_wired_limit_for_model(model_size: Memory):
-    """
-    A context manager to temporarily change the wired limit.
-
-    Note, the wired limit should not be changed during an async eval.  If an
-    async eval could be running pass in the streams to synchronize with prior
-    to exiting the context manager.
-    """
+def set_wired_limit_for_model(model_bytes: int) -> None:
+    """Let MLX wire as much memory as the device recommends, and warn if the model needs
+    nearly all of it."""
     if not mx.metal.is_available():
         return
 
-    max_rec_size = Memory.from_bytes(
-        int(mx.device_info()["max_recommended_working_set_size"])
-    )
-    if model_size > 0.9 * max_rec_size:
+    max_recommended = int(mx.device_info()["max_recommended_working_set_size"])
+    if model_bytes > 0.9 * max_recommended:
         logger.warning(
-            f"Generating with a model that requires {model_size.in_float_mb:.1f} MB "
-            f"which is close to the maximum recommended size of {max_rec_size.in_float_mb:.1f} "
+            f"Generating with a model that requires {model_bytes / 1024**2:.1f} MB "
+            f"which is close to the maximum recommended size of {max_recommended / 1024**2:.1f} "
             "MB. This can be slow. See the documentation for possible work-arounds: "
             "https://github.com/ml-explore/mlx-lm/tree/main#large-models"
         )
-    mx.set_wired_limit(max_rec_size.in_bytes)
-    logger.info(f"Wired limit set to {max_rec_size}.")
+    mx.set_wired_limit(max_recommended)
+    logger.info(f"Wired limit set to {max_recommended / 1024**3:.1f} GiB")
 
 
 def use_generation_stream_by_default() -> None:

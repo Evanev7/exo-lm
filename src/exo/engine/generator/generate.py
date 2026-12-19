@@ -64,7 +64,6 @@ from exo.engine.vision import (
     prepare_vision,
 )
 from exo.shared.types.common import ModelId
-from exo.shared.types.memory import Memory
 from exo.shared.types.runner_response import (
     GenerationResponse,
 )
@@ -742,7 +741,7 @@ def mlx_generate(
                 generation_tps=float(out.generation_tps),
                 prompt_tokens=int(prefill_tokens + out.prompt_tokens),
                 generation_tokens=int(out.generation_tokens),
-                peak_memory_usage=Memory.from_gb(out.peak_memory),
+                peak_memory_usage=round(out.peak_memory * 1e9),
             )
             if not stop_matched and out.finish_reason not in get_args(FinishReason):
                 logger.warning(
