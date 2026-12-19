@@ -29,7 +29,6 @@ from exo.engine.patches import apply_mlx_patches
 from exo.engine.utils_mlx import load_mlx_items, use_generation_stream_by_default
 from exo.shared.types.chunks import Chunk
 from exo.shared.types.common import CommandId
-from exo.shared.types.runner_response import CancelledResponse, FinishedResponse
 from exo.shared.types.shards import ShardMetadata
 
 # Takes a request's chunks, then None when the request is over
@@ -166,8 +165,5 @@ def run_engine(
             with watchdog.resting():
                 mailbox.wait(idle_sync_seconds)
         for command_id, result in engine.step():
-            if isinstance(result, (FinishedResponse, CancelledResponse)):
-                deliver(command_id, None)
-            else:
-                deliver(command_id, result)
+            deliver(command_id, result)
         watchdog.progress()

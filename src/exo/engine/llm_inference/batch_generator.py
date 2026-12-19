@@ -37,20 +37,16 @@ from exo.shared.types.chunks import (
     PrefillProgressChunk,
 )
 from exo.shared.types.common import CommandId, ModelId
-from exo.shared.types.runner_response import (
-    CancelledResponse,
-    FinishedResponse,
-    GenerationResponse,
-)
+from exo.shared.types.runner_response import GenerationResponse
 from exo.shared.types.tasks import TextGeneration
 from exo.shared.types.text_generation import TextGenerationTaskParams
 
 from .model_output_parsers import apply_all_parsers, map_responses_to_chunks
 from .tool_parsers import ToolParser
 
-# What a step says of a request: a chunk of its reply, or that it is over (FinishedResponse
-# after its last chunk, CancelledResponse if it was cancelled)
-Output = tuple[CommandId, Chunk | FinishedResponse | CancelledResponse]
+# What a step says of a request: a chunk of its reply, or None once the model is done with it
+# (after its last chunk, or with none if it was cancelled)
+Output = tuple[CommandId, Chunk | None]
 # Takes the chunks that don't come out of a step: a request's prefill progress
 Emit = Callable[[CommandId, Chunk], None]
 
@@ -159,7 +155,7 @@ class Engine(ABC):
                 task.command_id,
                 ErrorChunk(model=self.model_id, error_message=str(refusal)),
             ),
-            (task.command_id, FinishedResponse()),
+            (task.command_id, None),
         ]
 
     def _on_prefill_progress(self, task: TextGeneration) -> Callable[[int, int], None]:
@@ -180,7 +176,7 @@ class Engine(ABC):
             self._queue = deque(
                 task for task in self._queue if task.command_id not in self._cancelled
             )
-        return [(task.command_id, CancelledResponse()) for task in dropped]
+        return [(task.command_id, None) for task in dropped]
 
 
 @dataclass(eq=False, kw_only=True)
@@ -221,10 +217,10 @@ class SequentialGenerator(Engine):
             while (parsed := next(output_generator, None)) is not None:
                 output.append((task.command_id, parsed))
         except StopIteration:
-            output.append((task.command_id, FinishedResponse()))
+            output.append((task.command_id, None))
             self._active = None
         except PrefillCancelled:
-            output.append((task.command_id, CancelledResponse()))
+            output.append((task.command_id, None))
             self._cancelled.discard(task.command_id)
             self._active = None
         except RequestRefusedError as refusal:
@@ -328,7 +324,7 @@ class BatchGenerator(Engine):
                 prompt = _render_prompt(self.tokenizer, task.task_params, self.model)
                 uid = self._start_task(task, prompt)
             except PrefillCancelled:
-                output.append((task.command_id, CancelledResponse()))
+                output.append((task.command_id, None))
                 self._cancelled.discard(task.command_id)
                 continue
             except RequestRefusedError as refusal:
@@ -351,7 +347,7 @@ class BatchGenerator(Engine):
                     output.append((task.command_id, parsed))
 
                 if response.finish_reason is not None:
-                    output.append((task.command_id, FinishedResponse()))
+                    output.append((task.command_id, None))
                     del self._active_tasks[uid]
 
         output.extend(self._apply_cancellations())
@@ -370,7 +366,7 @@ class BatchGenerator(Engine):
         ]
         for uid in uids:
             task, _, _ = self._active_tasks.pop(uid)
-            output.append((task.command_id, CancelledResponse()))
+            output.append((task.command_id, None))
         if uids:
             self._gen.cancel(uids)
         # What is left names requests that are already over
