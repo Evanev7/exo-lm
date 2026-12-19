@@ -2,7 +2,7 @@
 process lives.
 
 All of it runs on one thread, the one that loaded the model (MLX's streams belong to a thread).
-Requests reach it through the Mailbox; replies leave through `deliver`.
+Requests reach it through the Mailbox; replies leave through the engine's `emit`.
 """
 
 import threading
@@ -27,12 +27,7 @@ from exo.engine.mailbox import Mailbox
 from exo.engine.models.registry import architecture_for_model
 from exo.engine.patches import apply_mlx_patches
 from exo.engine.utils_mlx import load_mlx_items, use_generation_stream_by_default
-from exo.shared.types.chunks import Chunk
-from exo.shared.types.common import CommandId
 from exo.shared.types.model import ModelSpec
-
-# Takes a request's chunks, then None when the request is over
-Deliver = Callable[[CommandId, Chunk | None], None]
 
 
 def prepare_mlx() -> None:
@@ -147,12 +142,7 @@ class Watchdog:
 
 
 def run_engine(
-    engine: Engine,
-    mailbox: Mailbox,
-    deliver: Deliver,
-    watchdog: Watchdog,
-    *,
-    idle_sync_seconds: float,
+    engine: Engine, mailbox: Mailbox, watchdog: Watchdog, *, idle_sync_seconds: float
 ) -> NoReturn:
     """Run requests until the process ends. An error in the model ends the process: the model's
     state can't be trusted after one, and whatever started this process decides what's next.
@@ -163,6 +153,5 @@ def run_engine(
         if engine.idle:
             with watchdog.resting():
                 mailbox.wait(idle_sync_seconds)
-        for command_id, result in engine.step():
-            deliver(command_id, result)
+        engine.step()
         watchdog.progress()

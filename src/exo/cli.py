@@ -427,14 +427,11 @@ def run(args: Args) -> NoReturn:
 
     watchdog: Watchdog | None = None
 
-    def emit(command_id: CommandId, chunk: Chunk) -> None:
-        # A request's prefill progress: the model is alive, on every rank
+    def emit(command_id: CommandId, chunk: Chunk | None) -> None:
+        # Anything the model says of a request means it is alive, on every rank; only rank 0
+        # has someone to tell
         if watchdog is not None:
             watchdog.progress()
-        if streams is not None:
-            streams.deliver(command_id, chunk)
-
-    def deliver(command_id: CommandId, chunk: Chunk | None) -> None:
         if streams is not None:
             streams.deliver(command_id, chunk)
 
@@ -475,11 +472,7 @@ def run(args: Args) -> NoReturn:
             serve_api(app, args, streams)
         watchdog = Watchdog(args.stall_timeout, on_stall)
         run_engine(
-            engine,
-            mailbox,
-            deliver,
-            watchdog,
-            idle_sync_seconds=args.idle_sync_ms / 1000,
+            engine, mailbox, watchdog, idle_sync_seconds=args.idle_sync_ms / 1000
         )
     except Exception as error:  # noqa: BLE001
         logger.opt(exception=error).error("The model failed")
