@@ -1,8 +1,8 @@
 """The sequences decoding together: one forward pass a step for all of them.
 
-A request joins once its prompt is in its cache (exo.engine.generator.batch_generate does that,
-one request at a time), and leaves when it ends. The caches do the hard part: mlx-lm's cache
-classes merge a sequence's cache into a batch's, and filter rows out of it.
+A request joins once its prompt is in its cache but for its last tokens (exo.engine.generator.
+batch_generate does that, one request at a time), and leaves when it ends. The caches do the
+hard part: mlx-lm's cache classes merge a sequence's cache into a batch's, and filter rows out.
 """
 
 from collections.abc import Callable
@@ -10,7 +10,6 @@ from dataclasses import dataclass, field
 from typing import Any, Literal, cast
 
 import mlx.core as mx
-from mlx_lm.generate import generation_stream
 
 from exo.engine.types import KVCacheType, Model
 
@@ -29,8 +28,12 @@ class _Row:
     sampler: Sampler
     logits_processors: list[LogitsProcessor]
     max_tokens: int
+    # The last tokens of its prompt still to be fed to the model, in place of sampled ones
+    prompt: list[int]
+    # How many of the tokens it is fed next are its prompt's: those steps are not reported
+    prompt_steps: int
     # The tokens in its cache, for the logits processors
-    tokens: list[int]
+    tokens: list[int] = field(default_factory=list[int])
     generated: int = 0
 
 
@@ -47,18 +50,10 @@ class Step:
 
 
 def _lazy_cache_metadata(cache: list[object]) -> list[mx.array]:
-    """The per-sequence bookkeeping arrays a cache updates lazily at every step: an
-    ArraysCache's left padding and lengths, which a linear attention layer moves on by the
-    number of tokens it processed, and a batch KV cache's offsets.
-
-    Not all of them are read during decode: a model builds its linear attention mask from
-    one layer's cache, and MiniMax M3 positions the keys of its sparse-attention index cache
-    with the attention cache's offsets, never reading the index cache's own. Unless they are
-    evaluated, each update chains onto the last and keeps every earlier one alive, each
-    holding a small Metal buffer, until the process reaches Metal's resource limit and
-    crashes: within an hour of steady generation with Qwen3.5's linear attention layers,
-    and for MiniMax M3 (one buffer per layer per step) after about 8,000 decode steps of a
-    batch that never empties."""
+    """The bookkeeping arrays a cache moves on lazily at every step (left padding, lengths,
+    offsets). Decode doesn't read them all, and one that is never evaluated chains every
+    update onto the last, each holding a Metal buffer: MiniMax M3 reached Metal's resource
+    limit after about 8,000 steps of a batch that never emptied."""
     arrays: list[mx.array] = []
     for entry in cache:
         sub_caches = cast(list[object] | None, getattr(entry, "caches", None))
@@ -80,7 +75,8 @@ class DecodeBatch:
     _rows: list[_Row] = field(default_factory=list, init=False)
     # The rows' caches, batched: mlx-lm's batch cache classes, which have no common type
     _cache: list[Any] = field(default_factory=list[Any], init=False)
-    # The step being computed: each row's sampled token and log-probs ([rows, vocabulary])
+    # The step being computed: the token each row is fed next, and the log-probs it was
+    # sampled from ([rows, vocabulary]; rows that joined since have none yet)
     _tokens: mx.array | None = field(default=None, init=False)
     _logprobs: mx.array | None = field(default=None, init=False)
     # ... and, when it was asked for, each row's top-k: by uid, (ids, log-probs, sampled's)
@@ -102,15 +98,17 @@ class DecodeBatch:
         logits_processors: list[LogitsProcessor],
         max_tokens: int,
     ) -> int:
-        """A sequence joins: its cache holds its prompt but for `last_tokens`. Returns the
-        uid its steps will carry."""
-        if self._rows:
-            # The batch's next step is still being computed. With MLX_METAL_FAST_SYNCH, a
-            # tensor-parallel eval started while that step's collectives are running can
-            # deadlock: its GPU work spins waiting for the communication stream, which is
-            # still waiting for the step's GPU work.
-            mx.synchronize(generation_stream)
-        row = _Row(self._next_uid, sampler, logits_processors, max_tokens, tokens=[])
+        """A sequence joins: its cache holds its prompt but for `last_tokens`, which the
+        batch's next steps feed it along with the other rows' sampled tokens, so that joining
+        costs no forward pass of its own. Returns the uid its steps will carry."""
+        row = _Row(
+            self._next_uid,
+            sampler,
+            logits_processors,
+            max_tokens,
+            prompt=last_tokens[1:],
+            prompt_steps=len(last_tokens),
+        )
         self._next_uid += 1
         merged: list[Any] = []
         for entry in cast(list[Any], cache):
@@ -119,26 +117,15 @@ class DecodeBatch:
                     f"{type(entry)} does not support batching with history"
                 )
             merged.append(entry.merge([entry]))
-        if len(last_tokens) > 1:
-            self.model(mx.array([last_tokens[:-1]]), cache=merged)
-            mx.eval([c.state for c in merged])
-            mx.clear_cache()
-            row.tokens.extend(last_tokens[:-1])
-
-        # Its first step, alone; it is in the batch from the next
-        inputs = mx.array(last_tokens[-1:])
-        tokens, logprobs = self._forward(inputs, merged, [row])
-        mx.async_eval(tokens, logprobs, *_lazy_cache_metadata(merged))
-        mx.eval(inputs)
-        row.tokens.append(last_tokens[-1])
-
-        if self._tokens is None or self._logprobs is None:
-            self._cache, self._tokens, self._logprobs = merged, tokens, logprobs
+        first = mx.array(last_tokens[:1])
+        if self._tokens is None:
+            self._cache, self._tokens = merged, first
         else:
             for ours, theirs in zip(self._cache, merged, strict=True):
                 ours.extend(theirs)
-            self._tokens = mx.concatenate([self._tokens, tokens])
-            self._logprobs = mx.concatenate([self._logprobs, logprobs])
+            self._tokens = mx.concatenate(
+                [self._tokens, first.astype(self._tokens.dtype)]
+            )
         self._rows.append(row)
         return row.uid
 
@@ -152,10 +139,17 @@ class DecodeBatch:
         """Report the step that was being computed and start the next. `want_top_k` asks for
         the next step's top-k."""
         inputs, logprobs, top_k = self._tokens, self._logprobs, self._top_k
-        if inputs is None or logprobs is None:
+        if inputs is None:
             return []
         rows = self._rows
-        self._tokens, self._logprobs = self._forward(inputs, self._cache, rows)
+        sampled, self._logprobs = self._forward(inputs, self._cache, rows)
+        # A row still in its prompt is fed the prompt's next token, whatever was sampled
+        prompted = [i for i, row in enumerate(rows) if row.prompt]
+        if prompted:
+            sampled[mx.array(prompted)] = mx.array(
+                [rows[i].prompt.pop(0) for i in prompted], dtype=sampled.dtype
+            )
+        self._tokens = sampled
         self._top_k = None
         lazy: list[mx.array] = _lazy_cache_metadata(self._cache)
         if want_top_k:
@@ -165,11 +159,11 @@ class DecodeBatch:
             order = mx.argsort(-values, axis=1)
             indices = mx.take_along_axis(indices, order, axis=1)
             values = mx.take_along_axis(values, order, axis=1)
-            selected = self._logprobs[mx.arange(len(rows)), self._tokens]
+            selected = self._logprobs[mx.arange(len(rows)), sampled]
             self._top_k = ([row.uid for row in rows], indices, values, selected)
             lazy += [indices, values, selected]
-        mx.async_eval(self._tokens, self._logprobs, *lazy)
-        mx.eval(inputs, logprobs)
+        mx.async_eval(sampled, self._logprobs, *lazy)
+        mx.eval(inputs, *([] if logprobs is None else [logprobs]))
 
         steps: list[Step] = []
         keep: list[int] = []
@@ -177,10 +171,16 @@ class DecodeBatch:
             zip(rows, cast(list[int], inputs.tolist()), strict=True)
         ):
             row.tokens.append(token)
-            row.generated += 1
             if row.uid in self._cancelled:
                 self._cancelled.discard(row.uid)
                 continue
+            if row.prompt_steps:
+                row.prompt_steps -= 1
+                keep.append(i)
+                continue
+            # A row that reports has been through a forward pass: it has log-probs
+            assert logprobs is not None
+            row.generated += 1
             finish_reason = None
             if row.generated >= row.max_tokens:
                 finish_reason = "length"
