@@ -7,7 +7,7 @@ in pieces.
 
 import json
 from collections.abc import Iterator
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 import pytest
@@ -182,6 +182,24 @@ def test_openai_responses_is_the_same_answer(
     assert usage["input_tokens"] == whole["usage"]["prompt_tokens"]
     assert usage["output_tokens"] == whole["usage"]["completion_tokens"]
     assert usage["total_tokens"] == usage["input_tokens"] + usage["output_tokens"]
+
+
+@pytest.mark.parametrize("sharding", ["tensor", "pipeline"])
+def test_two_ranks_give_the_answer_one_does(
+    whole: dict[str, Any], sharding: Literal["tensor", "pipeline"]
+) -> None:
+    """The model split across two processes on this machine, over the TCP ring: its family's
+    sharding, the ring, and the broadcast of a request from rank 0 are all between the
+    question and this answer. The default model has no mixture of experts, so the wrappers
+    tensor sharding puts around those (replace_layer) are not."""
+    with ExoServer(model_under_test(), ranks=2, sharding=sharding) as group:
+        split = _ok(group.client.post("/v1/chat/completions", json=_chat_request()))
+
+    assert _said(split["choices"][0]["message"]) == _said(
+        whole["choices"][0]["message"]
+    )
+    assert split["usage"]["completion_tokens"] == whole["usage"]["completion_tokens"]
+    assert split["usage"]["prompt_tokens"] == whole["usage"]["prompt_tokens"]
 
 
 @pytest.fixture(scope="module")
