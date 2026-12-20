@@ -56,7 +56,12 @@ from mlx_lm.models.base import (
     create_ssm_mask,
     scaled_dot_product_attention,
 )
-from mlx_lm.models.cache import ArraysCache, KVCache, RotatingKVCache
+from mlx_lm.models.cache import (
+    ArraysCache,
+    BatchRotatingKVCache,
+    KVCache,
+    RotatingKVCache,
+)
 from mlx_lm.models.switch_layers import SwitchGLU, SwitchLinear
 
 __all__ = ["CacheEntry", "Model", "ModelArgs", "TextArgs"]
@@ -310,10 +315,8 @@ def key_distances(cache: object | None, num_queries: int, num_keys: int) -> mx.a
     their newest token, so one distance matrix serves every row; padding is masked.
     """
     newest = num_keys - 1
-    if cache is not None and isinstance(cache, RotatingKVCache):
+    if isinstance(cache, (RotatingKVCache, BatchRotatingKVCache)):
         newest = cache._idx - 1
-    elif cache is not None and hasattr(cache, "rotated"):  # BatchRotatingKVCache
-        newest = cast(int, getattr(cache, "_idx")) - 1  # noqa: B009
     age = (newest - mx.arange(num_keys)) % num_keys
     lag = num_queries - 1 - mx.arange(num_queries)
     return (age[None, :] - lag[:, None]).astype(mx.int32)
@@ -645,13 +648,8 @@ class InklingTextModel(nn.Module):
         self,
         inputs: mx.array,
         cache: list[CacheEntry] | None = None,
-        input_embeddings: mx.array | None = None,
     ) -> mx.array:
-        h = (
-            input_embeddings
-            if input_embeddings is not None
-            else self.embed_norm(self.embed_tokens(inputs))
-        )
+        h = self.embed_norm(self.embed_tokens(inputs))
         count = len(self.layers)
         convs: list[ArraysCache | None] = [None] * count
         kvs: list[KVEntry | None] = [None] * count
@@ -736,9 +734,8 @@ class Model(nn.Module):
         self,
         inputs: mx.array,
         cache: list[CacheEntry] | None = None,
-        input_embeddings: mx.array | None = None,
     ) -> mx.array:
-        out = self.model(inputs, cache, input_embeddings)
+        out = self.model(inputs, cache)
         return self.lm_head(out / self.text_args.logits_mup_width_multiplier)
 
     @property

@@ -8,6 +8,7 @@ from mlx_lm.models.gemma4 import Model as Gemma4Model
 
 from exo.engine.sharding.blocks import CustomMlxLayer, replace_layer
 from exo.engine.sharding.tensor import TensorParallelShardingStrategy
+from exo.types.model import ModelSpec
 from exo.types.runner_response import ModelLoadingResponse
 
 
@@ -36,9 +37,11 @@ class Gemma4ShardingStrategy(TensorParallelShardingStrategy):
         layers = model.language_model.model.layers
         total = len(layers)
         for i, layer in enumerate(layers):
+            attn = layer.self_attn
+            self.require_divides(attn.n_heads, "attention heads")
+            self.require_divides(attn.n_kv_heads, "KV heads")
             mx.eval(layer.parameters())
 
-            attn = layer.self_attn
             attn.q_proj = self.all_to_sharded_linear(attn.q_proj)
             has_kv: bool = cast(bool, attn.has_kv)
             if has_kv:
@@ -66,3 +69,29 @@ class Gemma4ShardingStrategy(TensorParallelShardingStrategy):
             mx.clear_cache()
             yield ModelLoadingResponse(layers_loaded=i, total=total)
         return model
+
+
+def pipeline_parallel(
+    model: nn.Module,
+    group: mx.distributed.Group,
+    model_shard_meta: ModelSpec,
+) -> Generator[ModelLoadingResponse, None, nn.Module]:
+    """Gemma 4 runs on one rank, or across several with tensor parallelism only.
+
+    mlx-lm's Gemma 4 reads its whole-model layer list where a stage needs its own: the
+    cache types (``make_cache`` follows ``args.layer_types``), the per-layer inputs of
+    E2B/E4B (indexed by the position in ``layers``) and the KV-shared layers (which read
+    an earlier layer's keys, on another stage). A stage would run with the wrong cache or
+    inputs, so a split across ranks is refused. On one rank the model is whole and only
+    its layers are evaluated."""
+    if model_shard_meta.world_size > 1:
+        raise ValueError(
+            "Pipeline parallelism is not supported for Gemma 4; use tensor "
+            "parallelism instead."
+        )
+    layers = cast(Gemma4Model, model).layers
+    for i, layer in enumerate(layers):
+        mx.eval(layer)
+        mx.clear_cache()
+        yield ModelLoadingResponse(layers_loaded=i, total=len(layers))
+    return model

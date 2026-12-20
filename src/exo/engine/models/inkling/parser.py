@@ -75,6 +75,8 @@ def parse_inkling(
     state: _State = "header"
     header: list[GenerationResponse] = []
     tool_name = ""
+    # The marker that opened the tool call (JSON or text), to give the call back with it
+    tool_marker = INVOKE_TOOL_JSON
     tool_body: list[str] = []
     tool_calls: list[ToolCallItem] = []
 
@@ -108,9 +110,7 @@ def parse_inkling(
                 yield from flush_header()
             elif state == "tool":
                 # Cut off inside a tool call: give back what it wrote.
-                text = MARKERS[INVOKE_TOOL_JSON].join(
-                    [tool_name, "".join(tool_body) + text]
-                )
+                text = MARKERS[tool_marker].join([tool_name, "".join(tool_body) + text])
                 state = "text"
             if tool_calls:
                 if text and state in ("text", "thinking"):
@@ -133,21 +133,26 @@ def parse_inkling(
 
         match state:
             case "header":
-                if token == CONTENT_THINKING:
-                    state = "thinking"
-                elif token == CONTENT_TEXT:
-                    state = "text"
-                elif token in (INVOKE_TOOL_JSON, INVOKE_TOOL_TEXT):
+                if token in (INVOKE_TOOL_JSON, INVOKE_TOOL_TEXT):
                     tool_name = "".join(r.text for r in header).strip()
                     header.clear()
+                    tool_marker = token
                     tool_body = [text]
                     state = "tool"
-                elif token == END_MESSAGE:
-                    yield from flush_header()
-                    state = "between"
                 elif marker is not None:
-                    # Another marker where a header should be: keep going as text.
+                    # Any other marker ends the header: what it held, and the text that
+                    # came with the marker, is text.
                     yield from flush_header()
+                    leftover = content(response, text, "text")
+                    if leftover is not None:
+                        yield leftover
+                    if token == CONTENT_THINKING:
+                        state = "thinking"
+                    elif token == CONTENT_TEXT:
+                        state = "text"
+                    elif token == END_MESSAGE:
+                        state = "between"
+                    # Otherwise (e.g. another <|message_model|>) a header follows.
                 else:
                     header.append(response)
                     name = "".join(r.text for r in header).strip()
@@ -180,9 +185,7 @@ def parse_inkling(
                         logger.warning(f"Inkling tool call parsing failed: {body!r}")
                         yield response.model_copy(
                             update={
-                                "text": MARKERS[INVOKE_TOOL_JSON].join(
-                                    [tool_name, body]
-                                ),
+                                "text": MARKERS[tool_marker].join([tool_name, body]),
                                 "is_thinking": False,
                             }
                         )
@@ -193,8 +196,12 @@ def parse_inkling(
                 else:
                     tool_body.append(text)
             case "between":
+                # Text outside any message, including what came with a marker: pass it on.
+                if marker is None:
+                    yield response.model_copy(update={"is_thinking": False})
+                else:
+                    leftover = content(response, text, "between")
+                    if leftover is not None:
+                        yield leftover
                 if token == MESSAGE_MODEL:
                     state = "header"
-                elif marker is None:
-                    # Text outside any message: pass it on.
-                    yield response.model_copy(update={"is_thinking": False})

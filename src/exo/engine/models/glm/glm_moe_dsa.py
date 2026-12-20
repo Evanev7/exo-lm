@@ -22,11 +22,13 @@ from typing import cast
 
 import mlx.core as mx
 from mlx import nn
-from mlx_lm.models.deepseek_v32 import ModelArgs as DeepseekV32ModelArgs
 from mlx_lm.models.deepseek_v32 import (
+    DeepseekV32MoE,
+    Indexer,
     MoEGate,
     group_expert_select,
 )
+from mlx_lm.models.deepseek_v32 import ModelArgs as DeepseekV32ModelArgs
 from mlx_lm.models.glm_moe_dsa import Model as MlxLmModel
 from mlx_lm.models.glm_moe_dsa import ModelArgs
 
@@ -60,14 +62,13 @@ class Model(MlxLmModel):
         super().__init__(config)
         layers = cast(list[nn.Module], self.model.layers)
         for layer in layers:
-            attention = cast(nn.Module, layer.self_attn)
-            # Layers that reuse the previous layer's top-k ("shared") have no indexer.
-            indexer = cast(nn.Module | None, getattr(attention, "indexer", None))
-            if indexer is not None:
+            # Layers that reuse the previous layer's top-k ("shared") have indexer None.
+            indexer = cast(object, layer.self_attn.indexer)
+            if isinstance(indexer, Indexer):
                 key_norm = cast(nn.LayerNorm, indexer.k_norm)
                 key_norm.eps = INDEXER_KEY_NORM_EPS
-            mlp = cast(nn.Module, layer.mlp)
-            if isinstance(getattr(mlp, "gate", None), MoEGate):
+            mlp = cast(object, layer.mlp)
+            if isinstance(mlp, DeepseekV32MoE):
                 # Same parameter names (gate.weight, gate.e_score_correction_bias).
                 # MoEGate reads only the routing fields, which GLM's args share.
                 mlp.gate = Float32RouterGate(

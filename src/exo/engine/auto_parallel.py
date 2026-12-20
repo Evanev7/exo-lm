@@ -75,7 +75,7 @@ def pipeline_auto_parallel(
         "Expected a list of layers after auto-parallel initialisation"
     )
 
-    return patch_pipeline_model(model, group)
+    return patch_pipeline_model(model)
 
 
 def tensor_auto_parallel(

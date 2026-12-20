@@ -26,9 +26,14 @@ class NemotronHShardingStrategy(TensorParallelShardingStrategy):
         rank = self.group.rank()
         total = len(model.layers)
         for i, layer in enumerate(model.layers):
-            mx.eval(layer.parameters())
-
             mixer = layer.mixer
+            if isinstance(mixer, NemotronHAttention):
+                self.require_divides(mixer.num_heads, "attention heads")
+                self.require_divides(mixer.num_key_value_heads, "KV heads")
+            elif isinstance(mixer, NemotronHMamba2Mixer):
+                self.require_divides(mixer.num_heads, "Mamba heads")
+                self.require_divides(mixer.n_groups, "Mamba groups")
+            mx.eval(layer.parameters())
 
             if isinstance(mixer, NemotronHAttention):
                 mixer.q_proj = self.all_to_sharded_linear(mixer.q_proj)

@@ -24,6 +24,8 @@ class TrinityShardingStrategy(TensorParallelShardingStrategy):
         model = cast(AfmoeCausalModel, model)
         total = len(model.layers)
         for i, layer in enumerate(model.layers):
+            self.require_divides(layer.self_attn.n_heads, "attention heads")
+            self.require_divides(layer.self_attn.n_kv_heads, "KV heads")
             mx.eval(layer.parameters())
 
             # Each rank keeps a contiguous block of query heads and the KV heads they read.

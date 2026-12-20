@@ -53,6 +53,14 @@ class TensorParallelShardingStrategy(ABC):
         self.group = group
         self.N = group.size()
 
+    def require_divides(self, count: int, what: str) -> None:
+        """Raise unless the node count divides ``count`` (e.g. a layer's KV heads)."""
+        if count % self.N:
+            raise ValueError(
+                f"Tensor parallelism over {self.N} nodes needs {self.N} to divide the "
+                f"{count} {what}"
+            )
+
     @abstractmethod
     def shard_model(
         self,

@@ -1114,11 +1114,11 @@ class Model(nn.Module):
                 caches.append(QSAKVCache())
         return caches
 
-    def attach_ngram_table(self, model_path: Path, prewarm: bool = True) -> None:
+    def attach_ngram_table(self, model_path: Path) -> None:
         """Memory-map the n-gram tables in the checkpoint at ``model_path`` (both the
-        mlx-community and the official key layouts) for this model's PLE layers. With
-        ``prewarm``, the tables' files are read once in the background so that row
-        reads come from the page cache."""
+        mlx-community and the official key layouts) for this model's PLE layers. The
+        tables' files are read once in the background so that row reads come from the
+        page cache."""
         text_args = self.language_model.args
         index = cast(
             dict[str, object],
@@ -1146,8 +1146,7 @@ class Model(nn.Module):
                 )
             table = NGramTable(model_path, matching[0], embedding.width)
             embedding.attach(table)
-            if prewarm:
-                threading.Thread(target=table.prewarm, daemon=True).start()
+            threading.Thread(target=table.prewarm, daemon=True).start()
 
     def sanitize(self, weights: dict[str, mx.array]) -> dict[str, mx.array]:
         """Map the official (Hugging Face; fused or per-expert experts) or mlx-community keys

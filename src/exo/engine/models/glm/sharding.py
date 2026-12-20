@@ -7,6 +7,7 @@ from mlx_lm.models.glm4_moe import Model as Glm4MoeModel
 from mlx_lm.models.glm4_moe import MoE
 from mlx_lm.models.glm4_moe_lite import Glm4MoeLiteDecoderLayer, Glm4MoeLiteMLP
 from mlx_lm.models.glm4_moe_lite import Model as GLM4MoeLiteModel
+from mlx_lm.models.glm_moe_dsa import Model as GlmMoeDsaModel
 
 from exo.engine.models.glm.glm5_next import (
     Glm5NextAttention,
@@ -33,6 +34,7 @@ class GLM4MoeLiteShardingStrategy(TensorParallelShardingStrategy):
         for i, layer in enumerate(model.layers):
             layer = cast(Glm4MoeLiteDecoderLayer, layer)
             mx.eval(layer.parameters())
+            self.require_divides(layer.self_attn.num_heads, "attention heads")
             if layer.self_attn.q_lora_rank is None:
                 layer.self_attn.q_proj = self.all_to_sharded_linear(
                     layer.self_attn.q_proj
@@ -95,6 +97,8 @@ class Glm4MoeShardingStrategy(TensorParallelShardingStrategy):
         for i, layer in enumerate(model.layers):
             mx.eval(layer.parameters())
 
+            self.require_divides(layer.self_attn.n_heads, "attention heads")
+            self.require_divides(layer.self_attn.n_kv_heads, "KV heads")
             layer.self_attn.q_proj = self.all_to_sharded_linear(layer.self_attn.q_proj)
             layer.self_attn.k_proj = self.all_to_sharded_linear(layer.self_attn.k_proj)
             layer.self_attn.v_proj = self.all_to_sharded_linear(layer.self_attn.v_proj)
@@ -142,11 +146,11 @@ def forward_shared_topk(
     reuse the top-k selection of the previous "full" layer. Have the pipeline wrappers
     pass that selection from one rank to the next, so a rank that starts on a shared
     layer attends over the same keys as a single device would."""
-    args: object = getattr(model, "args", None)
-    indexer_types = cast(list[str] | None, getattr(args, "indexer_types", None))
+    assert isinstance(model, GlmMoeDsaModel)
+    indexer_types = model.args.indexer_types
     if not indexer_types or "shared" not in indexer_types:
         return
-    topk_size = cast(int, getattr(args, "index_topk", 0))
+    topk_size = model.args.index_topk
     layer: object = layers[-1]
     while isinstance(layer, CustomMlxLayer):
         if isinstance(layer, (PipelineFirstLayer, PipelineLastLayer)):
@@ -173,6 +177,7 @@ class Glm5NextShardingStrategy(TensorParallelShardingStrategy):
             mx.eval(layer.parameters())
             attention = layer.self_attn
             if isinstance(attention, KimiDeltaAttention):
+                self.require_divides(attention.num_heads, "linear-attention heads")
                 heads = attention.num_heads // self.N
                 start, end = rank * heads, (rank + 1) * heads
                 width = attention.head_dim
@@ -190,6 +195,7 @@ class Glm5NextShardingStrategy(TensorParallelShardingStrategy):
                 attention.num_heads = heads
             else:
                 assert isinstance(attention, Glm5NextAttention)
+                self.require_divides(attention.num_heads, "attention heads")
                 heads = attention.num_heads // self.N
                 start, end = rank * heads, (rank + 1) * heads
 

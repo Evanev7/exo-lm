@@ -1,9 +1,6 @@
 from mlx_lm.models.glm4_moe import Model as Glm4MoeModel
 from mlx_lm.models.glm4_moe_lite import Model as GLM4MoeLiteModel
 
-from exo.engine.models.deepseek_v3.family import (
-    DEEPSEEK_V32_OUTPUT_PARSER,
-)
 from exo.engine.models.deepseek_v3.sharding import DeepSeekShardingStrategy
 from exo.engine.models.family import Architecture, EosRule, ModelClasses, ModelFamily
 from exo.engine.models.glm.glm5_next import Model as Glm5NextModel
@@ -45,14 +42,14 @@ FAMILY = ModelFamily(
             tensor_parallel=GLM4MoeLiteShardingStrategy,
         ),
         # GLM-5's mlx-lm class subclasses DeepSeek V3.2's, so it is sharded and laid out
-        # like it, and keeps V3.2's output parser (which only applies to DeepSeek ids).
+        # like it. Its output goes through the generic thinking and tool-call parsers:
+        # GLM-5 doesn't write V3.2's DSML tool calls.
         Architecture(
             model_type="glm_moe_dsa",
             model_class=GlmMoeDsaModel,
             tensor_parallel=DeepSeekShardingStrategy,
             fix_pipeline_shard=forward_shared_topk,
             pipeline_layer_count="num_layers",
-            output_parser=DEEPSEEK_V32_OUTPUT_PARSER,
         ),
         # GLM-5.3-Flash: KDA linear attention, NoPE MLA with a k-pool DSA indexer and
         # hyper-connections (glm5_next.py in this folder). Each layer builds its attention

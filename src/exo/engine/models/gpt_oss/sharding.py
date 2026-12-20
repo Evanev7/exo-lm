@@ -19,6 +19,8 @@ class GptOssShardingStrategy(TensorParallelShardingStrategy):
         total = len(model.layers)
 
         for i, layer in enumerate(model.layers):
+            self.require_divides(layer.self_attn.num_attention_heads, "attention heads")
+            self.require_divides(layer.self_attn.num_key_value_heads, "KV heads")
             mx.eval(layer.parameters())
             layer.self_attn.q_proj = self.all_to_sharded_linear(layer.self_attn.q_proj)
             layer.self_attn.k_proj = self.all_to_sharded_linear(layer.self_attn.k_proj)

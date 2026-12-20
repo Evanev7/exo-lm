@@ -1,7 +1,7 @@
 """Type stubs for mlx_lm.models.glm_moe_dsa"""
 
 from dataclasses import dataclass
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 from .base import BaseModelArgs
 from .deepseek_v32 import Model as DSV32Model
@@ -41,6 +41,9 @@ class ModelArgs(BaseModelArgs):
     attention_bias: bool
     rope_scaling: Dict[str, Any] | None
     rope_theta: float | None
+    # "full" or "shared" per layer; __post_init__ fills it in when the config has none
+    indexer_types: Optional[List[str]] = ...
 
 class Model(DSV32Model):
+    args: ModelArgs
     def __init__(self, config: ModelArgs) -> None: ...

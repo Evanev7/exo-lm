@@ -1,12 +1,15 @@
 """Kimi's tokenizer: a custom TikToken tokenizer shipped as remote code, which
-transformers 5.x can't load through AutoTokenizer, and its tool-call format."""
+transformers 5.x can't load through AutoTokenizer. Tool calls go through mlx-lm's kimi_k2
+parser."""
 
-import json
+import importlib.util
 import sys
+import types
 from pathlib import Path
 from typing import Any
 
 from mlx_lm.tokenizer_utils import TokenizerWrapper
+from mlx_lm.tool_parsers import kimi_k2
 
 from exo.types.common import ModelId
 
@@ -18,39 +21,26 @@ def applies_to(model_id: ModelId) -> bool:
 def load_tokenizer(
     model_path: Path, eos_token_ids: list[int] | None
 ) -> TokenizerWrapper:
-    import importlib.util
-    import types
-
-    sys.path.insert(0, str(model_path))
-
-    # Load tool_declaration_ts first (tokenization_kimi imports it with relative import)
+    # tokenization_kimi imports tool_declaration_ts relatively: load that first, as a
+    # top-level module, for the absolute import the source is rewritten to below.
     tool_decl_path = model_path / "tool_declaration_ts.py"
     if tool_decl_path.exists():
         spec = importlib.util.spec_from_file_location(
             "tool_declaration_ts", tool_decl_path
         )
-        if spec and spec.loader:
-            tool_decl_module = importlib.util.module_from_spec(spec)
-            sys.modules["tool_declaration_ts"] = tool_decl_module
-            spec.loader.exec_module(tool_decl_module)
+        assert spec is not None and spec.loader is not None
+        tool_decl_module = importlib.util.module_from_spec(spec)
+        sys.modules["tool_declaration_ts"] = tool_decl_module
+        spec.loader.exec_module(tool_decl_module)
 
-    # Load tokenization_kimi with patched source (convert relative to absolute import)
     tok_path = model_path / "tokenization_kimi.py"
     source = tok_path.read_text()
     source = source.replace("from .tool_declaration_ts", "from tool_declaration_ts")
-    spec = importlib.util.spec_from_file_location("tokenization_kimi", tok_path)
-    if spec:
-        tok_module = types.ModuleType("tokenization_kimi")
-        tok_module.__file__ = str(tok_path)
-        sys.modules["tokenization_kimi"] = tok_module
-        exec(compile(source, tok_path, "exec"), tok_module.__dict__)  # noqa: S102
-        TikTokenTokenizer = tok_module.TikTokenTokenizer  # type: ignore[attr-defined]
-    else:
-        from tokenization_kimi import (  # type: ignore[import-not-found, no-redef]
-            TikTokenTokenizer,
-        )
-
-    hf_tokenizer: Any = TikTokenTokenizer.from_pretrained(model_path)
+    tok_module = types.ModuleType("tokenization_kimi")
+    tok_module.__file__ = str(tok_path)
+    sys.modules["tokenization_kimi"] = tok_module
+    exec(compile(source, tok_path, "exec"), tok_module.__dict__)  # noqa: S102
+    hf_tokenizer: Any = tok_module.TikTokenTokenizer.from_pretrained(model_path)
 
     # Patch encode to use internal tiktoken model directly
     # transformers 5.x has a bug in the encode->pad path for slow tokenizers
@@ -62,41 +52,7 @@ def load_tokenizer(
     return TokenizerWrapper(
         hf_tokenizer,
         eos_token_ids=eos_token_ids,
-        tool_call_start="<|tool_calls_section_begin|>",
-        tool_call_end="<|tool_calls_section_end|>",
-        tool_parser=_parse_kimi_tool_calls,
+        tool_call_start=kimi_k2.tool_call_start,
+        tool_call_end=kimi_k2.tool_call_end,
+        tool_parser=kimi_k2.parse_tool_call,
     )
-
-
-def _parse_kimi_tool_calls(text: str) -> list[dict[str, Any]]:
-    import regex as re
-
-    # kimi has a fixed function naming scheme, with a json formatted arg
-    #   functions.multiply:0<|tool_call_argument_begin|>{"a": 2, "b": 3}
-    _func_name_regex = re.compile(
-        r"^\s*((?:functions\.)?(.+?):\d+)\s*<\|tool_call_argument_begin\|>", re.DOTALL
-    )
-    _func_arg_regex = re.compile(r"<\|tool_call_argument_begin\|>\s*(.*)\s*", re.DOTALL)
-    _tool_call_split_regex = re.compile(
-        r"<\|tool_call_begin\|>(.*?)<\|tool_call_end\|>", re.DOTALL
-    )
-
-    def _parse_single_tool(text: str) -> dict[str, Any]:
-        func_name_match = _func_name_regex.search(text)
-        if func_name_match is None:
-            raise ValueError("No tool call found.")
-        tool_call_id = func_name_match.group(1)  # e.g. "functions.get_weather:0"
-        func_name = func_name_match.group(2)  # e.g. "get_weather"
-
-        func_args_match = _func_arg_regex.search(text)
-        if func_args_match is None:
-            raise ValueError("No tool call arguments found.")
-        func_args = func_args_match.group(1)
-        arg_dct = json.loads(func_args)
-
-        return {"id": tool_call_id, "name": func_name, "arguments": arg_dct}
-
-    tool_matches = _tool_call_split_regex.findall(text)
-    if tool_matches:
-        return [_parse_single_tool(match) for match in tool_matches]
-    return [_parse_single_tool(text)]

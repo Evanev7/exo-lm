@@ -315,11 +315,11 @@ def patch_hybrid_cache(
     model.make_cache = patched  # type: ignore[method-assign]
 
 
-def patch_pipeline_model[T](model: T, group: mx.distributed.Group) -> T:
+def patch_pipeline_model[T](model: T) -> T:
     # Patch __call__ on the model's class
     cls = model.__class__
-    original_call = cls.__call__  # type :ignore
-    call_signature = signature(original_call)  # type :ignore
+    original_call = cls.__call__
+    call_signature = signature(original_call)
 
     def patched_call(
         self: T,

@@ -39,14 +39,9 @@ class MuseSparkShardingStrategy(TensorParallelShardingStrategy):
         assert isinstance(model, Model)
         text = model.args.text
         # Check before the first change, so that a failure leaves the model whole.
-        for name, count in (
-            ("key/value heads", text.num_key_value_heads),
-            ("vocabulary", text.vocab_size),
-        ):
-            if count % self.N != 0:
-                raise ValueError(
-                    f"Muse Spark's {count} {name} don't divide by {self.N} ranks"
-                )
+        self.require_divides(text.num_attention_heads, "attention heads")
+        self.require_divides(text.num_key_value_heads, "KV heads")
+        self.require_divides(text.vocab_size, "vocabulary entries")
 
         model.lm_head = self.all_to_sharded_linear(model.lm_head)
         model.sharding_group = self.group
@@ -121,4 +116,4 @@ def pipeline_parallel(
     layers[0] = PipelineFirstLayer(layers[0], rank, group=group)
     layers[-1] = PipelineLastLayer(layers[-1], rank, size, group=group)
     text_model.layers = cast(list[TransformerBlock], cast(object, layers))
-    return patch_pipeline_model(model, group)
+    return patch_pipeline_model(model)

@@ -40,6 +40,8 @@ class InklingShardingStrategy(TensorParallelShardingStrategy):
             mx.eval(layer.parameters())
 
             attention = layer.self_attn
+            self.require_divides(attention.num_heads, "attention heads")
+            self.require_divides(attention.num_kv_heads, "KV heads")
             attention.q_proj = self.all_to_sharded_linear(attention.q_proj)
             attention.k_proj = self.all_to_sharded_linear(attention.k_proj)
             attention.v_proj = self.all_to_sharded_linear(attention.v_proj)

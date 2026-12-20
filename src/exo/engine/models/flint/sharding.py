@@ -23,9 +23,11 @@ class FlintShardingStrategy(TensorParallelShardingStrategy):
         rank = self.group.rank()
         total = len(model.layers)
         for i, layer in enumerate(model.layers):
+            attention = layer.self_attn
+            self.require_divides(attention.n_heads, "attention heads")
+            self.require_divides(attention.n_kv_heads, "KV heads")
             mx.eval(layer.parameters())
 
-            attention = layer.self_attn
             attention.q_proj = self.all_to_sharded_linear(attention.q_proj)
             attention.k_proj = self.all_to_sharded_linear(attention.k_proj)
             attention.v_proj = self.all_to_sharded_linear(attention.v_proj)

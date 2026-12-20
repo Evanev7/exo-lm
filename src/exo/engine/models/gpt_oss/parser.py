@@ -27,16 +27,32 @@ def parse_gpt_oss(
     stream = StreamableParser(encoding, role=Role.ASSISTANT)
     current_tool_name: str | None = None
     tool_arg_parts: list[str] = []
+    # Set once the output stops being valid Harmony: from there on every response is
+    # passed on as content, through to the one with the finish reason.
+    unparsed = False
 
     for response in responses:
         if response is None:
             yield None
             continue
+        if unparsed:
+            yield response
+            continue
         try:
             stream.process(response.token)
         except HarmonyError:
-            logger.error("Encountered critical Harmony Error, returning early")
-            return
+            logger.warning(
+                f"gpt-oss output is not valid Harmony at token {response.token}; "
+                "passing the rest on as content"
+            )
+            unparsed = True
+            # A tool call cut short goes back as text, with the token that broke it.
+            yield response.model_copy(
+                update={"text": "".join(tool_arg_parts) + response.text}
+            )
+            tool_arg_parts = []
+            current_tool_name = None
+            continue
 
         delta = stream.last_content_delta
         ch = stream.current_channel
@@ -81,6 +97,5 @@ def parse_gpt_oss(
             yield response.model_copy(
                 update={"text": delta, "is_thinking": ch == "analysis"}
             )
-
-        if response.finish_reason is not None:
+        elif response.finish_reason is not None:
             yield response

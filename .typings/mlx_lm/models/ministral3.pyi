@@ -96,3 +96,10 @@ class Model(nn.Module):
     @property
     def layers(self): ...
     def make_cache(self) -> list[RotatingKVCache | KVCache]: ...
+
+def _shard_linear(
+    layer: nn.Module,
+    sharding: str,
+    group: mx.distributed.Group,
+    segments: int | list[int] = 1,
+) -> nn.Module: ...

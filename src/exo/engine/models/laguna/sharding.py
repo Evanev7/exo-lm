@@ -22,6 +22,8 @@ class LagunaShardingStrategy(TensorParallelShardingStrategy):
         model = cast(LagunaCausalModel, model)
         total = len(model.layers)
         for i, layer in enumerate(model.layers):
+            self.require_divides(layer.self_attn.n_heads, "attention heads")
+            self.require_divides(layer.self_attn.n_kv_heads, "KV heads")
             mx.eval(layer.parameters())
 
             # Head counts differ per layer (e.g. 48 on full-attention and 72 on sliding

@@ -35,7 +35,7 @@
 #   - Only the language model: the vision tower (model.visual.*) and the multi-token
 #     prediction layer (layer 45) are dropped in sanitize.
 # exo loads this file for config model_type "glm5_next" through
-# exo.engine.models.registry.get_model_classes; glm5_next.pyi declares what exo uses.
+# exo.engine.models.registry.get_model_classes.
 
 from dataclasses import dataclass, field
 from functools import cache, partial

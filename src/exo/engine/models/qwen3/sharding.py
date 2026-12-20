@@ -23,6 +23,7 @@ from mlx_lm.models.qwen3_next import (
 from mlx_lm.models.qwen3_next import Qwen3NextModel as Qwen3NextInnerModel
 from mlx_lm.models.qwen3_vl import Model as Qwen3VLModel
 
+from exo.engine.models.qwen3.qwen4_exp import DecoderLayer as Qwen4ExpDecoderLayer
 from exo.engine.models.qwen3.qwen4_exp import Model as Qwen4ExpModel
 from exo.engine.models.qwen3.qwen4_exp import (
     Qwen4ExpModel as Qwen4ExpInnerModel,
@@ -30,7 +31,7 @@ from exo.engine.models.qwen3.qwen4_exp import (
 from exo.engine.models.qwen3.qwen4_exp import (
     SparseMoeBlock as Qwen4ExpSparseMoeBlock,
 )
-from exo.engine.sharding.blocks import ShardedMoE, replace_layer
+from exo.engine.sharding.blocks import CustomMlxLayer, ShardedMoE, replace_layer
 from exo.engine.sharding.pipeline import patch_hybrid_cache
 from exo.engine.sharding.tensor import TensorParallelShardingStrategy
 from exo.types.runner_response import ModelLoadingResponse
@@ -55,6 +56,8 @@ class QwenShardingStrategy(TensorParallelShardingStrategy):
             mx.eval(layer.parameters())
             # Shard the self attention
             if isinstance(layer, (Qwen3MoeDecoderLayer, Qwen3TransformerBlock)):
+                self.require_divides(layer.self_attn.n_heads, "attention heads")
+                self.require_divides(layer.self_attn.n_kv_heads, "KV heads")
                 layer.self_attn.q_proj = self.all_to_sharded_linear(
                     layer.self_attn.q_proj
                 )
@@ -71,11 +74,13 @@ class QwenShardingStrategy(TensorParallelShardingStrategy):
                 layer.self_attn.n_kv_heads //= self.N
             else:
                 assert isinstance(layer, (Qwen3NextDecoderLayer, Qwen3_5DecoderLayer))
-                if hasattr(layer, "linear_attn"):
+                if layer.is_linear:
                     linear_attn = layer.linear_attn
 
                     if isinstance(linear_attn, Qwen3NextGatedDeltaNet):
                         # Qwen3-Next: combined projections
+                        self.require_divides(linear_attn.num_k_heads, "key heads")
+                        self.require_divides(linear_attn.num_v_heads, "value heads")
                         linear_attn.in_proj_qkvz = self.all_to_sharded_linear(
                             linear_attn.in_proj_qkvz
                         )
@@ -86,6 +91,12 @@ class QwenShardingStrategy(TensorParallelShardingStrategy):
                     else:
                         shard_qwen3_5_gated_delta_net(self, linear_attn)
                 else:
+                    self.require_divides(
+                        layer.self_attn.num_attention_heads, "attention heads"
+                    )
+                    self.require_divides(
+                        layer.self_attn.num_key_value_heads, "KV heads"
+                    )
                     layer.self_attn.q_proj = self.all_to_sharded_linear(
                         layer.self_attn.q_proj
                     )
@@ -143,6 +154,8 @@ def shard_qwen3_5_gated_delta_net(
     strategy: TensorParallelShardingStrategy, linear_attn: Qwen3_5GatedDeltaNet
 ) -> None:
     """Shard a Qwen3.5 Gated DeltaNet (separate q/k/v, z, b, a projections) by heads."""
+    strategy.require_divides(linear_attn.num_k_heads, "key heads")
+    strategy.require_divides(linear_attn.num_v_heads, "value heads")
     # in_proj_qkv has sections [q(key_dim), k(key_dim), v(value_dim)]
     # that must be split section-aware, not as a contiguous block
     key_dim = linear_attn.key_dim
@@ -204,6 +217,17 @@ def shard_gated_delta_net_heads(
     linear_attn.conv_dim = linear_attn.key_dim * 2 + linear_attn.value_dim
 
 
+def _is_linear(layer: nn.Module) -> bool:
+    """Whether a hybrid model's layer (possibly wrapped for pipeline parallelism) is a
+    linear-attention layer."""
+    while isinstance(layer, CustomMlxLayer):
+        layer = layer.original_layer
+    assert isinstance(
+        layer, (Qwen3NextDecoderLayer, Qwen3_5DecoderLayer, Qwen4ExpDecoderLayer)
+    )
+    return layer.is_linear
+
+
 def fix_pipeline_shard(
     model: nn.Module,
     inner_model_instance: nn.Module,
@@ -212,12 +236,9 @@ def fix_pipeline_shard(
     end_layer: int,
 ) -> None:
     if isinstance(inner_model_instance, (Qwen3_5TextModelInner, Qwen3NextInnerModel)):
-        full_attn_layers = [
-            i for i, layer in enumerate(layers) if not getattr(layer, "is_linear", True)
-        ]
-        linear_layers = [
-            i for i, layer in enumerate(layers) if getattr(layer, "is_linear", False)
-        ]
+        kinds = [_is_linear(layer) for layer in layers]
+        full_attn_layers = [i for i, linear in enumerate(kinds) if not linear]
+        linear_layers = [i for i, linear in enumerate(kinds) if linear]
         inner_model_instance.fa_idx = full_attn_layers[0] if full_attn_layers else 0
         inner_model_instance.ssm_idx = linear_layers[0] if linear_layers else 0
         if not full_attn_layers or not linear_layers:
@@ -239,12 +260,9 @@ class Qwen4ExpShardingStrategy(TensorParallelShardingStrategy):
         model: nn.Module,
     ) -> Generator[ModelLoadingResponse, None, nn.Module]:
         assert isinstance(model, Qwen4ExpModel)
-        kv_heads = model.language_model.args.num_key_value_heads
-        if kv_heads % self.N:
-            raise ValueError(
-                f"Tensor parallelism over {self.N} nodes needs {self.N} to divide the "
-                f"{kv_heads} KV heads"
-            )
+        args = model.language_model.args
+        self.require_divides(args.num_attention_heads, "attention heads")
+        self.require_divides(args.num_key_value_heads, "KV heads")
         model.model.tensor_group = self.group
         total = len(model.layers)
         for i, layer in enumerate(model.layers):
@@ -287,7 +305,7 @@ def fix_qwen4_exp_pipeline_shard(
     """Point the attention and linear-attention masks at this stage's own layers (None
     when the stage has no layer of that kind)."""
     assert isinstance(inner_model_instance, Qwen4ExpInnerModel)
-    kinds = [cast(bool, getattr(layer, "is_linear")) for layer in layers]  # noqa: B009
+    kinds = [_is_linear(layer) for layer in layers]
     inner_model_instance.fa_idx = next(
         (i for i, linear in enumerate(kinds) if not linear), None
     )

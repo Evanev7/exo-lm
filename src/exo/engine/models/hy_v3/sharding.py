@@ -11,15 +11,17 @@ from exo.types.runner_response import ModelLoadingResponse
 
 
 class HyV3ShardingStrategy(TensorParallelShardingStrategy):
-    """Attention split by heads (64 query and 8 key/value heads, so up to 8 ranks); the
-    dense MLP, every routed expert and the shared expert split along their intermediate
-    dimension; the router and the norms whole on every rank."""
+    """Attention split by heads (the node count must divide the key/value heads: 8 in
+    Hy3); the dense MLP, every routed expert and the shared expert split along their
+    intermediate dimension; the router and the norms whole on every rank."""
 
     def shard_model(
         self,
         model: nn.Module,
     ) -> Generator[ModelLoadingResponse, None, nn.Module]:
         model = cast(Model, model)
+        self.require_divides(model.args.num_attention_heads, "attention heads")
+        self.require_divides(model.args.num_key_value_heads, "KV heads")
         total = len(model.layers)
         for i, layer in enumerate(model.layers):
             mx.eval(layer.parameters())
@@ -29,8 +31,6 @@ class HyV3ShardingStrategy(TensorParallelShardingStrategy):
             attention.k_proj = self.all_to_sharded_linear(attention.k_proj)
             attention.v_proj = self.all_to_sharded_linear(attention.v_proj)
             attention.o_proj = self.sharded_to_all_linear(attention.o_proj)
-            attention.n_heads //= self.N
-            attention.n_kv_heads //= self.N
 
             mlp = layer.mlp
             if isinstance(mlp, MoE):

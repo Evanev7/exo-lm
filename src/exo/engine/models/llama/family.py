@@ -13,7 +13,10 @@ from exo.engine.models.llama.parser import (
     in_ipython_environment,
     parse_llama3,
 )
-from exo.engine.models.llama.sharding import LlamaShardingStrategy
+from exo.engine.models.llama.sharding import (
+    LlamaShardingStrategy,
+    Ministral3ShardingStrategy,
+)
 
 # The eos_token_id of the checkpoints' config.json and generation_config.json.
 # tokenizer_config.json names only <|eot_id|>. <|eom_id|> ends a message that hands over to
@@ -59,7 +62,7 @@ FAMILY = ModelFamily(
         Architecture(
             model_type="ministral3",
             model_class=Ministral3Model,
-            tensor_parallel=LlamaShardingStrategy,
+            tensor_parallel=Ministral3ShardingStrategy,
         ),
     ),
     template_messages_hook=TemplateMessagesHook(

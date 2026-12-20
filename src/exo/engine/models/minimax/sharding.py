@@ -104,6 +104,8 @@ class MiniMaxShardingStrategy(TensorParallelShardingStrategy):
         model = cast(MiniMaxModel, model)
         total = len(model.layers)
         for i, layer in enumerate(model.layers):
+            self.require_divides(layer.self_attn.num_attention_heads, "attention heads")
+            self.require_divides(layer.self_attn.num_key_value_heads, "KV heads")
             mx.eval(layer.parameters())
             # Shard the self attention
             layer.self_attn.q_proj = self.all_to_sharded_linear(layer.self_attn.q_proj)
@@ -161,13 +163,10 @@ class MiniMaxM3ShardingStrategy(TensorParallelShardingStrategy):
         for i, layer in enumerate(model.layers):
             attention = layer.self_attn
             # Check before the first change, so that a failure leaves no layer half split.
-            heads = [attention.num_attention_heads, attention.num_key_value_heads]
+            self.require_divides(attention.num_attention_heads, "attention heads")
+            self.require_divides(attention.num_key_value_heads, "KV heads")
             if attention.is_sparse_attn:
-                heads.append(attention.index_n_heads)
-            if any(count % self.N != 0 for count in heads):
-                raise ValueError(
-                    f"MiniMax M3 head counts {heads} don't divide by {self.N} ranks"
-                )
+                self.require_divides(attention.index_n_heads, "index heads")
 
             mx.eval(layer.parameters())
 
