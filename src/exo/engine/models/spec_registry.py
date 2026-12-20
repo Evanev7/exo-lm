@@ -1,7 +1,7 @@
-"""The model families, keyed by config.json ``model_type``: the part the master and the API
-use (placement rules, which Hugging Face architectures support tensor parallelism, EOS ids).
+"""The model families, keyed by config.json ``model_type``: what is needed of them before MLX
+is loaded (fast synch) and to load a tokenizer (EOS ids).
 
-Importable without MLX. The worker-side registry, with sharding, parsers and encoders, is
+Importable without MLX. The registry with sharding, parsers and encoders is
 ``exo.engine.models.registry``.
 """
 
@@ -21,7 +21,7 @@ from exo.engine.models.minimax.spec import SPEC as MINIMAX
 from exo.engine.models.muse_spark.spec import SPEC as MUSE_SPARK
 from exo.engine.models.nemotron_h.spec import SPEC as NEMOTRON_H
 from exo.engine.models.qwen3.spec import SPEC as QWEN3
-from exo.engine.models.spec import FamilySpec, PlacementRules
+from exo.engine.models.spec import FamilySpec
 from exo.engine.models.step.spec import SPEC as STEP
 
 # Rules that match on the model id (EOS ids here; prompt encoders and tokenizer loaders in
@@ -60,7 +60,6 @@ def _by_model_type() -> dict[str, FamilySpec]:
 
 
 _BY_MODEL_TYPE = _by_model_type()
-_DEFAULT_PLACEMENT_RULES = PlacementRules()
 
 
 def family_spec_for_model_type(model_type: str | None) -> FamilySpec | None:
@@ -72,19 +71,6 @@ def family_spec_for_model_type(model_type: str | None) -> FamilySpec | None:
 def fast_synch_allowed(model_type: str | None) -> bool:
     spec = family_spec_for_model_type(model_type)
     return spec is None or spec.fast_synch
-
-
-def placement_rules_for_model_type(model_type: str | None) -> PlacementRules:
-    spec = family_spec_for_model_type(model_type)
-    return _DEFAULT_PLACEMENT_RULES if spec is None else spec.placement
-
-
-def tensor_parallel_architectures() -> frozenset[str]:
-    return frozenset(
-        architecture
-        for spec in FAMILY_SPECS
-        for architecture in spec.tensor_parallel_architectures
-    )
 
 
 def eos_token_ids_for_model_id(model_id: str) -> list[int] | None:

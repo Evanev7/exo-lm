@@ -13,16 +13,6 @@ SPEC = FamilySpec(
             "qwen4_exp",
         }
     ),
-    tensor_parallel_architectures=frozenset(
-        {
-            "Qwen3NextForCausalLM",
-            "Qwen3MoeForCausalLM",
-            "Qwen3_5MoeForConditionalGeneration",
-            "Qwen3_5ForConditionalGeneration",
-            "Qwen3VLForConditionalGeneration",
-            "Qwen4ExpForConditionalGeneration",
-        }
-    ),
     eos_rules=(
         # For Qwen3.5 / Qwen3.6 / Qwen3.8: 248046 (<|im_end|>), 248044 (<|endoftext|>)
         EosRule(

@@ -23,6 +23,5 @@ LLAMA_3_EOS_TOKENS = (
 SPEC = FamilySpec(
     name="llama",
     model_types=frozenset({"llama", "ministral3"}),
-    tensor_parallel_architectures=frozenset({"LlamaForCausalLM"}),
     added_eos_tokens=(AddedEosTokens(LLAMA_3_MODEL_ID_SUBSTRINGS, LLAMA_3_EOS_TOKENS),),
 )

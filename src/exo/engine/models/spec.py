@@ -1,7 +1,7 @@
-"""What the master and the API need to know about a model family.
+"""What is known of a model family before MLX is loaded: its checkpoints' model_types, their
+EOS tokens, and whether they may run with MLX's fast synch (which is set before MLX starts).
 
-Pure Python: the master runs without MLX (the ``mlx-none`` extra), so nothing here, and
-nothing in any family's ``spec.py``, may import mlx or mlx-lm.
+Pure Python: nothing here, and nothing in any family's ``spec.py``, may import mlx or mlx-lm.
 """
 
 from dataclasses import dataclass
@@ -33,33 +33,11 @@ class AddedEosTokens:
 
 @final
 @dataclass(frozen=True)
-class PlacementRules:
-    """Constraints the master applies when placing an instance of the family."""
-
-    # Tensor parallelism needs num_key_value_heads to divide by the node count, unless the
-    # family's strategy doesn't split KV heads.
-    tensor_parallel_splits_kv_heads: bool = True
-    # Numbers the node count must divide for tensor parallelism, beyond hidden_size and the
-    # KV heads: e.g. attention head groups the family's strategy splits whole.
-    tensor_parallel_divides: tuple[int, ...] = ()
-    # Set when pipeline parallelism across more than one node isn't supported: the error
-    # given when no single node can hold the model.
-    multi_node_pipeline_error: str | None = None
-    # Checkpoints that can't run pipeline-parallel at all: (model id, error message).
-    pipeline_unsupported_model_ids: tuple[tuple[str, str], ...] = ()
-
-
-@final
-@dataclass(frozen=True)
 class FamilySpec:
-    # The family's folder under exo/worker/engines/mlx/models/.
+    # The family's folder under exo/engine/models/.
     name: str
-    # config.json `model_type` values of the family's checkpoints (as on the model cards).
+    # config.json `model_type` values of the family's checkpoints.
     model_types: frozenset[str]
-    # Hugging Face `architectures` for which a card fetched from Hugging Face gets
-    # supports_tensor = true.
-    tensor_parallel_architectures: frozenset[str] = frozenset()
-    placement: PlacementRules = PlacementRules()
     eos_rules: tuple[EosRule, ...] = ()
     added_eos_tokens: tuple[AddedEosTokens, ...] = ()
     # False when the family's models must run without MLX fast synch (GPU work that spins on

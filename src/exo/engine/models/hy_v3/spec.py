@@ -5,5 +5,4 @@ from exo.engine.models.spec import FamilySpec
 SPEC = FamilySpec(
     name="hy_v3",
     model_types=frozenset({"hy_v3"}),
-    tensor_parallel_architectures=frozenset({"HYV3ForCausalLM"}),
 )
