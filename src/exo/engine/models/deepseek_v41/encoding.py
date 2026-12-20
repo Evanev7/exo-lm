@@ -15,7 +15,17 @@ Licence:  MIT (notice below).
 Local changes, none of which change behaviour:
 - formatted with ruff (line wrapping, quotes, import order);
 - this docstring replaces the original module docstring;
-- `# type: ignore` for the whole file and two `# noqa` comments (E722, N806);
+- `# type: ignore` for the whole file and one `# noqa` comment (E722, in `to_json`);
+- `typing`'s Dict / List / Tuple / Optional / Union written as builtin generics and `|`;
+- `dict(name=..., arguments=...)` written as a dict literal in `decode_dsml_to_arguments`;
+- a loop or parameter variable no longer reassigned: `original` in `merge_tool_messages`
+  and `process_image_messages`, `processed` in `_process_image_blocks`, `trimmed` in
+  `_drop_thinking_messages`;
+- the `else:` after a `return` in `_read_until_stop` dropped;
+- `x if x else y` written as `x or y` in `_encode_messages_text` and `encode_messages`;
+- `open(input_file)` written as `Path(input_file).open()` in `load_cases`;
+- in `encode_arguments_to_dsml`, `except Exception:` around `json.loads` narrowed to
+  `except (TypeError, ValueError, RecursionError):`, what `json.loads` raises on a string;
 - in `render_message`, an `if`/`elif` pair with the same body merged into one condition.
 
 MIT License

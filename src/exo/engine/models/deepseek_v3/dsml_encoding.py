@@ -4,9 +4,10 @@ Provenance: written for exo (first added in exo PR #1548, 2026-02-19, then moved
 ``engines/mlx/vendor/`` and now here); it is not copied from another project.
 It imports, rather than copies, mlx-lm's DeepSeek V3.2 encoder
 (``mlx_lm/chat_templates/deepseek_v32.py`` in https://github.com/ml-explore/mlx-lm, MIT
-licence) and adds on top of it: keeping prior-turn reasoning when tools are in play,
-repairing orphan ``</think>`` tags and dropping empty think blocks, and a parser for
-DSML ``function_calls`` blocks in model output.
+licence) and adds on top of it: keeping prior-turn reasoning when tools are in play, and
+a parser for DSML ``function_calls`` blocks in model output. The prompt is the encoder's,
+unchanged: its bare ``</think>`` (thinking off, and earlier turns) and empty
+``<think></think>`` blocks are the model's format.
 """
 
 import json
@@ -17,24 +18,9 @@ from mlx_lm.chat_templates import deepseek_v32
 
 from exo.api.types import ToolCallItem
 
-BOS_TOKEN: str = deepseek_v32.bos_token
-EOS_TOKEN: str = deepseek_v32.eos_token
 DSML_TOKEN: str = deepseek_v32.dsml_token
-THINKING_START: str = deepseek_v32.thinking_start_token
-THINKING_END: str = deepseek_v32.thinking_end_token
-USER_TOKEN = "<\uff5cUser\uff5c>"
-ASSISTANT_TOKEN = "<\uff5cAssistant\uff5c>"
 TOOL_CALLS_START = f"<{DSML_TOKEN}function_calls>"
 TOOL_CALLS_END = f"</{DSML_TOKEN}function_calls>"
-_ORPHAN_THINK_END = ASSISTANT_TOKEN + THINKING_END
-_FIXED_THINK_BLOCK = ASSISTANT_TOKEN + THINKING_START + "\n" + THINKING_END
-_FUNCTION_RESULTS_CLOSE = "</function_results>"
-_ORPHAN_TOOL_RESULT_SUFFIX = _FUNCTION_RESULTS_CLOSE + "\n\n" + THINKING_END
-_EMPTY_THINK_BLOCKS = (
-    THINKING_START + "\n\n" + THINKING_END,
-    THINKING_START + "\n" + THINKING_END,
-    THINKING_START + THINKING_END,
-)
 
 
 def encode_messages(
@@ -59,10 +45,6 @@ def encode_messages(
         add_default_bos_token=add_default_bos_token,
         tools=tools,
     )
-    prompt = prompt.replace(_ORPHAN_TOOL_RESULT_SUFFIX, _FUNCTION_RESULTS_CLOSE)
-    prompt = prompt.replace(_ORPHAN_THINK_END, _FIXED_THINK_BLOCK)
-    for empty in _EMPTY_THINK_BLOCKS:
-        prompt = prompt.replace(empty, "")
     return prompt
 
 

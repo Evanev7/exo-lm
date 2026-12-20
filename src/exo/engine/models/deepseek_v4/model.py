@@ -32,9 +32,24 @@
 #     (_decode_padding_mask), multi-token steps the padded window slots; the overlapping
 #     compressor keeps each row's own last window (_carry_last_window); merge / extend /
 #     extract keep every row's carry and pool length, also for the fixed decode buffer
-#     (_buffer_row_lengths, _set_row_lengths), and a missing overlap gate is -inf.
-# Everything else below is the file as it was at that commit. exo loads it for
-# config model_type "deepseek_v4" through exo.engine.models.get_model_classes.
+#     (_buffer_row_lengths, _set_row_lengths), and a missing overlap gate is -inf;
+#     rows whose pools differ in length keep their per-row pool lengths when they
+#     emit through the uniform paths (DeepseekV4Cache.update_pool);
+#   - multi-token steps build the Indexer's top-k mask by scattering into a
+#     [B, S, compressed_len] bool (it compared every index with every slot, a
+#     [B, S, k, compressed_len] intermediate); the mask is the same;
+#   - methods with no caller removed: Compressor._overlap_transform_kv /
+#     _overlap_transform_score / _apply_compressor_rope, DeepseekV4RoPE.inv_freq, and
+#     the state setter's reading of 7-tuple branch states without buffer_count;
+#   - lint and typing edits: zip(..., strict=True) over the per-row length lists (lists
+#     of different lengths now raise where they were truncated), unused variables
+#     dropped, _merge_batch_state's padding branch restructured, comparisons and
+#     tuple building rewritten, annotations on _CompressorBranch;
+#   - docstrings and comments that no longer matched the code corrected.
+# Nothing else is meant to differ from the file at that commit; nothing in this
+# repository checks that, or checks the fixes above against DeepSeek's reference.
+# exo loads it for config model_type "deepseek_v4" through
+# exo.engine.models.get_model_classes.
 # Delete this copy once upstream mlx-lm ships a deepseek_v4 that exo can use.
 
 import math
@@ -176,14 +191,9 @@ class DeepseekV4RoPE(nn.Module):
         elif rope_type not in (None, "default", "linear"):
             raise ValueError(f"Unsupported DeepSeek-V4 RoPE type {rope_type!r}")
 
-        # Tuple-wrap keeps inv_freq out of the module's parameter tree.
+        # Tuple-wrap keeps freqs out of the module's parameter tree.
         # mx.fast.rope takes the period (1/inv_freq), not the frequency.
-        self._inv_freq = (inv_freq,)
         self._freqs = (1.0 / inv_freq,)
-
-    @property
-    def inv_freq(self) -> mx.array:
-        return self._inv_freq[0]
 
     @property
     def freqs(self) -> mx.array:
@@ -221,8 +231,8 @@ def _hc_split_sinkhorn_ops(
     iters: int,
     eps: float,
 ):
-    """Compiled-op fallback used when the Metal kernel is unavailable (CPU, or
-    odd hc_mult). ``mixes`` has shape ``[..., (2+hc)*hc]``; returns
+    """Compiled-op fallback used when the Metal kernel is unavailable (no GPU
+    or no Metal). ``mixes`` has shape ``[..., (2+hc)*hc]``; returns
     ``pre [..., hc]``, ``post [..., hc]``, ``comb [..., hc, hc]``.
     """
     mixes = mixes.astype(mx.float32)
@@ -406,8 +416,8 @@ def _make_hc_sinkhorn_collapse_kernel():
                 streaming bfloat4 reads/writes for D-divisible-by-4.
 
     HC is hardcoded to 4 via float4 vectorization (matches DSV4 hc_mult=4 for
-    both Flash and Pro). For other HC values the kernel returns None and the
-    caller falls back to the separate sinkhorn-then-collapse path.
+    both Flash and Pro). For other HC values, and without Metal, the caller
+    (hc_sinkhorn_collapse) uses the separate sinkhorn-then-collapse path.
     """
     if mx.default_device() != mx.gpu or not mx.metal.is_available():
         return None
@@ -901,28 +911,16 @@ class DeepseekV4Cache:
     def _set_branch_tuple(self, key, value):
         b = _CompressorBranch()
         if value is not None:
-            if len(value) == 7:
-                # Backwards compat: old serialized tuples without buffer_count.
-                (
-                    b.buffer_kv,
-                    b.buffer_gate,
-                    b.prev_kv,
-                    b.prev_gate,
-                    b.pool,
-                    b.buffer_lengths,
-                    b.pool_lengths,
-                ) = value
-            else:
-                (
-                    b.buffer_kv,
-                    b.buffer_gate,
-                    b.prev_kv,
-                    b.prev_gate,
-                    b.pool,
-                    b.buffer_lengths,
-                    b.pool_lengths,
-                    b.buffer_count,
-                ) = value
+            (
+                b.buffer_kv,
+                b.buffer_gate,
+                b.prev_kv,
+                b.prev_gate,
+                b.pool,
+                b.buffer_lengths,
+                b.pool_lengths,
+                b.buffer_count,
+            ) = value
         self._branches[key] = b
 
     # ------------------------------------------------------------------ #
@@ -1279,6 +1277,14 @@ class DeepseekV4Cache:
         branch._new_pool_lengths = None
 
         pool = branch.pool
+        if new_lengths is None and branch.pool_lengths is not None:
+            # exo fix: rows with different pool lengths but carry buffers in the same phase take
+            # the uniform paths of accumulate_windows: every row emits the same number of
+            # rows, which still go after each row's own last row, not after the padding.
+            if new_pooled.shape[1] == 0 and pool is not None:
+                # Nothing emitted this step (most decode steps): the pool stands as it is.
+                return pool
+            new_lengths = [new_pooled.shape[1]] * new_pooled.shape[0]
         if new_lengths is not None:
             B = new_pooled.shape[0]
             cur_lengths = _as_lengths_list(
@@ -1441,8 +1447,7 @@ def _make_overlap_emit_kernel():
     layout [B, 2*ratio, 2*head_dim] (prev window in [0..ratio), current window
     in [ratio..2*ratio)) and runs softmax-weighted-sum entirely in fp32
     registers, casting to the input dtype only at the end. Used by the decode
-    emit path (S=1) so its output is bit-identical to the pre-refactor code,
-    which used this same kernel.
+    emit path (one window emitted in a step shorter than the ratio).
     """
     if mx.default_device() != mx.gpu or not mx.metal.is_available():
         return None
@@ -1494,10 +1499,10 @@ _overlap_emit_kernel = _make_overlap_emit_kernel()
 
 
 def _overlap_emit(state_kv: mx.array, state_score: mx.array, ratio: int) -> mx.array:
-    """Single overlap-emit pool row. Falls back to a pure-MLX equivalent if the
-    Metal kernel isn't available — the fallback's accumulation order differs by
-    a single bf16 ULP, so the kernel path is required for byte-identical
-    parity with the pre-refactor decode code."""
+    """Single overlap-emit pool row. Without the Metal kernel, falls back to MLX
+    ops that round the softmax weights to the input dtype and sum in it (as the
+    multi-window path in Compressor.__call__ does), where the kernel accumulates
+    in fp32; the two can differ in the last bits."""
     if _overlap_emit_kernel is None:
         B, _, coff_d = state_kv.shape
         d = coff_d // 2
@@ -1628,47 +1633,6 @@ class Compressor(nn.Module):
         self.ape = mx.zeros((compress_ratio, coff * head_dim), dtype=mx.float32)
         self.norm = nn.RMSNorm(head_dim, eps=rms_norm_eps)
         self.rope = rope  # shared with attention, applies compress_rope_theta + YaRN
-
-    def _overlap_transform_kv(self, kv: mx.array) -> mx.array:
-        # kv: [B, n_windows, ratio, coff*d]; output [B, n_windows, 2*ratio, d]
-        B, S, R, _ = kv.shape
-        d = self.head_dim
-        out = mx.zeros((B, S, 2 * R, d), dtype=kv.dtype)
-        # second half: "current" window's last-d dims
-        out[:, :, R:, :] = kv[:, :, :, d:]
-        # first half: previous window's first-d dims
-        out[:, 1:, :R, :] = kv[:, :-1, :, :d]
-        return out
-
-    def _overlap_transform_score(self, score: mx.array) -> mx.array:
-        B, S, R, _ = score.shape
-        d = self.head_dim
-        out = mx.full((B, S, 2 * R, d), float("-inf"), dtype=score.dtype)
-        out[:, :, R:, :] = score[:, :, :, d:]
-        out[:, 1:, :R, :] = score[:, :-1, :, :d]
-        return out
-
-    def _apply_compressor_rope(
-        self, compressed_kv: mx.array, first_pos: int
-    ) -> mx.array:
-        """Apply RoPE on the last ``rope_head_dim`` dims at strided positions
-        ``first_pos, first_pos + ratio, first_pos + 2*ratio, ...``.
-
-        ``first_pos`` must be divisible by ``compress_ratio`` (caller guarantees).
-        """
-        rd = self.rope_head_dim
-        # mx.fast.rope generates positions as ``scale * (offset + arange(T))``.
-        # We want ``first_pos + arange(T) * ratio`` = ``ratio * (first_pos/ratio + arange(T))``.
-        rotated = mx.fast.rope(
-            compressed_kv[..., -rd:],
-            rd,
-            traditional=True,
-            base=None,
-            scale=float(self.compress_ratio),
-            offset=first_pos // self.compress_ratio,
-            freqs=self.rope.freqs,
-        )
-        return mx.concatenate([compressed_kv[..., :-rd], rotated], axis=-1)
 
     def _apply_compressor_rope_per_row(
         self, compressed_kv: mx.array, pool_base
@@ -1985,15 +1949,16 @@ class Indexer(nn.Module):
         ``top_idxs [B, S, k]`` (``k = min(index_topk, pooled_len)``) into that
         buffer. Returns ``None`` if no compressed rows exist yet. Indices are
         always in ``[0, pooled_len)``; no ``-1`` padding. Per-row pool
-        lengths (variable-length batch case) are masked by zeroing scores
-        for indices >= length[row] before topk so each row's selection
-        stays inside its valid pool.
+        lengths (variable-length batch case) are masked by setting the scores
+        of indices >= length[row] to -1e30 before topk, so a row picks a
+        padding slot only when it has fewer than k valid rows (the attention
+        mask then excludes it).
         """
         B, S, _ = x.shape
         rd = self.rope_head_dim
 
         idx_kv = self.compressor(x, cache, offset, key=_K_IDX)
-        if idx_kv is None or idx_kv.shape[1] == 0:
+        if idx_kv.shape[1] == 0:
             return None
 
         # exo fix: RoPE positions run along the sequence axis. mx.fast.rope takes them
@@ -2549,10 +2514,12 @@ class V4Attention(nn.Module):
                     B, S, offset, compressed_len, self.compress_ratio
                 )
                 if indexer_topk is not None:
-                    k_range = mx.arange(compressed_len, dtype=mx.int32)
-                    selected = (
-                        indexer_topk[..., None] == k_range[None, None, None, :]
-                    ).any(axis=-2)[:, None, :, :]
+                    selected = mx.put_along_axis(
+                        mx.zeros((B, S, compressed_len), dtype=mx.bool_),
+                        indexer_topk,
+                        mx.array(True),
+                        axis=-1,
+                    )[:, None, :, :]
                     comp_mask = comp_mask & selected
                 mask = mx.concatenate([win_mask, comp_mask], axis=-1)
             else:
@@ -2724,8 +2691,9 @@ def _limited_swiglu(gate: mx.array, up: mx.array, limit: float) -> mx.array:
 class _DSV4SwiGLU(nn.Module):
     """SwiGLU with optional clipping of ``gate`` / ``up`` to ``limit``, wrapped
     in ``mx.compile`` so the silu+clip+min+mul stack runs as a single fused
-    kernel. Used for routed experts (limit = args.swiglu_limit = 10.0) and
-    shared experts (limit = 0 — no clip, still benefits from fusion)."""
+    kernel. Used as the routed experts' SwitchGLU activation (limit =
+    args.swiglu_limit); the shared experts (DeepseekV4MLP) call _limited_swiglu
+    directly with limit 0."""
 
     def __init__(self, limit: float):
         super().__init__()
@@ -2989,11 +2957,12 @@ class Model(nn.Module):
         """Follow the DeepSeek-V3.2 sanitize structure (MTP drop -> FP8 dequant
         -> expert stacking) with three DSV4-specific additions:
 
-            1. ``F8_E8M0`` scale tensors arrive as ``uint8`` (see utils.py
-               loader shim) and are decoded as ``2^(b-127)`` before use.
-            2. Routed experts in Flash are FP4-packed ``uint8``; identify via
-               ``scale.shape[-1] * 16 == weight.shape[-1]`` and dequant with a
-               nibble table.
+            1. ``F8_E8M0`` scale tensors arrive as ``uint8`` (MLX's safetensors
+               loader reads F8_E8M0, like F8_E4M3, as raw uint8 bytes) and are
+               decoded as ``2^(b-127)`` before use.
+            2. Routed experts in Flash are FP4-packed ``int8`` / ``uint8``;
+               identify via ``scale.shape[-1] * 16 == weight.shape[-1]`` and
+               reinterpret the packed bytes as MLX mxfp4 (no dequantization).
             3. DSV4 uses a different checkpoint key scheme (``embed`` /
                ``head`` / ``attn.*`` / ``ffn.*`` / ``hc_{attn,ffn}_{fn,base,scale}``
                / ``gate.bias``); remap into mlx-lm ``model.*`` space.

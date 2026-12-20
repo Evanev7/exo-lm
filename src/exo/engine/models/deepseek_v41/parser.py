@@ -1,3 +1,4 @@
+import json
 from collections.abc import Generator
 
 from exo.api.types import ToolCallItem
@@ -12,7 +13,7 @@ TOOL_CALLS_END = f"</{DSML_TOKEN} calls>"
 
 def parse_tool_calls(text: str) -> list[ToolCallItem] | None:
     """The tool calls of one `<｜DSML｜ calls>` block, parsed by DeepSeek's encoder; None
-    if the block is malformed."""
+    if the block is malformed, including a call whose arguments are not a JSON object."""
     from exo.engine.models.deepseek_v41.encoding import (
         parse_tool_calls as parse_dsml,
     )
@@ -24,7 +25,8 @@ def parse_tool_calls(text: str) -> list[ToolCallItem] | None:
     index = start + len(TOOL_CALLS_START) - 1
     try:
         parsed = parse_dsml(index, text)
-    except ValueError:
+    # the encoder asserts on tool names it cannot split (e.g. two "::")
+    except (ValueError, AssertionError):
         return None
     items: list[ToolCallItem] = []
     for call in parsed[2]:
@@ -32,7 +34,15 @@ def parse_tool_calls(text: str) -> list[ToolCallItem] | None:
         namespace = call.get("namespace")
         if namespace is not None:
             name = f"{namespace}::{name}"
-        items.append(ToolCallItem(name=name, arguments=call["arguments"]))
+        # The encoder splices non-string parameter values in as the model wrote them.
+        arguments = call["arguments"]
+        try:
+            decoded: object = json.loads(arguments)
+        except (ValueError, RecursionError):
+            return None
+        if not isinstance(decoded, dict):
+            return None
+        items.append(ToolCallItem(name=name, arguments=arguments))
     return items
 
 

@@ -15,11 +15,6 @@ from exo.engine.models.family import (
     PromptEncoder,
 )
 
-
-def _is_deepseek_v4(normalized_model_id: str) -> bool:
-    return "deepseek-v4" in normalized_model_id
-
-
 FAMILY = ModelFamily(
     name="deepseek_v4",
     model_types=frozenset({"deepseek_v4"}),
@@ -28,11 +23,8 @@ FAMILY = ModelFamily(
             model_type="deepseek_v4",
             model_class=DeepseekV4Model,
             tensor_parallel=DeepseekV4ShardingStrategy,
-            pipeline_layer_count="num_layers",
             output_parser=OutputParser(
-                parse=parse_deepseek_v4,
-                after_thinking_parser=True,
-                applies_to_model_id=_is_deepseek_v4,
+                parse=parse_deepseek_v4, after_thinking_parser=True
             ),
         ),
     ),

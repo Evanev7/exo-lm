@@ -16,12 +16,19 @@ Vendored: 2026-04-27 (exo PR #1978) from the preview (deepseek-ai/DeepSeek-V4-Fl
           (the default, no text), "high" (the preview's "max" text) and "max" (new text).
 Licence:  MIT, Copyright (c) 2023 DeepSeek (notice below).
 
-Local changes, none of which change behaviour:
+Local changes:
 - formatted with ruff (line wrapping, quotes, import order);
 - this docstring replaces the original module docstring;
-- `# type: ignore` for the whole file and two `# noqa` comments (E722, N806);
-- an unused exception variable dropped (`except Exception as err:` -> `except Exception:`);
-- in `render_message`, an `if`/`elif` pair with the same body merged into one condition.
+- `# type: ignore` for the whole file and a `# noqa: E722` on `to_json`'s bare except;
+- in `encode_arguments_to_dsml`, `except Exception as err:` narrowed to
+  `except (TypeError, ValueError, RecursionError):`, the errors `json.loads` raises for
+  arguments that are not a JSON string. This changes behaviour: any other exception now
+  propagates where the original fell back to `{"arguments": <raw>}`;
+- in `render_message`, an `if`/`elif` pair with the same body merged into one condition,
+  and the transition-token condition parenthesised (same truth table);
+- `dict(name=..., arguments=...)` written as a literal, a loop variable no longer
+  reassigned (`merge_tool_messages`, `_drop_thinking_messages`), and `context or []`
+  and an early `return` in `_read_until_stop` in place of the equivalent originals.
 
 MIT License
 

@@ -33,8 +33,11 @@ def _strip_v4_thinking_markers(content: str) -> str:
     """Remove `<think>…</think>` blocks and any stray `<think>`/`</think>` tags
     from prior-turn assistant content.
 
-    The V4 encoder drops `reasoning_content` for older turns when
-    `drop_thinking=True`"""
+    The V4 encoder renders an assistant turn's reasoning from its `reasoning_content`
+    alone, and drops it for turns before the last user message when `drop_thinking=True`
+    (the default, unless a message carries tools). Reasoning a client left inline in
+    `content` would bypass that and reach the prompt as plain text, with think tags the
+    model reads as its own, so it is removed."""
     block = re.compile(r"<think>.*?</think>", re.DOTALL)
     if not content:
         return content
