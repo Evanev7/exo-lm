@@ -26,8 +26,13 @@ exo-lm MODEL --rank 1 \
   --jaccl-devices '[[null,"rdma_en7"],["rdma_en7",null]]' --jaccl-coordinator 10.0.0.1:52600
 ```
 
-`--jaccl-devices[i][j]` is the RDMA interface on rank i that reaches rank j. Add
+`--jaccl-devices[i][j]` is the RDMA interface on rank i that reaches rank j, or a list of them
+where two cables join the pair (`["rdma_en2","rdma_en3"]`). `--jaccl-ring` runs the ranks as a
+ring, each talking only to rank - 1 and rank + 1, instead of as a mesh. Add
 `--sharding pipeline` to split by layers instead of by tensors.
+
+Over TCP instead, give every rank's address with `--ring-hosts`, and with `--ring-source-ip`
+the local address a rank connects to the next one from, if the OS would pick the wrong one.
 
 Start-up and prefill progress is at `<uds>.metrics` (or the port after `--port`):
 

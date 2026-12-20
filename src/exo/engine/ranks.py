@@ -37,21 +37,38 @@ def connect(rank: int, config: GroupConfig) -> mx.distributed.Group:
         coordination_file = Path(tmpdir) / f"group_{rank}.json"
         os.environ["MLX_RANK"] = str(rank)
         match config:
-            case RingGroup(hosts=hosts):
+            case RingGroup(hosts=hosts, source_ip=source_ip):
                 coordination_file.write_text(json.dumps(hosts))
-                logger.info(f"Rank {rank} joining the ring {hosts}")
+                logger.info(
+                    f"Rank {rank} joining the ring {hosts}"
+                    + (f", from {source_ip}" if source_ip is not None else "")
+                )
                 os.environ["MLX_HOSTFILE"] = str(coordination_file)
+                # One source address per address of the next rank, and a rank has one
+                _set_or_clear("MLX_RING_SOURCE_IPS", source_ip)
                 group = mx.distributed.init(backend="ring", strict=True)
-            case JacclGroup(devices=devices, coordinator=coordinator):
+            case JacclGroup(devices=devices, coordinator=coordinator, ring=ring):
                 coordination_file.write_text(json.dumps(devices))
                 logger.info(
                     f"Rank {rank} joining over RDMA {devices}, coordinator {coordinator}"
+                    + (", as a ring" if ring else "")
                 )
                 os.environ["MLX_IBV_DEVICES"] = str(coordination_file)
                 os.environ["MLX_JACCL_COORDINATOR"] = coordinator
+                # MLX reads this one by its presence, whatever its value
+                _set_or_clear("MLX_JACCL_RING", "1" if ring else None)
                 group = mx.distributed.init(backend="jaccl", strict=True)
     logger.info(f"Rank {rank} of {group.size()} connected")
     return group
+
+
+def _set_or_clear(variable: str, value: str | None) -> None:
+    """The group is what its config says: a variable the config leaves out is not inherited
+    from the environment the process was started in."""
+    if value is None:
+        os.environ.pop(variable, None)
+    else:
+        os.environ[variable] = value
 
 
 def _gather(values: mx.array, group: mx.distributed.Group) -> mx.array:

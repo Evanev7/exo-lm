@@ -12,16 +12,24 @@ the others only join the group. Tensor parallel over RDMA (JACCL, between Macs o
     exo-lm MODEL --rank 1 \\
         --jaccl-devices '[[null,"rdma_en3"],["rdma_en3",null]]' --jaccl-coordinator 10.0.0.1:52600
 
+Two cables between a pair of Macs are a list in place of the name (["rdma_en2","rdma_en3"]).
+--jaccl-ring runs the ranks as a ring, each talking only to rank - 1 and rank + 1, instead of
+as a mesh.
+
 Pipeline parallel over TCP (MLX's ring), each rank naming every rank's address as it sees it:
 
     exo-lm MODEL --rank 0 --sharding pipeline --ring-hosts 0.0.0.0:52700,10.0.0.2:52700
     exo-lm MODEL --rank 1 --sharding pipeline --ring-hosts 10.0.0.1:52700,0.0.0.0:52700
+
+--ring-source-ip is the local address a rank connects to the next one from, when the machine
+has several routes to it.
 
 MODEL is a directory, or a Hugging Face id already in the Hugging Face cache. Nothing is
 downloaded, and nothing restarts: when the model fails the process exits with status 1.
 """
 
 import argparse
+import ipaddress
 import json
 import sys
 from pathlib import Path
@@ -30,7 +38,7 @@ from typing import Literal, NoReturn, cast
 from loguru import logger
 
 from exo.log import logger_setup
-from exo.types.group import GroupConfig, JacclGroup, RingGroup
+from exo.types.group import GroupConfig, JacclGroup, JacclLink, RingGroup
 from exo.types.model import (
     ModelConfigError,
     ModelSpec,
@@ -53,8 +61,10 @@ class Args(argparse.Namespace):
     sharding: Literal["tensor", "pipeline"]
     layers: str | None
     ring_hosts: str | None
+    ring_source_ip: str | None
     jaccl_devices: str | None
     jaccl_coordinator: str | None
+    jaccl_ring: bool
     fast_synch: bool | None
     n_layers: int | None
     context_length: int
@@ -125,7 +135,7 @@ def parse_args(argv: list[str]) -> Args:
     parallel.add_argument(
         "--jaccl-devices",
         metavar="JSON",
-        help='RDMA over Thunderbolt: a matrix whose element [i][j] is the interface on rank i that reaches rank j, null on the diagonal, e.g. \'[[null,"rdma_en3"],["rdma_en3",null]]\'. The same on every rank.',
+        help='RDMA over Thunderbolt: a matrix whose element [i][j] is the interface on rank i that reaches rank j, null on the diagonal, e.g. \'[[null,"rdma_en3"],["rdma_en3",null]]\'. A list of interfaces where several cables join the two; null where none does, if the ranks form a ring. The same on every rank.',
     )
     parallel.add_argument(
         "--jaccl-coordinator",
@@ -133,9 +143,19 @@ def parse_args(argv: list[str]) -> Args:
         help="where the ranks meet to set RDMA up: rank 0 listens on it, the others connect to it",
     )
     parallel.add_argument(
+        "--jaccl-ring",
+        action="store_true",
+        help="run the ranks of --jaccl-devices as a ring (each talks to rank - 1 and rank + 1) even where they could be a mesh. The same on every rank.",
+    )
+    parallel.add_argument(
         "--ring-hosts",
         metavar="IP:PORT,...",
         help="TCP: every rank's address in rank order, as this rank reaches it (its own entry is what it listens on)",
+    )
+    parallel.add_argument(
+        "--ring-source-ip",
+        metavar="IP",
+        help="the local address this rank connects to the next rank of --ring-hosts from (default: the OS chooses). This rank's own.",
     )
     parallel.add_argument(
         "--fast-synch",
@@ -208,37 +228,93 @@ class UsageError(Exception):
     """The command line doesn't describe something that can be served"""
 
 
+def _interfaces(link: object) -> list[str] | None:
+    """The interfaces an element of --jaccl-devices names (none for null), or None if it
+    isn't one"""
+    if link is None:
+        return []
+    if isinstance(link, str):
+        return [link] if link else None
+    if not isinstance(link, list) or not link:
+        return None
+    names = cast(list[object], link)
+    if not all(isinstance(name, str) and name for name in names):
+        return None
+    return cast(list[str], names)
+
+
+def parse_jaccl_devices(text: str, ring: bool) -> list[list[JacclLink]]:
+    """--jaccl-devices, if MLX will take it: it is checked here because MLX's own word for
+    every fault in it is that the environment variables are missing."""
+    try:
+        devices = cast(object, json.loads(text))
+    except json.JSONDecodeError as error:
+        raise UsageError(f"--jaccl-devices is not JSON: {error}") from error
+    malformed = UsageError(
+        "--jaccl-devices must be a square matrix, a row for each of two or more ranks: null on the diagonal, and elsewhere an interface name, a list of them, or null"
+    )
+    if not isinstance(devices, list):
+        raise malformed
+    rows = cast(list[object], devices)
+    size = len(rows)
+    if size < 2:
+        raise malformed
+    # links[i][j]: the interfaces on rank i that reach rank j, one for each cable
+    links: list[list[list[str]]] = []
+    for rank, row in enumerate(rows):
+        if not isinstance(row, list) or len(cast(list[object], row)) != size:
+            raise malformed
+        interfaces = [_interfaces(link) for link in cast(list[object], row)]
+        if any(names is None for names in interfaces) or interfaces[rank]:
+            raise malformed
+        links.append([names or [] for names in interfaces])
+
+    is_mesh = all(links[i][j] for i in range(size) for j in range(size) if i != j)
+    # A ring of two has one neighbour, the same to the left and to the right
+    cables_to_neighbours = {
+        len(links[i][j]) for i in range(size) for j in ((i - 1) % size, (i + 1) % size)
+    }
+    is_ring = len(cables_to_neighbours) == 1 and 0 not in cables_to_neighbours
+    if ring and not is_ring:
+        raise UsageError(
+            "--jaccl-ring needs every rank to reach rank - 1 and rank + 1, all over the same number of cables"
+        )
+    if not is_mesh and not is_ring:
+        raise UsageError(
+            "--jaccl-devices is neither a mesh (every rank reaches every other) nor a ring (every rank reaches rank - 1 and rank + 1, all over the same number of cables)"
+        )
+    return cast(list[list[JacclLink]], devices)
+
+
 def build_group_config(args: Args) -> GroupConfig | None:
     if args.jaccl_devices is not None and args.ring_hosts is not None:
         raise UsageError("Give one of --jaccl-devices and --ring-hosts, not both")
+    if args.jaccl_ring and args.jaccl_devices is None:
+        raise UsageError("--jaccl-ring needs --jaccl-devices")
+    if args.ring_source_ip is not None and args.ring_hosts is None:
+        raise UsageError("--ring-source-ip needs --ring-hosts")
     if args.jaccl_devices is not None:
-        try:
-            devices = cast(object, json.loads(args.jaccl_devices))
-        except json.JSONDecodeError as error:
-            raise UsageError(f"--jaccl-devices is not JSON: {error}") from error
-        if not isinstance(devices, list) or not all(
-            isinstance(row, list)
-            and len(cast(list[object], row)) == len(cast(list[object], devices))
-            and all(
-                isinstance(device, str) if i != j else device is None
-                for j, device in enumerate(cast(list[object], row))
-            )
-            for i, row in enumerate(cast(list[object], devices))
-        ):
-            raise UsageError(
-                "--jaccl-devices must be a square matrix of interface names, null on the diagonal"
-            )
+        devices = parse_jaccl_devices(args.jaccl_devices, args.jaccl_ring)
         if args.jaccl_coordinator is None:
             raise UsageError("--jaccl-devices needs --jaccl-coordinator")
         return JacclGroup(
-            devices=cast(list[list[str | None]], devices),
+            devices=devices,
             coordinator=args.jaccl_coordinator,
+            ring=args.jaccl_ring,
         )
     if args.ring_hosts is not None:
         hosts = [host.strip() for host in args.ring_hosts.split(",") if host.strip()]
         if len(hosts) < 2:
             raise UsageError("--ring-hosts needs every rank's address, two or more")
-        return RingGroup(hosts=hosts)
+        if args.ring_source_ip is not None:
+            try:
+                # MLX's ring is IPv4 only
+                _ = ipaddress.IPv4Address(args.ring_source_ip)
+            except ValueError as error:
+                raise UsageError(
+                    f"--ring-source-ip is not an IPv4 address: {error}"
+                ) from error
+        return RingGroup(hosts=hosts, source_ip=args.ring_source_ip)
     return None
 
 
