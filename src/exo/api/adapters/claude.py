@@ -5,6 +5,8 @@ import re
 from collections.abc import AsyncGenerator
 from typing import Any
 
+import httpx
+
 from exo.api.adapters.chat_completions import fetch_image_url
 from exo.api.collected_response import GenerationFailedError, request_error
 from exo.api.types import FinishReason, Usage
@@ -97,10 +99,11 @@ def _strip_volatile_headers(text: str) -> str:
 async def handle_image_block(block: ClaudeImageBlock) -> Base64Image | None:
     if block.source.type == "base64" and block.source.data:
         return Base64Image(block.source.data)
-    elif block.source.type == "url" and block.source.url:
+    if block.source.type == "url" and block.source.url:
         try:
             return await fetch_image_url(block.source.url)
-        except Exception:
+        # httpx.InvalidURL is not an HTTPError
+        except (httpx.HTTPError, httpx.InvalidURL):
             logger.opt(exception=True).warning(
                 f"Failed to fetch image at {block.source.url}"
             )
@@ -244,8 +247,7 @@ async def claude_request_to_text_generation(
     return TextGenerationTaskParams(
         model=request.model,
         input=input_messages
-        if input_messages
-        else [InputMessage(role="user", content=InputMessageContent(""))],
+        or [InputMessage(role="user", content=InputMessageContent(""))],
         instructions=InputMessageContent(instructions) if instructions else None,
         max_output_tokens=request.max_tokens,
         temperature=request.temperature,
@@ -255,9 +257,7 @@ async def claude_request_to_text_generation(
         stream=request.stream,
         tools=tools,
         enable_thinking=enable_thinking,
-        chat_template_messages=chat_template_messages
-        if chat_template_messages
-        else None,
+        chat_template_messages=chat_template_messages or None,
         images=images,
     )
 

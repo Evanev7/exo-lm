@@ -40,8 +40,8 @@ def logger_setup(verbosity: int = 0, prefix: str = "") -> None:
 
     level = "WARNING" if verbosity < 0 else "INFO" if verbosity == 0 else "DEBUG"
     where = " | {name}:{function}:{line}" if verbosity > 0 else ""
-    logger.add(
-        sys.__stderr__,  # type: ignore
+    logger.add(  # pyright: ignore[reportCallIssue]
+        sys.__stderr__,  # pyright: ignore[reportArgumentType]
         format=f"[ {prefix}{{time:YYYY-MM-DD HH:mm:ss.SSS}} | <level>{{level: <8}}</level>{where} ] <level>{{message}}</level>",
         level=level,
         # Tracebacks without every frame's variables: a prompt is one of them

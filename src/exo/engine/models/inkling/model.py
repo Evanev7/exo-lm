@@ -88,14 +88,14 @@ def _get(config: dict[str, object], key: str, default: object = None) -> object:
 def _int(config: dict[str, object], key: str, default: int | None = None) -> int:
     value = _get(config, key, default)
     if not isinstance(value, int) or isinstance(value, bool):
-        raise ValueError(f"Inkling config: {key} must be an integer, got {value!r}")
+        raise ValueError(f"Inkling config: {key} must be an integer, got {value!r}")  # noqa: TRY004
     return value
 
 
 def _float(config: dict[str, object], key: str, default: float | None = None) -> float:
     value = _get(config, key, default)
     if not isinstance(value, (int, float)) or isinstance(value, bool):
-        raise ValueError(f"Inkling config: {key} must be a number, got {value!r}")
+        raise ValueError(f"Inkling config: {key} must be a number, got {value!r}")  # noqa: TRY004
     return float(value)
 
 
@@ -248,7 +248,7 @@ class ModelArgs:
     def from_dict(cls, params: dict[str, object]) -> "ModelArgs":
         text_config = params.get("text_config")
         if not isinstance(text_config, dict):
-            raise ValueError("Inkling config: text_config is missing")
+            raise ValueError("Inkling config: text_config is missing")  # noqa: TRY004
         return cls(
             model_type=str(params["model_type"]),
             text_config=cast(dict[str, object], text_config),
@@ -762,7 +762,8 @@ class Model(nn.Module):
         The vision and audio towers and the multi-token-prediction layers are dropped."""
         out: dict[str, mx.array] = {}
         unpadded = self.text_args.unpadded_vocab_size
-        for name, value in weights.items():
+        for name, tensor in weights.items():
+            value = tensor
             if not name.startswith("model.llm."):
                 if name.startswith(("model.", "lm_head.")) and not name.startswith(
                     ("model.mtp.", "model.visual.", "model.audio.")

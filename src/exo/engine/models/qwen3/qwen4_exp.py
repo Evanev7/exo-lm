@@ -475,7 +475,7 @@ class NGramTable:
         def memmap(key: str) -> tuple[npt.NDArray[np.generic], str]:
             file_name = weight_map[key]
             if file_name not in headers:
-                with open(model_path / file_name, "rb") as fh:
+                with (model_path / file_name).open("rb") as fh:
                     length = cast(int, struct.unpack("<Q", fh.read(8))[0])
                     header = cast(
                         dict[str, dict[str, object]], json.loads(fh.read(length))
@@ -551,7 +551,7 @@ class NGramTable:
         is a random disk read)."""
         buffer = bytearray(64 << 20)
         for file in self.files:
-            with open(file, "rb", buffering=0) as fh:
+            with file.open("rb", buffering=0) as fh:
                 while fh.readinto(buffer):
                     pass
 
@@ -1158,7 +1158,8 @@ class Model(nn.Module):
         out: dict[str, mx.array] = {}
         hash_buffers: dict[tuple[int, str], list[int]] = {}
         per_expert: dict[tuple[str, str], dict[int, mx.array]] = {}
-        for key, value in weights.items():
+        for key, tensor in weights.items():
+            value = tensor
             if key.startswith(_DROPPED_PREFIXES) or ".mtp." in key:
                 continue
             name = _rename(key)

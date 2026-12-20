@@ -9,7 +9,6 @@ any other path the state as JSON. A rank reports only itself.
 
 import http.server
 import json
-import os
 import socket
 import socketserver
 import threading
@@ -63,7 +62,8 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         assert isinstance(self.server, _Server)
         progress = self.server.progress
         if self.path.startswith("/events"):
-            return self._stream(progress)
+            self._stream(progress)
+            return
         text = self.path.startswith("/metrics")
         status = progress.status()
         body = _prometheus(status) if text else json.dumps(status) + "\n"
@@ -107,8 +107,10 @@ def serve_progress(
     own. Progress is a convenience: failing to listen is a warning, and the serve goes on."""
     path = f"{uds}.metrics" if uds is not None else None
     try:
-        if path is not None and os.path.exists(path):
-            os.remove(path)  # nothing unlinks a socket when its process ends
+        if path is not None:
+            Path(path).unlink(
+                missing_ok=True
+            )  # nothing unlinks a socket when its process ends
         server = (
             _UnixServer(path, _Handler)  # pyright: ignore[reportArgumentType]
             if path is not None

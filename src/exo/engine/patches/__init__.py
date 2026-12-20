@@ -4,7 +4,7 @@ _applied = False
 
 
 def apply_mlx_patches() -> None:
-    global _applied
+    global _applied  # noqa: PLW0603
     if _applied:
         return
     _applied = True

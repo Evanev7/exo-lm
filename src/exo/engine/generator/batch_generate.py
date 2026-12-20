@@ -216,7 +216,7 @@ class ExoBatchGenerator:
         if is_bench:
             # Only sample length eos tokens
             eos_ids = eos_ids_from_tokenizer(self.tokenizer)
-            logits_processors = [ban_token_ids(eos_ids)] + logits_processors
+            logits_processors = [ban_token_ids(eos_ids), *logits_processors]
 
         max_tokens = task_params.max_output_tokens or MAX_TOKENS
 
@@ -422,5 +422,6 @@ class ExoBatchGenerator:
                     cache_snapshots,
                     prefill_tps=prefill_tps,
                 )
-        except Exception:
+        # The request has its answer; whatever goes wrong keeping the cache must not take it back
+        except Exception:  # noqa: BLE001
             logger.warning("Failed to save prefix cache", exc_info=True)

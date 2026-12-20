@@ -44,6 +44,7 @@ SOFTWARE.
 import copy
 import json
 import re
+from pathlib import Path
 from typing import Any
 
 # ============================================================
@@ -201,7 +202,7 @@ def decode_dsml_to_arguments(
         + "}"
     )
     namespace, name = _split_tool_name(tool_name)
-    tool_call = dict(name=name, arguments=tool_args_json)
+    tool_call = {"name": name, "arguments": tool_args_json}
     if namespace is not None:
         tool_call["namespace"] = namespace
     return tool_call
@@ -221,8 +222,8 @@ def merge_tool_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """
     merged: list[dict[str, Any]] = []
 
-    for msg in messages:
-        msg = copy.deepcopy(msg)
+    for original in messages:
+        msg = copy.deepcopy(original)
         role = msg.get("role")
 
         if role == "tool":
@@ -389,11 +390,11 @@ def _process_image_blocks(
         elif block.get("type") == "tool_result" and isinstance(
             block.get("content"), list
         ):
-            block = copy.copy(block)
-            block["content"], nested_images = _process_image_blocks(
+            processed = copy.copy(block)
+            processed["content"], nested_images = _process_image_blocks(
                 block["content"], image_placeholder
             )
-            new_blocks.append(block)
+            new_blocks.append(processed)
             images.extend(nested_images)
         elif block.get("type") == "text":
             text = block.get("text") or ""
@@ -429,8 +430,8 @@ def process_image_messages(
     """Normalize image blocks and return their records in prompt order."""
     processed: list[dict[str, Any]] = []
     images: list[dict[str, Any]] = []
-    for msg in messages:
-        msg = copy.deepcopy(msg)
+    for original in messages:
+        msg = copy.deepcopy(original)
         _validate_no_image_sp_tokens(msg)
 
         if isinstance(msg.get("content"), list) and "content_blocks" not in msg:
@@ -474,9 +475,8 @@ def _read_until_stop(
     if matched_stop:
         content = text[index:min_pos]
         return min_pos + len(matched_stop), content, matched_stop
-    else:
-        content = text[index:]
-        return len(text), content, None
+    content = text[index:]
+    return len(text), content, None
 
 
 # ============================================================
@@ -594,7 +594,7 @@ def encode_arguments_to_dsml(tool_call: dict[str, Any]) -> str:
             if isinstance(arguments, str):
                 try:
                     arguments = json.loads(arguments)
-                except Exception:
+                except (TypeError, ValueError, RecursionError):
                     break
             else:
                 break
@@ -847,9 +847,9 @@ def _drop_thinking_messages(messages: list[dict[str, Any]]) -> list[dict[str, An
         if role in keep_roles or idx >= last_user_idx:
             result.append(msg)
         elif role == "assistant":
-            msg = copy.copy(msg)
-            msg.pop("reasoning_content", None)
-            result.append(msg)
+            trimmed = copy.copy(msg)
+            trimmed.pop("reasoning_content", None)
+            result.append(trimmed)
 
     return result
 
@@ -863,7 +863,7 @@ def _encode_messages_text(
     reasoning_effort: str | int | None = None,
 ) -> str:
     """Encode preprocessed (text-only) messages into the V4.1 prompt format."""
-    context = context if context else []
+    context = context or []
 
     full_messages = context + messages
 
@@ -921,7 +921,7 @@ def encode_messages(
     prompt = _encode_messages_text(
         processed_messages,
         thinking_mode=thinking_mode,
-        context=processed_context if processed_context else None,
+        context=processed_context or None,
         drop_thinking=drop_thinking,
         add_default_bos_token=add_default_bos_token,
         reasoning_effort=reasoning_effort,
@@ -933,7 +933,7 @@ def encode_messages(
 
 def load_cases(input_file: str) -> list[dict[str, Any]]:
     """Load one or more OpenAI-format conversation cases from JSON."""
-    with open(input_file) as file:
+    with Path(input_file).open() as file:
         data = json.load(file)
     if isinstance(data, dict):
         data = [data]

@@ -35,7 +35,7 @@ class WrappedMiniMaxAttention(CustomMlxLayer):
     ) -> mx.array:
         batch_dim, seq_dim, _ = x.shape
 
-        self._original_layer = cast(MiniMaxAttention, self.original_layer)  # type: ignore
+        self._original_layer = cast(MiniMaxAttention, self.original_layer)
 
         queries: mx.array = self._original_layer.q_proj(x)
         keys: mx.array = self._original_layer.k_proj(x)
@@ -130,7 +130,7 @@ class MiniMaxShardingStrategy(TensorParallelShardingStrategy):
             self.all_to_sharded_linear_in_place(
                 layer.block_sparse_moe.switch_mlp.up_proj
             )
-            layer.block_sparse_moe = ShardedMoE(layer.block_sparse_moe)  # type: ignore
+            layer.block_sparse_moe = ShardedMoE(layer.block_sparse_moe)  # pyright: ignore[reportArgumentType, reportAttributeAccessIssue]
             layer.block_sparse_moe.sharding_group = self.group
             mx.eval(layer)
             mx.clear_cache()

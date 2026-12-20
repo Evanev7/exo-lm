@@ -201,7 +201,7 @@ def encode_arguments_to_dsml(tool_call: dict[str, str]) -> str:
 
     try:
         arguments = json.loads(tool_call["arguments"])
-    except Exception:
+    except (TypeError, ValueError, RecursionError):
         arguments = {"arguments": tool_call["arguments"]}
 
     for k, v in arguments.items():
@@ -242,7 +242,7 @@ def decode_dsml_to_arguments(
         )
         + "}"
     )
-    return dict(name=tool_name, arguments=tool_args_json)
+    return {"name": tool_name, "arguments": tool_args_json}
 
 
 def render_tools(tools: list[dict[str, str | dict[str, Any]]]) -> str:
@@ -475,12 +475,8 @@ def render_message(
     elif messages[index].get("role") in ["user", "developer"]:
         # Normal generation: append Assistant + thinking token
         prompt += ASSISTANT_SP_TOKEN
-        if (
-            not drop_thinking
-            and thinking_mode == "thinking"
-            or drop_thinking
-            and thinking_mode == "thinking"
-            and index >= last_user_idx
+        if (not drop_thinking and thinking_mode == "thinking") or (
+            drop_thinking and thinking_mode == "thinking" and index >= last_user_idx
         ):
             prompt += thinking_start_token
         else:
@@ -513,8 +509,8 @@ def merge_tool_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """
     merged: list[dict[str, Any]] = []
 
-    for msg in messages:
-        msg = copy.deepcopy(msg)
+    for original in messages:
+        msg = copy.deepcopy(original)
         role = msg.get("role")
 
         if role == "tool":
@@ -645,7 +641,7 @@ def encode_messages(
     Returns:
         The encoded prompt string.
     """
-    context = context if context else []
+    context = context or []
 
     # Preprocess: merge tool messages and sort tool results
     messages = merge_tool_messages(messages)
@@ -703,9 +699,9 @@ def _drop_thinking_messages(messages: list[dict[str, Any]]) -> list[dict[str, An
         if role in keep_roles or idx >= last_user_idx:
             result.append(msg)
         elif role == "assistant":
-            msg = copy.copy(msg)
-            msg.pop("reasoning_content", None)
-            result.append(msg)
+            trimmed = copy.copy(msg)
+            trimmed.pop("reasoning_content", None)
+            result.append(trimmed)
         # developer and other roles before last_user_idx are dropped
 
     return result
@@ -737,9 +733,8 @@ def _read_until_stop(
     if matched_stop:
         content = text[index:min_pos]
         return min_pos + len(matched_stop), content, matched_stop
-    else:
-        content = text[index:]
-        return len(text), content, None
+    content = text[index:]
+    return len(text), content, None
 
 
 def parse_tool_calls(

@@ -41,6 +41,64 @@ environments = ["sys_platform == 'darwin'", "sys_platform == 'linux'"]
 [tool.uv.sources]
 mlx-lm = { git = "https://github.com/ml-explore/mlx-lm", rev = "6b572ab1b531dd8fd2d13f6f36a89c2eccda18ea" }
 
+[tool.ruff]
+target-version = "py313"
+
+[tool.ruff.lint]
+# The stubs are pyright's output, corrected by hand: they say what the libraries are, not how
+# we would write them. They are still formatted.
+exclude = [".typings/**"]
+select = [
+  "E", "W", "F", "I", "N", "UP", # pycodestyle, pyflakes, isort, naming, pyupgrade
+  "A",     # shadowing a builtin
+  "ARG",   # unused arguments
+  "ASYNC",
+  "B",     # bugbear
+  "BLE",   # except Exception
+  "C4",    # comprehensions
+  "DTZ",   # naive datetimes
+  "FURB",
+  "G", "LOG", # logging
+  "ISC",   # implicit string concatenation
+  "PERF",
+  "PGH",   # blanket noqa and type: ignore
+  "PIE",
+  "PL",    # pylint
+  "PTH",   # pathlib over os.path
+  "RET",
+  "RSE",
+  "RUF",
+  "S",     # bandit
+  "SIM",
+  "SLF",   # private member access
+  "T20",   # print
+  "TID",
+  "TRY",
+]
+ignore = [
+  "E501",    # line length is the formatter's; what it leaves long (a help string) stays long
+  "TC006",   # cast("list[int]", x): the type in a cast is not a string here
+  "TRY003",  # an exception is raised with its sentence
+  "S101",    # asserts state what the code relies on
+  "S105",    # a special token is not a password
+  "RUF001", "RUF002", "RUF003", # the fullwidth bar of DeepSeek's special tokens
+  "N803", "N806", # B, T, L: a tensor's dimensions
+  "PERF401", "PERF403", # a loop that appends is not worse than its comprehension
+  "PLC0415", # an import inside a function is put there: MLX reads its environment when imported
+  "PLR0911", "PLR0912", "PLR0913", "PLR0915", "PLR0917", "PLR2004", # sizes and magic numbers
+  # Worth having, not yet: 36 and 28 places, most in the ports of reference code
+  "SLF001",  # private member access
+  "ARG001", "ARG002", # unused arguments
+]
+
+[tool.ruff.lint.per-file-ignores]
+# Ports of reference code, kept close to their source and unannotated: the type checker is
+# turned off for the whole of each with a `# type: ignore` on its first line.
+"src/exo/engine/models/deepseek_v4/encoding.py" = ["PGH003"]
+"src/exo/engine/models/deepseek_v4/model.py" = ["PGH003"]
+"src/exo/engine/models/deepseek_v41/encoding.py" = ["PGH003"]
+"src/exo/engine/models/glm/glm5_next.py" = ["PGH003"]
+
 [tool.basedpyright]
 include = ["src"]
 typeCheckingMode = "strict"

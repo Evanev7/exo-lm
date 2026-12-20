@@ -125,7 +125,7 @@ def load_mlx_items(
             layers = get_layers(inner)
             total = len(layers)
             for i, layer in enumerate(layers):
-                mx.eval(layer)  # type: ignore
+                mx.eval(layer)  # pyright: ignore[reportArgumentType]
                 yield ModelLoadingResponse(layers_loaded=i, total=total)
         except ValueError as e:
             logger.opt(exception=e).debug(
@@ -300,8 +300,8 @@ def _collect_nested_property_names(schema: dict[str, Any]) -> set[str]:
 def _schemas_lost_in_prompt(prompt: str, tools: list[dict[str, Any]]) -> bool:
     """Return True if nested property names from any tool schema are absent."""
     for tool in tools:
-        fn: dict[str, Any] = tool.get("function", {})  # type: ignore
-        params: dict[str, Any] = fn.get("parameters", {})  # type: ignore
+        fn: dict[str, Any] = tool.get("function", {})
+        params: dict[str, Any] = fn.get("parameters", {})
         nested = _collect_nested_property_names(params)
         if nested and not all(name in prompt for name in nested):
             return True

@@ -42,7 +42,7 @@ class GptOssShardingStrategy(TensorParallelShardingStrategy):
             self.sharded_to_all_linear_in_place(layer.mlp.experts.down_proj)
             self.all_to_sharded_linear_in_place(layer.mlp.experts.up_proj)
 
-            layer.mlp = ShardedMoE(layer.mlp)  # type: ignore
+            layer.mlp = ShardedMoE(layer.mlp)  # pyright: ignore[reportArgumentType, reportAttributeAccessIssue]
             layer.mlp.sharding_group = self.group
             mx.eval(layer)
             mx.clear_cache()

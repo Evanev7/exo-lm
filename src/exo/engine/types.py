@@ -4,7 +4,7 @@ from collections.abc import Sequence
 from typing import Protocol, runtime_checkable
 
 from mlx import core as mx
-from mlx import nn as nn
+from mlx import nn
 from mlx_lm.models.cache import (
     ArraysCache,
     CacheList,

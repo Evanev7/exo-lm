@@ -69,11 +69,11 @@ def load_engine(
     logger.info(f"Model takes up to {context_length} tokens of context")
 
     tool_parser = None
-    if tokenizer.tool_call_start and tokenizer.tool_call_end and tokenizer.tool_parser:  # type: ignore
+    if tokenizer.tool_call_start and tokenizer.tool_call_end and tokenizer.tool_parser:
         tool_parser = make_mlx_parser(
             tokenizer.tool_call_start,
             tokenizer.tool_call_end,
-            tokenizer.tool_parser,  # type: ignore
+            tokenizer.tool_parser,
         )
     logger.info(f"Tool calling: {tool_parser is not None}")
 

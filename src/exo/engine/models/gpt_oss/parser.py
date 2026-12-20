@@ -16,8 +16,7 @@ from exo.types.runner_response import GenerationResponse, ToolCallResponse
 
 @cache
 def get_gpt_oss_encoding():
-    encoding = load_harmony_encoding(HarmonyEncodingName.HARMONY_GPT_OSS)
-    return encoding
+    return load_harmony_encoding(HarmonyEncodingName.HARMONY_GPT_OSS)
 
 
 def parse_gpt_oss(

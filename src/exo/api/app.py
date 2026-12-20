@@ -253,7 +253,7 @@ def create_app(
                     message=ChatCompletionMessage(
                         role="assistant",
                         content="".join(text_parts),
-                        tool_calls=tool_calls if tool_calls else None,
+                        tool_calls=tool_calls or None,
                     ),
                     finish_reason=finish_reason,
                 )

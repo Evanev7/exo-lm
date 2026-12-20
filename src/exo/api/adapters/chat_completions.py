@@ -151,8 +151,7 @@ async def chat_request_to_text_generation(
     return TextGenerationTaskParams(
         model=request.model,
         input=input_messages
-        if input_messages
-        else [InputMessage(role="user", content=InputMessageContent(""))],
+        or [InputMessage(role="user", content=InputMessageContent(""))],
         instructions=InputMessageContent(instructions) if instructions else None,
         max_output_tokens=request.max_tokens,
         temperature=request.temperature,
@@ -164,9 +163,7 @@ async def chat_request_to_text_generation(
         tools=request.tools,
         reasoning_effort=resolved_effort,
         enable_thinking=resolved_thinking,
-        chat_template_messages=chat_template_messages
-        if chat_template_messages
-        else None,
+        chat_template_messages=chat_template_messages or None,
         logprobs=request.logprobs or False,
         top_logprobs=request.top_logprobs,
         min_p=request.min_p,
@@ -377,7 +374,7 @@ async def collect_chat_response(
                     role="assistant",
                     content=combined_text,
                     reasoning_content=combined_thinking,
-                    tool_calls=tool_calls if tool_calls else None,
+                    tool_calls=tool_calls or None,
                 ),
                 logprobs=Logprobs(content=logprobs_content)
                 if logprobs_content

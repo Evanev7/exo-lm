@@ -28,7 +28,8 @@ def count_reasoning_tokens(
 ) -> Generator[GenerationResponse | ToolCallResponse | None]:
     """Count tokens with is_thinking=True and patch the total into Usage on the final response."""
     reasoning_tokens = 0
-    for response in responses:
+    for incoming in responses:
+        response = incoming
         if response is None:
             yield None
             continue
@@ -97,14 +98,15 @@ def apply_all_parsers(
 
     generator = count_reasoning_tokens(generator)
 
-    return map(lambda r: map_responses_to_chunks(r, model_id), generator)
+    return (map_responses_to_chunks(r, model_id) for r in generator)
 
 
 def coerce_tool_call_responses(
     responses: Generator[GenerationResponse | ToolCallResponse | None],
     tools: list[dict[str, Any]],
 ) -> Generator[GenerationResponse | ToolCallResponse | None]:
-    for response in responses:
+    for incoming in responses:
+        response = incoming
         if isinstance(response, ToolCallResponse):
             response = response.model_copy(
                 update={
@@ -270,10 +272,9 @@ def parse_tool_calls(
             logger.info(
                 "tool call parsing interrupted, yield partial tool call as text"
             )
-            response = response.model_copy(
+            yield response.model_copy(
                 update={"text": "".join(tool_call_text_parts), "token": 0}
             )
-            yield response
 
     if not accumulated_tool_calls:
         logger.warning("Tool calls should have all been emitted but were not")

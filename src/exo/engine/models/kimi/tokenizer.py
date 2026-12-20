@@ -92,10 +92,9 @@ def _parse_kimi_tool_calls(text: str):
         func_args = func_args_match.group(1)
         arg_dct = json.loads(func_args)  # pyright: ignore[reportAny]
 
-        return dict(id=tool_call_id, name=func_name, arguments=arg_dct)  # pyright: ignore[reportAny]
+        return {"id": tool_call_id, "name": func_name, "arguments": arg_dct}  # pyright: ignore[reportAny]
 
     tool_matches = _tool_call_split_regex.findall(text)
     if tool_matches:
         return [_parse_single_tool(match) for match in tool_matches]  # pyright: ignore[reportAny]
-    else:
-        return [_parse_single_tool(text)]
+    return [_parse_single_tool(text)]

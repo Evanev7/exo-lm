@@ -33,11 +33,11 @@ class GLM4MoeLiteShardingStrategy(TensorParallelShardingStrategy):
         model: nn.Module,
     ) -> Generator[ModelLoadingResponse, None, nn.Module]:
         model = cast(GLM4MoeLiteModel, model)
-        total = len(model.layers)  # type: ignore
-        for i, layer in enumerate(model.layers):  # type: ignore
+        total = len(model.layers)  # pyright: ignore[reportUnknownArgumentType, reportUnknownMemberType]
+        for i, layer in enumerate(model.layers):  # pyright: ignore[reportUnknownArgumentType, reportUnknownMemberType, reportUnknownVariableType]
             layer = cast(Glm4MoeLiteDecoderLayer, layer)
             mx.eval(layer.parameters())
-            if layer.self_attn.q_lora_rank is None:  # type: ignore
+            if layer.self_attn.q_lora_rank is None:  # pyright: ignore[reportUnnecessaryComparison]
                 layer.self_attn.q_proj = self.all_to_sharded_linear(
                     layer.self_attn.q_proj
                 )
@@ -79,8 +79,8 @@ class GLM4MoeLiteShardingStrategy(TensorParallelShardingStrategy):
                 self.all_to_sharded_linear_in_place(layer.mlp.switch_mlp.gate_proj)
                 self.sharded_to_all_linear_in_place(layer.mlp.switch_mlp.down_proj)
                 self.all_to_sharded_linear_in_place(layer.mlp.switch_mlp.up_proj)
-                layer.mlp = ShardedMoE(layer.mlp)  # type: ignore
-                layer.mlp.sharding_group = self.group  # type: ignore
+                layer.mlp = ShardedMoE(layer.mlp)  # pyright: ignore[reportArgumentType, reportAttributeAccessIssue]
+                layer.mlp.sharding_group = self.group  # pyright: ignore[reportAttributeAccessIssue]
             mx.eval(layer)
             mx.clear_cache()
 

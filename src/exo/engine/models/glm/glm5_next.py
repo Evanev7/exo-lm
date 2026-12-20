@@ -804,7 +804,8 @@ class Model(nn.Module):
             )
         n_layers = self.args.num_hidden_layers
         sanitized = {}
-        for key, value in weights.items():
+        for checkpoint_key, tensor in weights.items():
+            key, value = checkpoint_key, tensor
             if key.startswith(("model.visual.", "visual.")):
                 continue
             if key.startswith("model.language_model."):
@@ -868,9 +869,10 @@ class Model(nn.Module):
         )
         wk = mx.contiguous(value[:, : args.qk_nope_head_dim].swapaxes(-1, -2))
         wv = mx.contiguous(value[:, args.qk_nope_head_dim :])
-        for name, w in (("embed_q", wk), ("unembed_out", wv)):
+        for name, dense in (("embed_q", wk), ("unembed_out", wv)):
+            w = dense
             if scales is not None:
-                w, s, b = mx.quantize(w, group_size=group_size, bits=bits)
+                w, s, b = mx.quantize(dense, group_size=group_size, bits=bits)
                 weights[f"{prefix}.{name}.scales"] = s
                 weights[f"{prefix}.{name}.biases"] = b
             weights[f"{prefix}.{name}.weight"] = w

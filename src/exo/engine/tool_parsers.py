@@ -73,21 +73,21 @@ def _coerce_tool_arg_with_schema(value: Any, schema: dict[str, Any]) -> Any:  # 
         if isinstance(parsed, str):
             try:
                 parsed = json.loads(parsed)  # pyright: ignore[reportAny]
-            except Exception:
+            except (TypeError, ValueError, RecursionError):
                 return value  # pyright: ignore[reportAny]
         if not isinstance(parsed, dict):
             return value  # pyright: ignore[reportAny]
         properties = schema.get("properties")
         if not isinstance(properties, dict):
             return parsed  # pyright: ignore[reportUnknownVariableType]
-        return {
+        return {  # pyright: ignore[reportUnknownVariableType]
             key: (
                 _coerce_tool_arg_with_schema(prop_value, prop_schema)  # pyright: ignore[reportUnknownArgumentType]
                 if isinstance(prop_schema, dict)
                 else prop_value
             )
             for key, prop_value in parsed.items()  # pyright: ignore[reportUnknownVariableType]
-            for prop_schema in [properties.get(key)]  # type: ignore
+            for prop_schema in [properties.get(key)]  # pyright: ignore[reportUnknownArgumentType, reportUnknownMemberType, reportUnknownVariableType]
         }
 
     if schema_type == "array":
@@ -97,14 +97,14 @@ def _coerce_tool_arg_with_schema(value: Any, schema: dict[str, Any]) -> Any:  # 
         if isinstance(parsed, str):
             try:
                 parsed = json.loads(parsed)  # pyright: ignore[reportAny]
-            except Exception:
+            except (TypeError, ValueError, RecursionError):
                 return value  # pyright: ignore[reportAny]
         if not isinstance(parsed, list):
             return value  # pyright: ignore[reportAny]
         item_schema = schema.get("items")
         if not isinstance(item_schema, dict):
             return parsed  # pyright: ignore[reportUnknownVariableType]
-        return [_coerce_tool_arg_with_schema(item, item_schema) for item in parsed]  # type: ignore
+        return [_coerce_tool_arg_with_schema(item, item_schema) for item in parsed]  # pyright: ignore[reportUnknownArgumentType, reportUnknownVariableType]
 
     if schema_type == "integer":
         if isinstance(value, bool):
@@ -156,8 +156,8 @@ def _coerce_tool_calls_to_schema(
         function = tool.get("function")
         if not isinstance(function, dict):
             continue
-        name = function.get("name")  # type: ignore
-        parameters = function.get("parameters")  # type: ignore
+        name = function.get("name")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+        parameters = function.get("parameters")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
         if isinstance(name, str) and isinstance(parameters, dict):
             schema_by_name[name] = parameters
 
@@ -173,7 +173,7 @@ def _coerce_tool_calls_to_schema(
 
         try:
             parsed_args = json.loads(tool_call.arguments)  # pyright: ignore[reportAny]
-        except Exception:
+        except (TypeError, ValueError, RecursionError):
             coerced_calls.append(tool_call)
             continue
 
@@ -232,10 +232,10 @@ def make_mlx_parser(
             parsed = tool_parser(text, tools)
             if isinstance(parsed, list):
                 return [ToolCallItem.model_validate(_flatten(p)) for p in parsed]
-            else:
-                return [ToolCallItem.model_validate(_flatten(parsed))]
+            return [ToolCallItem.model_validate(_flatten(parsed))]
 
-        except Exception:
+        # mlx-lm's parsers raise what they like on text that is not a call
+        except Exception:  # noqa: BLE001
             return None
 
     return ToolParser(
@@ -257,7 +257,8 @@ def _parse_json_calls(
             for k, v in json.loads(text).items()  # pyright: ignore[reportAny]
         }
         return [ToolCallItem.model_validate(top_level)]
-    except Exception:
+    # Not JSON, not an object, or not a call (pydantic's ValidationError is a ValueError)
+    except (TypeError, ValueError, AttributeError, RecursionError):
         return None
 
 

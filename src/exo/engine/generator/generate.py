@@ -186,7 +186,7 @@ def pipeline_parallel_prefill(
 
     assert _prompt_cache is not None
     with mx.stream(generation_stream):
-        mx.eval([c.state for c in _prompt_cache])  # type: ignore
+        mx.eval([c.state for c in _prompt_cache])  # pyright: ignore[reportArgumentType, reportAttributeAccessIssue, reportUnknownMemberType]
 
     # Final callback matching generate_step
     prompt_progress_callback(total, total)
@@ -302,7 +302,7 @@ def prefill(
             assert pre_gen is not None
             restored = copy_snapshot_entry(pre_gen.states[i])
             if restored is not None:
-                cache[i] = restored  # type: ignore
+                cache[i] = restored  # pyright: ignore[reportIndexIssue]
         else:
             assert not non_trimmable and not isinstance(c, SnapshotCache)
             c.trim(2)
@@ -431,8 +431,8 @@ def extract_top_logprobs(
         top_values = top_values[sort_order]
         mx.eval(selected_logprob_arr, top_indices, top_values)
         selected_logprob = float(selected_logprob_arr.item())
-        top_indices_list = top_indices.tolist()  # type: ignore
-        top_values_list = top_values.tolist()  # type: ignore
+        top_indices_list = top_indices.tolist()  # pyright: ignore[reportAssignmentType]
+        top_values_list = top_values.tolist()  # pyright: ignore[reportAssignmentType]
 
     # Convert to list of TopLogprobItem
     top_logprob_items: list[TopLogprobItem] = []
@@ -518,7 +518,7 @@ def mlx_generate(
     if is_bench:
         # Only sample length eos tokens
         eos_ids = eos_ids_from_tokenizer(tokenizer)
-        logits_processors = [ban_token_ids(eos_ids)] + logits_processors
+        logits_processors = [ban_token_ids(eos_ids), *logits_processors]
 
     sampler = make_sampler(
         temp=task.temperature if task.temperature is not None else 0.7,

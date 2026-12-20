@@ -342,12 +342,10 @@ async def responses_request_to_text_generation(
                 case ItemReferenceInputItem():
                     logger.info("Cannot handle ItemReferenceInputItem, skipping")
 
-        input_value = (
-            input_messages
-            if input_messages
-            else [InputMessage(role="user", content=InputMessageContent(""))]
-        )
-        built_chat_template = chat_template_messages if chat_template_messages else None
+        input_value = input_messages or [
+            InputMessage(role="user", content=InputMessageContent(""))
+        ]
+        built_chat_template = chat_template_messages or None
 
     effort_from_reasoning = request.reasoning.effort if request.reasoning else None
     resolved_effort, resolved_thinking = resolve_reasoning_params(

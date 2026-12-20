@@ -135,7 +135,7 @@ class Engine(ABC):
     ) -> Iterator[GenerationChunk | None]:
         """The request's chunks, from the model's responses pushed to `queue`"""
         if task.task_params.bench:
-            return map(lambda r: map_responses_to_chunks(r, self.model_id), queue.gen())
+            return (map_responses_to_chunks(r, self.model_id) for r in queue.gen())
         return apply_all_parsers(
             queue.gen(),
             prompt,
@@ -249,7 +249,7 @@ class SequentialGenerator(Engine):
         def sync_and_check_cancelled() -> None:
             self.sync()
             if task.command_id in self._cancelled:
-                raise PrefillCancelled()
+                raise PrefillCancelled
 
         tokens_since_sync = self.check_for_cancel_every
 
@@ -370,7 +370,7 @@ class BatchGenerator(Engine):
         def sync_and_check_cancelled() -> None:
             self.sync()
             if task.command_id in self._cancelled:
-                raise PrefillCancelled()
+                raise PrefillCancelled
 
         tokens_since_sync = self.check_for_cancel_every
 

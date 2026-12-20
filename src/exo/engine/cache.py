@@ -416,7 +416,7 @@ def trim_cache(
                 raise ValueError(f"Cannot trim {type(c).__name__} without a snapshot")
             restored = copy_snapshot_entry(snapshot.states[i])
             assert restored is not None
-            cache[i] = restored  # type: ignore
+            cache[i] = restored  # pyright: ignore[reportIndexIssue]
             continue
         # DeepSeek V4's cache can't trim its compressor state (its trim() is a no-op), so it
         # is restored from the snapshot like the other non-trimmable entries.
@@ -424,11 +424,11 @@ def trim_cache(
             if snapshot is not None and snapshot.states[i] is not None:
                 restored = copy_snapshot_entry(snapshot.states[i])
                 if restored is not None:
-                    cache[i] = restored  # type: ignore
+                    cache[i] = restored  # pyright: ignore[reportIndexIssue]
             elif isinstance(c, (ArraysCache, RotatingKVCache)):
                 _clear_non_trimmable(c)
             elif isinstance(c, DeepseekV4Cache):
-                cache[i] = DeepseekV4Cache(c.local.max_size)  # type: ignore
+                cache[i] = DeepseekV4Cache(c.local.max_size)  # pyright: ignore[reportIndexIssue, reportUnknownArgumentType, reportUnknownMemberType]
             else:
                 # CacheList without a snapshot — zero each inner cache's state
                 for inner in c:  # type: ignore[reportUnknownVariableType]
@@ -464,7 +464,7 @@ def _entry_length(
         return c.offset
     # For CacheList
     if hasattr(c, "size"):
-        return int(c.size())  # type: ignore
+        return int(c.size())  # pyright: ignore[reportAttributeAccessIssue, reportUnknownArgumentType, reportUnknownMemberType]
     return 0
 
 
@@ -505,18 +505,16 @@ def make_kv_cache(
 
     if hasattr(model, "make_cache"):
         logger.info("Using MLX LM's make cache")
-        return model.make_cache()  # type: ignore
+        return model.make_cache()  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
 
     if max_kv_size is None:
         if KV_CACHE_BITS is None:
             logger.info("Using default KV cache")
             return [KVCache() for _ in model.layers]
-        else:
-            logger.info("Using quantized KV cache")
-            return [
-                QuantizedKVCache(group_size=CACHE_GROUP_SIZE, bits=KV_CACHE_BITS)
-                for _ in model.layers
-            ]
-    else:
-        logger.info(f"Using rotating KV cache with {max_kv_size=} with {keep=}")
-        return [RotatingKVCache(max_size=max_kv_size, keep=keep) for _ in model.layers]
+        logger.info("Using quantized KV cache")
+        return [
+            QuantizedKVCache(group_size=CACHE_GROUP_SIZE, bits=KV_CACHE_BITS)
+            for _ in model.layers
+        ]
+    logger.info(f"Using rotating KV cache with {max_kv_size=} with {keep=}")
+    return [RotatingKVCache(max_size=max_kv_size, keep=keep) for _ in model.layers]

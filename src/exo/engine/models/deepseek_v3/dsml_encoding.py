@@ -118,4 +118,4 @@ def parse_dsml_output(text: str) -> list[ToolCallItem] | None:
             )
         )
 
-    return tool_calls if tool_calls else None
+    return tool_calls or None

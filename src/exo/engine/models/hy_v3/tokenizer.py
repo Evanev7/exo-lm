@@ -89,8 +89,8 @@ def parse_tool_calls(
         tool_name = name.strip()
         strings = _string_arguments(tool_name, tools)
         arguments: dict[str, object] = {}
-        for key, raw in cast(list[tuple[str, str]], _ARGUMENT.findall(body)):
-            key = key.strip()
+        for padded_key, raw in cast(list[tuple[str, str]], _ARGUMENT.findall(body)):
+            key = padded_key.strip()
             arguments[key] = (
                 raw if strings is not None and key in strings else _decode_value(raw)
             )

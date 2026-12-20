@@ -530,7 +530,7 @@ def hc_sinkhorn_collapse(mixes, scale, base, x, hc_mult, sinkhorn_iters, eps):
       - x dtype isn't bfloat16 (kernel hardcodes bfloat16_t loads/stores).
       - x's last dim D % 4 != 0 (kernel uses bfloat4 streaming).
     """
-    B, S, hc, D = x.shape
+    _, _, hc, D = x.shape
     use_kernel = (
         _hc_sinkhorn_collapse_kernel is not None
         and hc == 4
@@ -1211,9 +1211,13 @@ class DeepseekV4Cache:
             branch.buffer_lengths, B, 0 if buf_kv is None else buf_kv.shape[1]
         )
         chunk_lengths = _as_lengths_list(chunk_lengths, B, L)
-        total_lengths = [bl + min(cl, L) for bl, cl in zip(buf_lengths, chunk_lengths)]
+        total_lengths = [
+            bl + min(cl, L) for bl, cl in zip(buf_lengths, chunk_lengths, strict=True)
+        ]
         usable_lengths = [(t // ratio) * ratio for t in total_lengths]
-        new_buf_lengths = [t - u for t, u in zip(total_lengths, usable_lengths)]
+        new_buf_lengths = [
+            t - u for t, u in zip(total_lengths, usable_lengths, strict=True)
+        ]
         max_total = max(total_lengths, default=0)
         max_usable = max(usable_lengths, default=0)
         max_buf = max(new_buf_lengths, default=0)
@@ -1221,7 +1225,7 @@ class DeepseekV4Cache:
         combined_kv = mx.zeros((B, max_total, kv.shape[-1]), dtype=kv.dtype)
         combined_gate = mx.zeros((B, max_total, gate.shape[-1]), dtype=gate.dtype)
         for i, (bl, cl, tl) in enumerate(
-            zip(buf_lengths, chunk_lengths, total_lengths)
+            zip(buf_lengths, chunk_lengths, total_lengths, strict=True)
         ):
             parts_kv, parts_gate = [], []
             if bl:
@@ -1248,7 +1252,7 @@ class DeepseekV4Cache:
         ready_gate = combined_gate[:, :max_usable]
         new_buf_kv = mx.zeros((B, max_buf, kv.shape[-1]), dtype=kv.dtype)
         new_buf_gate = mx.zeros((B, max_buf, gate.shape[-1]), dtype=gate.dtype)
-        for i, (u, bl) in enumerate(zip(usable_lengths, new_buf_lengths)):
+        for i, (u, bl) in enumerate(zip(usable_lengths, new_buf_lengths, strict=True)):
             if bl:
                 new_buf_kv[i : i + 1, :bl] = combined_kv[i : i + 1, u : u + bl]
                 new_buf_gate[i : i + 1, :bl] = combined_gate[i : i + 1, u : u + bl]
@@ -1280,12 +1284,14 @@ class DeepseekV4Cache:
             cur_lengths = _as_lengths_list(
                 branch.pool_lengths, B, 0 if pool is None else pool.shape[1]
             )
-            total_lengths = [c + n for c, n in zip(cur_lengths, new_lengths)]
+            total_lengths = [
+                c + n for c, n in zip(cur_lengths, new_lengths, strict=True)
+            ]
             max_total = max(total_lengths, default=0)
             merged = mx.zeros(
                 (B, max_total, new_pooled.shape[-1]), dtype=new_pooled.dtype
             )
-            for i, (c, n) in enumerate(zip(cur_lengths, new_lengths)):
+            for i, (c, n) in enumerate(zip(cur_lengths, new_lengths, strict=True)):
                 if pool is not None and c:
                     merged[i : i + 1, :c] = pool[i : i + 1, :c]
                 if n:
@@ -1356,8 +1362,8 @@ class DeepseekV4Cache:
 
     @classmethod
     def _merge_local(cls, locals_):
-        offsets = [l.offset for l in locals_]
-        sizes = [l.size() for l in locals_]
+        offsets = [local.offset for local in locals_]
+        sizes = [local.size() for local in locals_]
         uniform = (
             all(not isinstance(o, mx.array) for o in offsets)
             and all(o == offsets[0] for o in offsets)
@@ -1371,9 +1377,11 @@ class DeepseekV4Cache:
         out.offset = offsets[0]
         if sizes[0] == 0:
             return out
-        out.keys = mx.concatenate([l._temporal_order(l.keys) for l in locals_], axis=0)
+        out.keys = mx.concatenate(
+            [local._temporal_order(local.keys) for local in locals_], axis=0
+        )
         out.values = mx.concatenate(
-            [l._temporal_order(l.values) for l in locals_], axis=0
+            [local._temporal_order(local.values) for local in locals_], axis=0
         )
         out._idx = out.keys.shape[2]
         return out
@@ -1383,9 +1391,9 @@ class DeepseekV4Cache:
         if a is None and b is None:
             return None
         if a is None:
-            a = mx.full((a_batch,) + b.shape[1:], fill, dtype=b.dtype)
+            a = mx.full((a_batch, *b.shape[1:]), fill, dtype=b.dtype)
         if b is None:
-            b = mx.full((b_batch,) + a.shape[1:], fill, dtype=a.dtype)
+            b = mx.full((b_batch, *a.shape[1:]), fill, dtype=a.dtype)
         if a.shape[2:] != b.shape[2:]:
             raise ValueError("DeepseekV4Cache extend: state tail shape mismatch")
         if a.shape[1] != b.shape[1]:
@@ -1414,11 +1422,11 @@ class DeepseekV4Cache:
         for v in values:
             if v is None:
                 merged.append(mx.full((1, seq_len, *shape[2:]), fill, dtype=dtype))
+            elif v.shape[1] != seq_len:
+                pad = mx.zeros((v.shape[0], seq_len, *v.shape[2:]), dtype=v.dtype)
+                pad[:, : v.shape[1]] = v
+                merged.append(pad)
             else:
-                if v.shape[1] != seq_len:
-                    pad = mx.zeros((v.shape[0], seq_len, *v.shape[2:]), dtype=v.dtype)
-                    pad[:, : v.shape[1]] = v
-                    v = pad
                 merged.append(v)
         return mx.concatenate(merged, axis=0)
 
@@ -1756,7 +1764,7 @@ class Compressor(nn.Module):
             ready_score.dtype
         )
 
-        is_decode_emit = self.overlap and S < ratio and W == 1
+        is_decode_emit = self.overlap and ratio > S and W == 1
         if is_decode_emit:
             buf_score_with_ape = score_win[:, 0, :, :]
             cur_kv = kv_win[:, 0, :, :]
@@ -2558,7 +2566,7 @@ class V4Attention(nn.Module):
         # CSA layers after ~16k tokens of context. Split the queries (counting the
         # batch too, to stay clear of the limit when prompts are batched).
         max_q = max(1, _SDPA_MAX_SCORES // (B * q.shape[1] * kv_all_4d.shape[2]))
-        if S <= max_q:
+        if max_q >= S:
             o = scaled_dot_product_attention(
                 q,
                 kv_all_4d,
@@ -2900,8 +2908,7 @@ class DeepseekV4Block(nn.Module):
         y, post, comb = self.hc_ffn.hc_pre(h)
         y = self.ffn_norm(y)
         y = self.ffn(y, input_ids)
-        h = self.hc_ffn.hc_post(y, residual, post, comb)
-        return h
+        return self.hc_ffn.hc_post(y, residual, post, comb)
 
 
 # --------------------------------------------------------------------------- #
@@ -3058,7 +3065,7 @@ class Model(nn.Module):
                     packed.shape[0], packed.shape[-1] // 4
                 )
                 dequanted[k] = v.astype(mx.uint8)
-            elif weight.dtype in (mx.uint8,):
+            elif weight.dtype == mx.uint8:
                 dequanted[wk] = dequant_fp8_block(weight, v)
             else:
                 dequanted[k] = v
@@ -3104,15 +3111,15 @@ class Model(nn.Module):
                         [weights.pop(p) for p in parts], axis=0
                     )
 
-        for l in range(n_layers):
-            attn = f"model.layers.{l}.attn"
+        for layer in range(n_layers):
+            attn = f"model.layers.{layer}.attn"
             _fuse_pair([f"{attn}.wq_a", f"{attn}.wkv"], f"{attn}.wqkv_a")
             for parent in (f"{attn}.compressor", f"{attn}.indexer.compressor"):
                 _fuse_pair([f"{parent}.wkv", f"{parent}.wgate"], f"{parent}.wkv_gate")
 
         # 4) Stack per-expert {weight, scales} into the SwitchGLU layout.
-        for l in range(n_layers):
-            prefix = f"model.layers.{l}.ffn.experts"
+        for layer in range(n_layers):
+            prefix = f"model.layers.{layer}.ffn.experts"
             for src, dst in [
                 ("w1", "gate_proj"),
                 ("w2", "down_proj"),
@@ -3124,8 +3131,8 @@ class Model(nn.Module):
                         weights.pop(f"{prefix}.{e}.{src}.weight")
                         for e in range(self.args.n_routed_experts)
                     ]
-                    weights[f"model.layers.{l}.ffn.switch_mlp.{dst}.weight"] = mx.stack(
-                        stack
+                    weights[f"model.layers.{layer}.ffn.switch_mlp.{dst}.weight"] = (
+                        mx.stack(stack)
                     )
                 skey0 = f"{prefix}.0.{src}.scale"
                 if skey0 in weights:
@@ -3133,8 +3140,8 @@ class Model(nn.Module):
                         weights.pop(f"{prefix}.{e}.{src}.scale")
                         for e in range(self.args.n_routed_experts)
                     ]
-                    weights[f"model.layers.{l}.ffn.switch_mlp.{dst}.scales"] = mx.stack(
-                        sstack
+                    weights[f"model.layers.{layer}.ffn.switch_mlp.{dst}.scales"] = (
+                        mx.stack(sstack)
                     )
 
         return weights

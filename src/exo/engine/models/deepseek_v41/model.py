@@ -471,7 +471,7 @@ def build_compressed_token_map(tokenizer_json: Path) -> tuple[list[int], int]:
             key = backend.id_to_token(token_id) or text
         else:
             normalized = normalizer.normalize_str(text)
-            key = normalized if normalized else text
+            key = normalized or text
         new_id = key_to_new.get(key)
         if new_id is None:
             new_id = len(key_to_new)
@@ -584,7 +584,7 @@ class HostEngramTable:
         maps: list[ByteArray] = []
         for key in (weight_key, scale_key):
             path = model_path / weight_map[key]
-            with open(path, "rb") as fh:
+            with path.open("rb") as fh:
                 header_length = cast(int, struct.unpack("<Q", fh.read(8))[0])
                 header = cast(
                     dict[str, dict[str, object]], json.loads(fh.read(header_length))
@@ -1709,7 +1709,8 @@ class Model(nn.Module):
         text = {key: value for key, value in weights.items() if keep(key)}
         clean: dict[str, mx.array] = {}
         experts: dict[tuple[int, str], dict[int, dict[str, mx.array]]] = {}
-        for key, value in text.items():
+        for key, tensor in text.items():
+            value = tensor
             expert = re.fullmatch(_EXPERT_KEY, key)
             if expert is not None:
                 layer, index, projection, kind = expert.groups()

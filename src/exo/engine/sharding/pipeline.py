@@ -151,12 +151,12 @@ class PipelineLastLayer(CustomMlxLayer):
             if cache is not None:
                 # CacheList (used by MLA models like DeepSeekV32, GLM MoE DSA)
                 # doesn't have .keys directly; access via first sub-cache.
-                _cache = cache[0] if hasattr(cache, "caches") else cache  # type: ignore
+                _cache = cache[0] if hasattr(cache, "caches") else cache
                 if hasattr(_cache, "keys"):  # pyright: ignore[reportAny]
-                    _cache.keys = mx.depends(_cache.keys, output)  # type: ignore
+                    _cache.keys = mx.depends(_cache.keys, output)
             mx.eval(output)
-            if cache is not None and hasattr(_cache, "keys"):  # type: ignore
-                mx.eval(_cache.keys)  # type: ignore
+            if cache is not None and hasattr(_cache, "keys"):  # pyright: ignore[reportPossiblyUnboundVariable]
+                mx.eval(_cache.keys)  # pyright: ignore[reportPossiblyUnboundVariable]
 
         if not self.is_prefill:
             # Wait for the other ranks on the CPU, as for the send and the receive: a GPU
@@ -174,13 +174,13 @@ class PipelineLastLayer(CustomMlxLayer):
 
 
 def set_pipeline_prefill(model: nn.Module, is_prefill: bool) -> None:
-    for layer in model.layers:  # type: ignore
+    for layer in model.layers:  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
         if isinstance(layer, (PipelineFirstLayer, PipelineLastLayer)):
             layer.is_prefill = is_prefill
 
 
 def set_pipeline_queue_sends(model: nn.Module, queue_sends: bool) -> None:
-    for layer in model.layers:  # type: ignore
+    for layer in model.layers:  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
         if isinstance(layer, PipelineLastLayer):
             layer.queue_sends = queue_sends
 
@@ -307,7 +307,7 @@ def patch_hybrid_cache(
         ) -> mx.array | Literal["causal"] | None:
             return orig_ssm_make_mask(n, **kw) if kw else None
 
-        cache[ssm_idx].make_mask = _ssm_mask  # type: ignore
+        cache[ssm_idx].make_mask = _ssm_mask  # pyright: ignore[reportAttributeAccessIssue]
         return cache
 
     model.make_cache = patched
@@ -324,17 +324,17 @@ def patch_pipeline_model[T](model: T, group: mx.distributed.Group) -> T:
         *args: object,
         **kwargs: object,
     ) -> mx.array:
-        logits: mx.array = original_call(self, *args, **kwargs)  # type: ignore
+        logits: mx.array = original_call(self, *args, **kwargs)
         cache = call_signature.bind_partial(self, *args, **kwargs).arguments.get(
             "cache", None
         )
 
         # Add dependency to last cache entry to ensure distributed ops are evaluated
-        if cache is not None and len(cache) > 0:  # type: ignore
-            last = cache[-1]  # type: ignore
-            dep_cache = last[0] if hasattr(last, "caches") else last  # type: ignore
-            if hasattr(dep_cache, "keys") and dep_cache.keys is not None:  # type: ignore
-                dep_cache.keys = mx.depends(dep_cache.keys, logits)  # type: ignore
+        if cache is not None and len(cache) > 0:
+            last = cache[-1]
+            dep_cache = last[0] if hasattr(last, "caches") else last
+            if hasattr(dep_cache, "keys") and dep_cache.keys is not None:
+                dep_cache.keys = mx.depends(dep_cache.keys, logits)
 
         return logits
 
