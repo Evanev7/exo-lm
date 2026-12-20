@@ -166,7 +166,7 @@ def parse_thinking_models(
     accumulated = ""
     pending_buffer: list[GenerationResponse] = []
 
-    def drain_pending(_is_thinking: bool):
+    def drain_pending(_is_thinking: bool) -> Generator[GenerationResponse]:
         for buffered in pending_buffer:
             yield buffered.model_copy(update={"is_thinking": _is_thinking})
         pending_buffer.clear()

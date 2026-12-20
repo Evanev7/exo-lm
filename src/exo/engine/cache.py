@@ -191,7 +191,7 @@ class KVPrefixCache:
         self._access_counter: int = 0
         self._group = group
 
-    def clear(self):
+    def clear(self) -> None:
         """Clear all cached prompts and caches."""
         self.prompts.clear()
         self.caches.clear()
@@ -206,7 +206,7 @@ class KVPrefixCache:
         cache: KVCacheType,
         ssm_snapshots: list[CacheSnapshot] | None = None,
         prefill_tps: float = 0.0,
-    ):
+    ) -> None:
         """Add a new cache entry. Evicts LRU entries if memory is high or the cache is full."""
         entry_bytes = _entry_nbytes(cache, ssm_snapshots)
         self._evict_if_needed(entry_bytes)
@@ -227,7 +227,7 @@ class KVPrefixCache:
         snapshots: list[CacheSnapshot] | None,
         restore_pos: int,
         prefill_tps: float = 0.0,
-    ):
+    ) -> None:
         """Update an existing cache entry in-place."""
         old_snapshots = self._snapshots[index]
         merged: list[CacheSnapshot] = []
@@ -333,7 +333,7 @@ class KVPrefixCache:
 
         return prompt_cache, remaining, best_index, is_exact
 
-    def _evict_if_needed(self, incoming_bytes: int = 0):
+    def _evict_if_needed(self, incoming_bytes: int = 0) -> None:
         """Evict least recently used entries while memory usage is high, or while adding
         an entry of incoming_bytes would take the cache over its size limits."""
         if len(self.caches) == 0:

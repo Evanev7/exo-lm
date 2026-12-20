@@ -3,6 +3,7 @@ from functools import cache
 
 from loguru import logger
 from openai_harmony import (  # pyright: ignore[reportMissingTypeStubs]
+    HarmonyEncoding,
     HarmonyEncodingName,
     HarmonyError,  # pyright: ignore[reportUnknownVariableType]
     Role,
@@ -15,7 +16,7 @@ from exo.types.runner_response import GenerationResponse, ToolCallResponse
 
 
 @cache
-def get_gpt_oss_encoding():
+def get_gpt_oss_encoding() -> HarmonyEncoding:
     return load_harmony_encoding(HarmonyEncodingName.HARMONY_GPT_OSS)
 
 

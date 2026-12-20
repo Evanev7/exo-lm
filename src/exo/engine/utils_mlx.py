@@ -630,7 +630,7 @@ def use_generation_stream_by_default() -> None:
     mx.set_default_stream(stream)
 
 
-def mx_barrier(group: mx.distributed.Group | None):
+def mx_barrier(group: mx.distributed.Group | None) -> None:
     if group is None:
         return
     mx.eval(

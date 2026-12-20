@@ -49,10 +49,10 @@ Emit = Callable[[CommandId, Chunk | None], None]
 
 
 class GeneratorQueue[T]:
-    def __init__(self):
+    def __init__(self) -> None:
         self._q = deque[T]()
 
-    def push(self, t: T):
+    def push(self, t: T) -> None:
         self._q.append(t)
 
     def gen(self) -> Generator[T | None]:

@@ -96,7 +96,7 @@ def tensor_auto_parallel(
 
     segments: int = 1
 
-    def _all_to_sharded(path: str, weight: mx.array):
+    def _all_to_sharded(path: str, weight: mx.array) -> tuple[int, int] | None:
         if path.endswith("global_scale"):
             # One nvfp4 tensor scale per expert (or per matrix): every rank keeps them all.
             return None
@@ -113,7 +113,7 @@ def tensor_auto_parallel(
 
     n = group.size()
 
-    def _sharded_to_all(path: str, weight: mx.array):
+    def _sharded_to_all(path: str, weight: mx.array) -> tuple[int, int] | None:
         if path.endswith("global_scale"):
             return None
         if path.endswith("bias"):

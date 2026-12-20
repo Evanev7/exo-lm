@@ -66,7 +66,7 @@ def load_tokenizer(
     )
 
 
-def _parse_kimi_tool_calls(text: str):
+def _parse_kimi_tool_calls(text: str) -> list[dict[str, Any]]:
     import regex as re
 
     # kimi has a fixed function naming scheme, with a json formatted arg

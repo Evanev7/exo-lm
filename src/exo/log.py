@@ -19,7 +19,7 @@ class InterceptLogger(HypercornLogger):
 
 
 class _InterceptHandler(logging.Handler):
-    def emit(self, record: logging.LogRecord):
+    def emit(self, record: logging.LogRecord) -> None:
         try:
             level = logger.level(record.levelname).name
         except ValueError:

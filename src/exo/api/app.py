@@ -191,7 +191,9 @@ def create_app(
     # --- OpenAI -------------------------------------------------------------------------------
 
     @app.post("/v1/chat/completions", response_model=None)
-    async def chat_completions(payload: ChatCompletionRequest):  # pyright: ignore[reportUnusedFunction]
+    async def chat_completions(
+        payload: ChatCompletionRequest,
+    ) -> StreamingResponse | CollectedResponse:  # pyright: ignore[reportUnusedFunction]
         stream = start(await chat_request_to_text_generation(payload))
         chunks = streams.chunks(stream)
         if payload.stream:
@@ -199,7 +201,9 @@ def create_app(
         return collected(collect_chat_response(stream.command_id, chunks))
 
     @app.post("/bench/chat/completions", response_model=None)
-    async def bench_chat_completions(payload: BenchChatCompletionRequest):  # pyright: ignore[reportUnusedFunction]
+    async def bench_chat_completions(
+        payload: BenchChatCompletionRequest,
+    ) -> StreamingResponse | BenchChatCompletionResponse:  # pyright: ignore[reportUnusedFunction]
         """A chat completion whose text isn't parsed (no tool calls, no thinking), answered
         with the generation's statistics"""
         task_params = await chat_request_to_text_generation(payload)
@@ -262,7 +266,9 @@ def create_app(
         )
 
     @app.post("/v1/responses", response_model=None)
-    async def openai_responses(payload: ResponsesRequest):  # pyright: ignore[reportUnusedFunction]
+    async def openai_responses(
+        payload: ResponsesRequest,
+    ) -> StreamingResponse | CollectedResponse:  # pyright: ignore[reportUnusedFunction]
         stream = start(await responses_request_to_text_generation(payload))
         chunks = streams.chunks(stream)
         if payload.stream:
@@ -276,7 +282,9 @@ def create_app(
     # --- Claude -------------------------------------------------------------------------------
 
     @app.post("/v1/messages", response_model=None)
-    async def claude_messages(payload: ClaudeMessagesRequest):  # pyright: ignore[reportUnusedFunction]
+    async def claude_messages(
+        payload: ClaudeMessagesRequest,
+    ) -> StreamingResponse | CollectedResponse:  # pyright: ignore[reportUnusedFunction]
         stream = start(await claude_request_to_text_generation(payload))
         chunks = streams.chunks(stream)
         if payload.stream:
@@ -291,7 +299,9 @@ def create_app(
     @app.post("/ollama/api/api/chat", response_model=None)
     @app.post("/ollama/api/v1/chat", response_model=None)
     @app.post("/ollama/v1/chat/completions", response_model=None)
-    async def ollama_chat(request: Request):  # pyright: ignore[reportUnusedFunction]
+    async def ollama_chat(
+        request: Request,
+    ) -> StreamingResponse | CollectedResponse:  # pyright: ignore[reportUnusedFunction]
         payload = OllamaChatRequest.model_validate_json(await request.body())
         stream = start(ollama_request_to_text_generation(payload))
         chunks = streams.chunks(stream)
@@ -300,7 +310,9 @@ def create_app(
         return collected(collect_ollama_chat_response(stream.command_id, chunks))
 
     @app.post("/ollama/api/generate", response_model=None)
-    async def ollama_generate(request: Request):  # pyright: ignore[reportUnusedFunction]
+    async def ollama_generate(
+        request: Request,
+    ) -> StreamingResponse | CollectedResponse:  # pyright: ignore[reportUnusedFunction]
         payload = OllamaGenerateRequest.model_validate_json(await request.body())
         stream = start(ollama_generate_request_to_text_generation(payload))
         chunks = streams.chunks(stream)

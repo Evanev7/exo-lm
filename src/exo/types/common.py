@@ -50,7 +50,7 @@ class TruncatingString(str):
     ) -> CoreSchema:
         return core_schema.no_info_after_validator_function(cls, handler(str))
 
-    def __repr__(self):
+    def __repr__(self) -> str:
         tl = type(self).truncate_length
         return (
             f"<{type(self).__name__}: {self[:tl] + '...' if len(self) > tl else self}>"
