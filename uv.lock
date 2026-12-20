@@ -111,7 +111,7 @@ wheels = [
 
 [[package]]
 name = "exo"
-version = "0.3.70"
+version = "0.4.0"
 source = { editable = "." }
 dependencies = [
     { name = "fastapi" },

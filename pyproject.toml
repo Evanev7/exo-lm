@@ -1,6 +1,6 @@
 [project]
 name = "exo"
-version = "0.3.70"
+version = "0.4.0"
 description = "exo-lm: one MLX model's tokens over HTTP"
 readme = "README.md"
 requires-python = "==3.13.*"
