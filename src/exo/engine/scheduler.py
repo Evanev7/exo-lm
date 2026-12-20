@@ -149,12 +149,17 @@ class Engine(ABC):
         )
         self.emit(task.command_id, None)
 
-    def _on_prefill_progress(self, task: TextGeneration) -> Callable[[int, int], None]:
-        def on_prefill_progress(processed: int, total: int) -> None:
+    def _on_prefill_progress(
+        self, task: TextGeneration
+    ) -> Callable[[int, int, int], None]:
+        def on_prefill_progress(processed: int, total: int, cached: int) -> None:
             self.emit(
                 task.command_id,
                 PrefillProgressChunk(
-                    model=self.model_id, processed_tokens=processed, total_tokens=total
+                    model=self.model_id,
+                    processed_tokens=processed,
+                    total_tokens=total,
+                    cached_tokens=cached,
                 ),
             )
 

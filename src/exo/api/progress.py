@@ -3,8 +3,8 @@
 The API's socket appears only once the model is ready. This one is up from the start of the
 process, on `<uds>.metrics` or the port after the API's, with no authentication.
 GET /events is Server-Sent Events (the state, then
-each `stage` and `load` as it happens), GET /metrics Prometheus text, any other path the
-state as JSON. A rank reports only itself.
+each `stage`, `load` and request's `prefill` as it happens), GET /metrics Prometheus text,
+any other path the state as JSON. A rank reports only itself.
 """
 
 import http.server
@@ -36,6 +36,11 @@ def _prometheus(status: dict[str, Any]) -> str:
         lines += [
             f'exo_lm_load_{name}{{rank="{rank}"}} {one[name]}'
             for name in ("bytes_read", "bytes_total")
+        ]
+        lines += [
+            f'exo_lm_prompt_progress_{name}{{rank="{rank}",request="{request}"}} {row[name]}'
+            for request, row in one["prompt_progress"].items()
+            for name in ("total", "cache", "processed", "time_ms", "tokens_per_s")
         ]
     return "\n".join(lines) + "\n"
 

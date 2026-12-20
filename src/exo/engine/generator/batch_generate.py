@@ -115,7 +115,8 @@ class ExoBatchGenerator:
         self,
         task_params: TextGenerationTaskParams,
         prompt: str,
-        on_prefill_progress: Callable[[int, int], None] | None = None,
+        # Called with (processed, total, cached): see mlx_generate
+        on_prefill_progress: Callable[[int, int, int], None] | None = None,
         distributed_prompt_progress_callback: Callable[[], None] | None = None,
         on_generation_token: Callable[[], None] | None = None,
     ) -> int:
@@ -165,6 +166,11 @@ class ExoBatchGenerator:
             top_k=task_params.top_k if task_params.top_k is not None else 0,
         )
 
+        # The request's progress counts the tokens the prefix cache already held
+        def report_prefill(processed: int, total: int) -> None:
+            if on_prefill_progress is not None:
+                on_prefill_progress(processed, total, prefix_hit_length)
+
         _prefill_tps, _prefill_tokens, cache_snapshots = prefill(
             self.model,
             self.tokenizer,
@@ -172,7 +178,7 @@ class ExoBatchGenerator:
             prompt_tokens[:-1],
             cache,
             self.group,
-            on_prefill_progress,
+            report_prefill,
             distributed_prompt_progress_callback,
         )
 

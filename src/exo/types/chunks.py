@@ -42,8 +42,11 @@ class PrefillProgressChunk:
     """How far the model is through reading a request's prompt"""
 
     model: ModelId
+    # Of the total_tokens to prefill, processed_tokens are done
     processed_tokens: int
     total_tokens: int
+    # Tokens before those, which the prefix cache already held
+    cached_tokens: int = 0
 
 
 # The chunks of a reply; the last has a finish_reason

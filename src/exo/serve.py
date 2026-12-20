@@ -111,7 +111,7 @@ def run(
     from exo.engine.ranks import Mailbox, connect
     from exo.engine.runner import Watchdog, load_engine, prepare_mlx, run_engine
     from exo.request_errors import DEVICE_DISCONNECTED, MODEL_STALLED
-    from exo.types.chunks import Chunk
+    from exo.types.chunks import Chunk, PrefillProgressChunk
     from exo.types.common import CommandId
 
     logger.info(
@@ -126,7 +126,17 @@ def run(
     def emit(command_id: CommandId, chunk: Chunk | None) -> None:
         # Anything the model says of a request means it is alive, on every rank; only rank 0
         # has someone to tell
-        progress.tick()
+        if isinstance(chunk, PrefillProgressChunk):
+            progress.prefill(
+                command_id,
+                total=chunk.cached_tokens + chunk.total_tokens,
+                cache=chunk.cached_tokens,
+                processed=chunk.cached_tokens + chunk.processed_tokens,
+            )
+        elif chunk is None:
+            progress.finish(command_id)
+        else:
+            progress.tick()
         if streams is not None:
             streams.deliver(command_id, chunk)
 

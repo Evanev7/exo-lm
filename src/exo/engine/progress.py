@@ -1,7 +1,8 @@
-"""This rank's start, as it happens: the stage it is in, the seconds each took, the bytes of
-weights loaded. Also every sign that the model's thread is alive, for the watchdog.
+"""This rank's start, as it happens (the stage it is in, the seconds each took, the bytes of
+weights loaded), and then each request's prefill. Also every sign that the model's thread is
+alive, for the watchdog.
 
-The engine reports here (`stage`, `load`, `tick`) from wherever it is, with no callback handed
+The engine reports here (`stage`, `load`, `prefill`, `tick`) from wherever it is, with no callback handed
 down to it; exo.api.progress serves what was reported.
 Nothing here imports MLX, and a report never blocks.
 """
@@ -15,6 +16,10 @@ from typing import Any
 # Stages a rank goes through, in order. "front" is the process starting; "ready" ends the start.
 FRONT = "front"
 READY = "ready"
+# Finished requests a state holds, so a prefill that just ended can still be read
+_KEPT = 16
+# Events a subscriber's queue holds, the latest per stage, load and request
+_QUEUED = 64
 
 
 def _event(kind: str, data: dict[str, Any]) -> bytes:
@@ -38,6 +43,9 @@ class Progress:
         self._marks: list[tuple[str, float]] = [(FRONT, time.time())]
         self._bytes_read = 0
         self._bytes_total = 0
+        # Each request's prefill, by request id: those in progress, and the last _KEPT finished
+        self._prefills: dict[str, dict[str, Any]] = {}
+        self._finished: list[str] = []
         # Each /events client's waiting events, by what each replaces; None: send the state
         self._queues: dict[threading.Event, dict[tuple[str, ...], bytes] | None] = {}
         # Called at every sign of life (the watchdog's)
@@ -75,12 +83,62 @@ class Progress:
             }
             self._publish(("load",), _event("load", data))
 
+    def prefill(self, request: str, total: int, cache: int, processed: int) -> None:
+        """The request's prefill: of its `total` prompt tokens, `cache` came from the prefix
+        cache and `processed` (those included) are in the model."""
+        self.tick()
+        with self._lock:
+            now = time.time()
+            row = self._prefills.get(request)
+            if row is None or row["finished"]:
+                row = self._prefills[request] = {
+                    "total": total,
+                    "cache": cache,
+                    "processed": cache,
+                    "began": now,
+                    "time_ms": 0,
+                    "tokens_per_s": 0.0,
+                    "finished": False,
+                }
+            row["processed"] = min(total, processed)
+            row["time_ms"] = int((now - row["began"]) * 1000)
+            row["tokens_per_s"] = round(
+                (row["processed"] - cache) * 1000 / max(row["time_ms"], 1), 1
+            )
+            if row["processed"] >= total:
+                self._close(request)
+            self._publish_prefill(request)
+
+    def finish(self, request: str) -> None:
+        """The model is done with the request: a prefill it was still in is over (cancelled)."""
+        with self._lock:
+            row = self._prefills.get(request)
+            if row is not None and not row["finished"]:
+                self._close(request)
+                self._publish_prefill(request)
+
+    def _close(self, request: str) -> None:
+        # _KEPT bounds only finished rows: one in progress stays until it finishes
+        self._prefills[request]["finished"] = True
+        self._finished.append(request)
+        if len(self._finished) > _KEPT:
+            del self._prefills[self._finished.pop(0)]
+
+    def _publish_prefill(self, request: str) -> None:
+        row = self._prefills.get(request)
+        if row is not None:
+            data = {"rank": self.rank, "request": request, **row}
+            self._publish(("prefill", request), _event("prefill", data))
+
     def _publish(self, key: tuple[str, ...], text: bytes) -> None:
-        for wake, queue in self._queues.items():
+        for wake, queue in list(self._queues.items()):
             if queue is not None:
-                # The latest of each stage and of the load is what a slow client gets
+                # The latest of each stage, of the load and of each request is what a slow
+                # client gets; one too far behind for events gets the state when it reads again
                 queue.pop(key, None)
                 queue[key] = text
+                if len(queue) > _QUEUED:
+                    self._queues[wake] = None
             wake.set()
 
     # --- read by the listener ----------------------------------------------------------------
@@ -105,8 +163,9 @@ class Progress:
                     "seconds": _stage_seconds(self._marks, now),
                     "bytes_read": self._bytes_read,
                     "bytes_total": self._bytes_total,
-                    # Always empty: exo-lm reports no prefill here
-                    "prompt_progress": {},
+                    "prompt_progress": {
+                        request: dict(row) for request, row in self._prefills.items()
+                    },
                 }
             },
         }

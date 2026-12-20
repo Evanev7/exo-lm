@@ -34,21 +34,26 @@ exists once the model is loaded and warmed up, so its appearing means the server
 ## Start-up progress
 
 From the start of the process, before the API exists, a rank says where it is in its start on a
-listener of its own: `<uds>.metrics`, or the port after `--port`:
+listener of its own: `<uds>.metrics`, or the port after `--port`. Once it serves, the same
+listener says how far each request's prefill is:
 
 ```
 curl --unix-socket /tmp/qwen.sock.metrics http://x/
 {"began": ..., "now": ..., "elapsed_s": 13.8, "ranks": {"0": {"stage": "warmup", "at": ...,
   "seconds": {"front": 2.9, "weights": 6.4, "warmup": 4.6},
-  "bytes_read": 20402204271, "bytes_total": 20402204271, "prompt_progress": {}}}}
+  "bytes_read": 20402204271, "bytes_total": 20402204271,
+  "prompt_progress": {"<request id>": {"total": 28227, "cache": 20480, "processed": 24576,
+    "began": ..., "time_ms": 2802, "tokens_per_s": 1461.8, "finished": false}}}}}
 ```
 
-`GET /events` is the same as Server-Sent Events (`state`, then each `stage` and `load`), and
-`GET /metrics` as Prometheus text (`exo_lm_*`). The stages are `front`, `connect` (several
-ranks), `weights`, `warmup` and `ready`. A rank reports only itself; a rank other than 0 listens
-only if it is given `--uds` or `--port`. Two limits: the bytes are the loaded layers' share of
-the weights, not bytes counted off the disk, and while a rank waits for the others to connect
-(`connect`) the listener doesn't answer, because MLX holds the interpreter there.
+`GET /events` is the same as Server-Sent Events (`state`, then each `stage`, `load` and
+`prefill`), and `GET /metrics` as Prometheus text (`exo_lm_*`). The stages are `front`, `connect`
+(several ranks), `weights`, `warmup` and `ready`. A request's row counts prompt tokens: `cache`
+came from the prefix cache, and `processed` includes them; it moves once per 4096 tokens, and the
+last 16 finished rows are kept. A rank reports only itself; a rank other than 0 listens only if it
+is given `--uds` or `--port`. Two limits: the bytes are the loaded layers' share of the weights,
+not bytes counted off the disk, and while a rank waits for the others to connect (`connect`) the
+listener doesn't answer, because MLX holds the interpreter there.
 
 ## Several machines
 

@@ -460,7 +460,9 @@ def mlx_generate(
     prompt: str,
     kv_prefix_cache: KVPrefixCache | None,
     group: mx.distributed.Group | None,
-    on_prefill_progress: Callable[[int, int], None] | None = None,
+    # Called with (processed, total, cached): of the `total` tokens to prefill, `processed`
+    # are done; `cached` more came from the prefix cache
+    on_prefill_progress: Callable[[int, int, int], None] | None = None,
     distributed_prompt_progress_callback: Callable[[], None] | None = None,
     on_generation_token: Callable[[], None] | None = None,
     context_length: int = 0,
@@ -532,6 +534,11 @@ def mlx_generate(
     )
     max_stop_len = max((len(s) for s in stop_sequences), default=0)
 
+    # The request's progress counts the tokens the prefix cache already held
+    def report_prefill(processed: int, total: int) -> None:
+        if on_prefill_progress is not None:
+            on_prefill_progress(processed, total, prefix_hit_length)
+
     prefill_tps, prefill_tokens, ssm_snapshots_list = prefill(
         model,
         tokenizer,
@@ -539,7 +546,7 @@ def mlx_generate(
         prompt_tokens[:-1],
         caches,
         group,
-        on_prefill_progress,
+        report_prefill,
         distributed_prompt_progress_callback,
     )
     cache_snapshots: list[CacheSnapshot] | None = ssm_snapshots_list or None
