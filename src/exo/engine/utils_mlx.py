@@ -22,13 +22,11 @@ from mlx_lm.tokenizer_utils import TokenizerWrapper
 from exo.engine.constants import TRUST_REMOTE_CODE
 from exo.engine.models.registry import (
     ServedModel,
+    added_eos_tokens_for_model_id,
     architecture_for_model,
+    eos_token_ids_for_model_id,
     get_model_classes,
     tokenizer_loader_for,
-)
-from exo.engine.models.spec_registry import (
-    added_eos_tokens_for_model_id,
-    eos_token_ids_for_model_id,
 )
 from exo.types.common import ModelId
 

@@ -4,7 +4,6 @@ from mlx_lm.models.deepseek_v32 import Model as DeepseekV32Model
 from exo.engine.models.deepseek_v3 import prompt
 from exo.engine.models.deepseek_v3.parser import parse_deepseek_v32
 from exo.engine.models.deepseek_v3.sharding import DeepSeekShardingStrategy
-from exo.engine.models.deepseek_v3.spec import SPEC
 from exo.engine.models.family import (
     Architecture,
     ModelFamily,
@@ -26,7 +25,8 @@ DEEPSEEK_V32_OUTPUT_PARSER = OutputParser(
 )
 
 FAMILY = ModelFamily(
-    spec=SPEC,
+    name="deepseek_v3",
+    model_types=frozenset({"deepseek_v3", "deepseek_v32"}),
     architectures=(
         # Also Kimi K2, whose model_type kimi_k2 mlx-lm loads as deepseek_v3.
         Architecture(

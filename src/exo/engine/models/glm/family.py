@@ -5,11 +5,7 @@ from exo.engine.models.deepseek_v3.family import (
     DEEPSEEK_V32_OUTPUT_PARSER,
 )
 from exo.engine.models.deepseek_v3.sharding import DeepSeekShardingStrategy
-from exo.engine.models.family import (
-    Architecture,
-    ModelClasses,
-    ModelFamily,
-)
+from exo.engine.models.family import Architecture, EosRule, ModelClasses, ModelFamily
 from exo.engine.models.glm.glm5_next import Model as Glm5NextModel
 from exo.engine.models.glm.glm5_next import (
     ModelArgs as Glm5NextModelArgs,
@@ -25,10 +21,16 @@ from exo.engine.models.glm.sharding import (
     Glm5NextShardingStrategy,
     forward_shared_topk,
 )
-from exo.engine.models.glm.spec import SPEC
 
 FAMILY = ModelFamily(
-    spec=SPEC,
+    name="glm",
+    model_types=frozenset({"glm4_moe", "glm4_moe_lite", "glm_moe_dsa", "glm5_next"}),
+    eos_rules=(
+        # 154820: <|endoftext|>, 154827: <|user|>, 154829: <|observation|>
+        EosRule(("glm-5",), (154820, 154827, 154829)),
+        # For GLM-4.7 and older
+        EosRule(("glm",), (151336, 151329, 151338)),
+    ),
     architectures=(
         # Also solar_open, whose mlx-lm module reuses this class.
         Architecture(

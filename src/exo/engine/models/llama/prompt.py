@@ -9,11 +9,16 @@ right after it, as the model writes them: a call, then its ipython result.
 
 from typing import Any, cast
 
-from exo.engine.models.llama.spec import LLAMA_3_MODEL_ID_SUBSTRINGS
 from exo.types.text_generation import TextGenerationTaskParams
 
 # Llama 3.x checkpoints with a chat template of their own that renders several calls in
 # one message (<TOOLCALL>[...]).
+# Llama 3.x checkpoints by (lowercased) model id: Meta's 3.0-3.3 and conversions or
+# fine-tunes that keep the name, e.g. mlx-community/Llama-3.2-3B-Instruct-4bit and
+# mlx-community/Meta-Llama-3.1-8B-Instruct-4bit. ("llama-3." rather than "llama-3", which
+# would also match a "...llama-3b" id.)
+LLAMA_3_MODEL_ID_SUBSTRINGS = ("llama-3.", "llama-3-")
+
 _OWN_TOOL_FORMAT = ("nemotron-nano",)
 
 

@@ -11,7 +11,7 @@ tool's result). Llama 3.1's built-in tools are called that way too, in Python::
 
     <|python_tag|>brave_search.call(query="weather in Paris")<|eom_id|>
 
-``<|eom_id|>`` is one of the models' EOS tokens (``spec.py``), so generation stops there.
+``<|eom_id|>`` is one of the models' EOS tokens (``family.py``), so generation stops there.
 
 Small models also write a sentence first and the JSON call on a line of its own.
 

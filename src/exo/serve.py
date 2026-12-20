@@ -96,8 +96,8 @@ def run(
     soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
     resource.setrlimit(resource.RLIMIT_NOFILE, (min(max(soft, 2048), hard), hard))
 
-    # MLX reads this when it starts, so it is set before anything imports MLX
-    from exo.engine.models.spec_registry import fast_synch_allowed
+    # MLX reads this when a stream first waits on the GPU, which is after the model is loaded
+    from exo.engine.models.registry import fast_synch_allowed
 
     fast_synch = (
         args.fast_synch

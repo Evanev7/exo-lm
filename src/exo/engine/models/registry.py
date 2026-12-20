@@ -1,8 +1,6 @@
-"""The model families: sharding, prompt encoders, output parsers, tokenizer loaders and
-family-provided model classes. `identify` asks them all what a loaded model is, once.
-
-What is needed of a family before MLX is loaded (fast synch, EOS ids) is in ``spec_registry``,
-which this registry follows family for family.
+"""The model families: their checkpoints' model_types and EOS tokens, sharding, prompt
+encoders, output parsers, tokenizer loaders and family-provided model classes. `identify`
+asks them all what a loaded model is, once.
 """
 
 from dataclasses import dataclass
@@ -39,14 +37,13 @@ from exo.engine.models.minimax.family import FAMILY as MINIMAX
 from exo.engine.models.muse_spark.family import FAMILY as MUSE_SPARK
 from exo.engine.models.nemotron_h.family import FAMILY as NEMOTRON_H
 from exo.engine.models.qwen3.family import FAMILY as QWEN3
-from exo.engine.models.spec_registry import FAMILY_SPECS
 from exo.engine.models.step.family import FAMILY as STEP
 from exo.engine.models.trinity.family import FAMILY as TRINITY
 from exo.types.common import ModelId
 from exo.types.text_generation import TextGenerationTaskParams
 
-# Same order as spec_registry.FAMILY_SPECS: model-id rules (prompt encoders, tokenizer
-# loaders) are tried in this order, first match wins.
+# Rules that match on the model id (EOS ids, prompt encoders, tokenizer loaders) are tried
+# family by family in this order, first match wins.
 FAMILIES: tuple[ModelFamily, ...] = (
     KIMI,
     GLM,
@@ -67,15 +64,58 @@ FAMILIES: tuple[ModelFamily, ...] = (
     MUSE_SPARK,
     TRINITY,
 )
-assert tuple(family.spec for family in FAMILIES) == FAMILY_SPECS
+
+
+def _families_by_model_type() -> dict[str, ModelFamily]:
+    by_model_type: dict[str, ModelFamily] = {}
+    for family in FAMILIES:
+        for model_type in family.model_types:
+            assert model_type not in by_model_type, (
+                f"model_type {model_type} is in two families"
+            )
+            by_model_type[model_type] = family
+    return by_model_type
+
+
+_FAMILIES_BY_MODEL_TYPE = _families_by_model_type()
+
+
+def fast_synch_allowed(model_type: str | None) -> bool:
+    """Whether a checkpoint of this config.json model_type may run with MLX's fast synch."""
+    family = _FAMILIES_BY_MODEL_TYPE.get(model_type) if model_type is not None else None
+    return family is None or family.fast_synch
+
+
+def eos_token_ids_for_model_id(model_id: str) -> list[int] | None:
+    model_id_lower = model_id.lower()
+    for family in FAMILIES:
+        for rule in family.eos_rules:
+            if any(
+                substring in model_id_lower for substring in rule.model_id_substrings
+            ):
+                return list(rule.eos_token_ids)
+    return None
+
+
+def added_eos_tokens_for_model_id(model_id: str) -> tuple[tuple[int, str], ...]:
+    """(token id, token) of the EOS tokens to add to the tokenizer's own where the
+    tokenizer has them."""
+    model_id_lower = model_id.lower()
+    for family in FAMILIES:
+        for rule in family.added_eos_tokens:
+            if any(
+                substring in model_id_lower for substring in rule.model_id_substrings
+            ):
+                return rule.tokens
+    return ()
 
 
 def _architectures_by_class() -> dict[type[nn.Module], Architecture]:
     by_class: dict[type[nn.Module], Architecture] = {}
     for family in FAMILIES:
         for architecture in family.architectures:
-            assert architecture.model_type in family.spec.model_types, (
-                f"{architecture.model_type} is not listed in {family.spec.name}'s spec"
+            assert architecture.model_type in family.model_types, (
+                f"{architecture.model_type} is not among {family.name}'s model_types"
             )
             assert architecture.model_class not in by_class
             by_class[architecture.model_class] = architecture

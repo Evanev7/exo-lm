@@ -2,6 +2,7 @@ from mlx_lm.models.gpt_oss import Model as GptOssModel
 
 from exo.engine.models.family import (
     Architecture,
+    EosRule,
     ModelFamily,
     OutputParser,
     TemplateMessagesHook,
@@ -12,10 +13,11 @@ from exo.engine.models.gpt_oss.sharding import (
     GptOssShardingStrategy,
     fix_pipeline_shard,
 )
-from exo.engine.models.gpt_oss.spec import SPEC
 
 FAMILY = ModelFamily(
-    spec=SPEC,
+    name="gpt_oss",
+    model_types=frozenset({"gpt_oss"}),
+    eos_rules=(EosRule(("gpt-oss",), (200002, 200012)),),
     architectures=(
         Architecture(
             model_type="gpt_oss",

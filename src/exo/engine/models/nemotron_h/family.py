@@ -12,10 +12,10 @@ from exo.engine.models.nemotron_h.sharding import (
     NemotronHShardingStrategy,
     fix_pipeline_shard,
 )
-from exo.engine.models.nemotron_h.spec import SPEC
 
 FAMILY = ModelFamily(
-    spec=SPEC,
+    name="nemotron_h",
+    model_types=frozenset({"nemotron_h", "nemotron_h_omni"}),
     architectures=(
         Architecture(
             model_type="nemotron_h",

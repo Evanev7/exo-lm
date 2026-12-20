@@ -11,7 +11,6 @@ from typing import Any, Literal, final
 from mlx import nn
 from mlx_lm.tokenizer_utils import TokenizerWrapper
 
-from exo.engine.models.spec import FamilySpec
 from exo.engine.sharding.pipeline import (
     PipelineParallel,
     PipelineShardFixup,
@@ -28,6 +27,29 @@ def _any_model_id(_normalized_model_id: str) -> bool:
 
 def _any_prompt(_prompt: str) -> bool:
     return True
+
+
+@final
+@dataclass(frozen=True)
+class EosRule:
+    """Explicit EOS token ids for models whose (lowercased) id contains any of the
+    substrings, for checkpoints whose tokenizer config doesn't list them all."""
+
+    model_id_substrings: tuple[str, ...]
+    eos_token_ids: tuple[int, ...]
+
+
+@final
+@dataclass(frozen=True)
+class AddedEosTokens:
+    """EOS tokens added to the tokenizer's own for models whose (lowercased) id contains
+    any of the substrings: each one only when the tokenizer has it, as a special token, at
+    that id, since a fine-tune that keeps the name can give the id to another token or end
+    its turns with a token of its own."""
+
+    model_id_substrings: tuple[str, ...]
+    # (token id, token)
+    tokens: tuple[tuple[int, str], ...]
 
 
 @final
@@ -175,7 +197,16 @@ class TokenizerLoader:
 @final
 @dataclass(frozen=True)
 class ModelFamily:
-    spec: FamilySpec
+    # The family's folder under exo/engine/models/.
+    name: str
+    # config.json `model_type` values of the family's checkpoints.
+    model_types: frozenset[str]
+    eos_rules: tuple[EosRule, ...] = ()
+    added_eos_tokens: tuple[AddedEosTokens, ...] = ()
+    # False when the family's models must run without MLX fast synch (GPU work that spins on
+    # shared memory for CPU results, which exo turns on for RDMA instances): e.g. when their
+    # tensor-parallel graphs can deadlock with it.
+    fast_synch: bool = True
     architectures: tuple[Architecture, ...] = ()
     model_classes: tuple[ModelClasses, ...] = ()
     prompt_encoder: PromptEncoder | None = None

@@ -9,7 +9,6 @@ from exo.engine.models.deepseek_v41.sharding import (
     DeepseekV41ShardingStrategy,
     pipeline_parallel,
 )
-from exo.engine.models.deepseek_v41.spec import SPEC
 from exo.engine.models.family import (
     Architecture,
     ModelClasses,
@@ -25,7 +24,11 @@ def _load_engram(model: nn.Module, model_path: Path) -> None:
 
 
 FAMILY = ModelFamily(
-    spec=SPEC,
+    name="deepseek_v41",
+    model_types=frozenset({"deepseek_v41"}),
+    # With fast synch, a tensor-parallel prefill over RDMA can stop making progress on
+    # prompts of over about 1k tokens (where the sparse top-k selection starts).
+    fast_synch=False,
     architectures=(
         Architecture(
             model_type="deepseek_v41",

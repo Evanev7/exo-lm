@@ -7,7 +7,6 @@ from exo.engine.models.deepseek_v4.parser import parse_deepseek_v4
 from exo.engine.models.deepseek_v4.sharding import (
     DeepseekV4ShardingStrategy,
 )
-from exo.engine.models.deepseek_v4.spec import SPEC
 from exo.engine.models.family import (
     Architecture,
     ModelClasses,
@@ -22,7 +21,8 @@ def _is_deepseek_v4(normalized_model_id: str) -> bool:
 
 
 FAMILY = ModelFamily(
-    spec=SPEC,
+    name="deepseek_v4",
+    model_types=frozenset({"deepseek_v4"}),
     architectures=(
         Architecture(
             model_type="deepseek_v4",

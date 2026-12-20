@@ -8,11 +8,7 @@ from mlx_lm.models.qwen3_moe import Model as Qwen3MoeModel
 from mlx_lm.models.qwen3_next import Model as Qwen3NextModel
 from mlx_lm.models.qwen3_vl import Model as Qwen3VLModel
 
-from exo.engine.models.family import (
-    Architecture,
-    ModelClasses,
-    ModelFamily,
-)
+from exo.engine.models.family import Architecture, EosRule, ModelClasses, ModelFamily
 from exo.engine.models.qwen3.qwen4_exp import Model as Qwen4ExpModel
 from exo.engine.models.qwen3.qwen4_exp import (
     ModelArgs as Qwen4ExpModelArgs,
@@ -24,7 +20,6 @@ from exo.engine.models.qwen3.sharding import (
     fix_pipeline_shard,
     fix_qwen4_exp_pipeline_shard,
 )
-from exo.engine.models.qwen3.spec import SPEC
 
 
 def _attach_ngram_table(model: nn.Module, model_path: Path) -> None:
@@ -33,7 +28,25 @@ def _attach_ngram_table(model: nn.Module, model_path: Path) -> None:
 
 
 FAMILY = ModelFamily(
-    spec=SPEC,
+    name="qwen3",
+    model_types=frozenset(
+        {
+            "qwen3",
+            "qwen3_moe",
+            "qwen3_next",
+            "qwen3_vl",
+            "qwen3_5",
+            "qwen3_5_moe",
+            "qwen4_exp",
+        }
+    ),
+    eos_rules=(
+        # For Qwen3.5 / Qwen3.6 / Qwen3.8: 248046 (<|im_end|>), 248044 (<|endoftext|>)
+        EosRule(
+            ("qwen3.5", "qwen-3.5", "qwen3.6", "qwen-3.6", "qwen3.8", "qwen-3.8"),
+            (248046, 248044),
+        ),
+    ),
     architectures=(
         Architecture(
             model_type="qwen3",

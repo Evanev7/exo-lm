@@ -5,12 +5,12 @@ from exo.engine.models.trinity.sharding import (
     TrinityShardingStrategy,
     fix_pipeline_shard,
 )
-from exo.engine.models.trinity.spec import SPEC
 
 # The chat template is ChatML and says nothing of thinking. Tool calls are a JSON object in
 # <tool_call>…</tool_call>, which mlx-lm's default tool parser reads.
 FAMILY = ModelFamily(
-    spec=SPEC,
+    name="trinity",
+    model_types=frozenset({"afmoe"}),
     architectures=(
         Architecture(
             model_type="afmoe",

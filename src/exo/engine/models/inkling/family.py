@@ -1,5 +1,6 @@
 from exo.engine.models.family import (
     Architecture,
+    EosRule,
     ModelClasses,
     ModelFamily,
     OutputParser,
@@ -10,7 +11,6 @@ from exo.engine.models.inkling.model import Model as InklingModel
 from exo.engine.models.inkling.model import ModelArgs as InklingModelArgs
 from exo.engine.models.inkling.parser import parse_inkling
 from exo.engine.models.inkling.sharding import InklingShardingStrategy
-from exo.engine.models.inkling.spec import SPEC
 from exo.types.text_generation import TextGenerationTaskParams
 
 
@@ -27,7 +27,14 @@ def _keep_messages(_messages: list[dict[str, object]]) -> None:
 
 
 FAMILY = ModelFamily(
-    spec=SPEC,
+    name="inkling",
+    model_types=frozenset({"inkling_mm_model"}),
+    eos_rules=(
+        # 200006 <|content_model_end_sampling|>: config.json's eos_token_id, which the
+        # chat template writes after every assistant turn. The tokenizer config names no
+        # EOS token at all.
+        EosRule(("inkling",), (200006,)),
+    ),
     architectures=(
         Architecture(
             model_type="inkling_mm_model",

@@ -5,10 +5,10 @@ from exo.engine.models.step.sharding import (
     Step35ShardingStrategy,
     fix_pipeline_shard,
 )
-from exo.engine.models.step.spec import SPEC
 
 FAMILY = ModelFamily(
-    spec=SPEC,
+    name="step",
+    model_types=frozenset({"step3p5"}),
     architectures=(
         Architecture(
             model_type="step3p5",
