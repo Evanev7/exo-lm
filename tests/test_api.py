@@ -12,7 +12,7 @@ from typing import Any, Literal
 import httpx
 import pytest
 
-from tests.server import ExoServer, model_under_test
+from tests.server import ExoServer
 
 pytestmark = pytest.mark.server
 
@@ -20,9 +20,9 @@ MAX_TOKENS = 16
 MESSAGES = [{"role": "user", "content": "Name one colour."}]
 
 
-def _chat_request(**changes: object) -> dict[str, object]:
+def _chat_request(model: str, **changes: object) -> dict[str, object]:
     return {
-        "model": model_under_test(),
+        "model": model,
         "messages": MESSAGES,
         "max_tokens": MAX_TOKENS,
         "temperature": 0,
@@ -47,25 +47,29 @@ def _events(response: httpx.Response) -> Iterator[dict[str, Any]]:
             yield json.loads(line.removeprefix("data: "))
 
 
-@pytest.fixture(scope="module")
-def whole(server: ExoServer) -> dict[str, Any]:
+@pytest.fixture(scope="session")
+def whole(server: ExoServer, model: str) -> dict[str, Any]:
     """The chat completion every other answer is held against."""
-    return _ok(server.client.post("/v1/chat/completions", json=_chat_request()))
+    return _ok(server.client.post("/v1/chat/completions", json=_chat_request(model)))
 
 
-def test_the_model_is_listed_under_the_name_it_was_given(server: ExoServer) -> None:
-    models = _ok(server.client.get("/v1/models"))["data"]
+def test_the_model_is_listed_under_the_name_it_was_given(
+    server: ExoServer, model: str
+) -> None:
+    listed = _ok(server.client.get("/v1/models"))["data"]
 
-    assert model_under_test() in [model["id"] for model in models]
-    assert {model["owned_by"] for model in models} == {"exo-lm"}
+    assert model in [entry["id"] for entry in listed]
+    assert {entry["owned_by"] for entry in listed} == {"exo-lm"}
 
 
-def test_a_chat_completion_is_counted_and_named_as_asked(whole: dict[str, Any]) -> None:
+def test_a_chat_completion_is_counted_and_named_as_asked(
+    whole: dict[str, Any], model: str
+) -> None:
     [choice] = whole["choices"]
     usage = whole["usage"]
 
     assert "".join(_said(choice["message"])) != ""
-    assert whole["model"] == model_under_test()
+    assert whole["model"] == model
     assert usage["prompt_tokens"] > 0
     assert usage["total_tokens"] == usage["prompt_tokens"] + usage["completion_tokens"]
     if choice["finish_reason"] == "length":
@@ -76,9 +80,9 @@ def test_a_chat_completion_is_counted_and_named_as_asked(whole: dict[str, Any]) 
 
 
 def test_the_same_request_again_is_answered_the_same_from_the_prefix_cache(
-    server: ExoServer, whole: dict[str, Any]
+    server: ExoServer, whole: dict[str, Any], model: str
 ) -> None:
-    again = _ok(server.client.post("/v1/chat/completions", json=_chat_request()))
+    again = _ok(server.client.post("/v1/chat/completions", json=_chat_request(model)))
 
     assert _said(again["choices"][0]["message"]) == _said(
         whole["choices"][0]["message"]
@@ -88,9 +92,9 @@ def test_the_same_request_again_is_answered_the_same_from_the_prefix_cache(
 
 
 def test_a_stream_is_the_whole_answer_in_pieces(
-    server: ExoServer, whole: dict[str, Any]
+    server: ExoServer, whole: dict[str, Any], model: str
 ) -> None:
-    request = _chat_request(stream=True, stream_options={"include_usage": True})
+    request = _chat_request(model, stream=True, stream_options={"include_usage": True})
     with server.client.stream("POST", "/v1/chat/completions", json=request) as response:
         assert response.status_code == httpx.codes.OK
         chunks = list(_events(response))
@@ -115,10 +119,10 @@ def test_a_stream_is_the_whole_answer_in_pieces(
 
 
 def test_claude_messages_is_the_same_answer(
-    server: ExoServer, whole: dict[str, Any]
+    server: ExoServer, whole: dict[str, Any], model: str
 ) -> None:
     request = {
-        "model": model_under_test(),
+        "model": model,
         "messages": MESSAGES,
         "max_tokens": MAX_TOKENS,
         "temperature": 0,
@@ -141,10 +145,10 @@ def test_claude_messages_is_the_same_answer(
 
 
 def test_ollama_chat_is_the_same_answer(
-    server: ExoServer, whole: dict[str, Any]
+    server: ExoServer, whole: dict[str, Any], model: str
 ) -> None:
     request = {
-        "model": model_under_test(),
+        "model": model,
         "messages": MESSAGES,
         "stream": False,
         "options": {"num_predict": MAX_TOKENS, "temperature": 0},
@@ -161,10 +165,10 @@ def test_ollama_chat_is_the_same_answer(
 
 
 def test_openai_responses_is_the_same_answer(
-    server: ExoServer, whole: dict[str, Any]
+    server: ExoServer, whole: dict[str, Any], model: str
 ) -> None:
     request = {
-        "model": model_under_test(),
+        "model": model,
         "input": MESSAGES[0]["content"],
         "max_output_tokens": MAX_TOKENS,
         "temperature": 0,
@@ -186,14 +190,16 @@ def test_openai_responses_is_the_same_answer(
 
 @pytest.mark.parametrize("sharding", ["tensor", "pipeline"])
 def test_two_ranks_give_the_answer_one_does(
-    whole: dict[str, Any], sharding: Literal["tensor", "pipeline"]
+    whole: dict[str, Any], model: str, sharding: Literal["tensor", "pipeline"]
 ) -> None:
     """The model split across two processes on this machine, over the TCP ring: its family's
     sharding, the ring, and the broadcast of a request from rank 0 are all between the
-    question and this answer. The default model has no mixture of experts, so the wrappers
-    tensor sharding puts around those (replace_layer) are not."""
-    with ExoServer(model_under_test(), ranks=2, sharding=sharding) as group:
-        split = _ok(group.client.post("/v1/chat/completions", json=_chat_request()))
+    question and this answer. On a model with a mixture of experts, so are the wrappers
+    tensor sharding puts around those (replace_layer); the default model has none."""
+    with ExoServer(model, ranks=2, sharding=sharding) as group:
+        split = _ok(
+            group.client.post("/v1/chat/completions", json=_chat_request(model))
+        )
 
     assert _said(split["choices"][0]["message"]) == _said(
         whole["choices"][0]["message"]
@@ -203,8 +209,8 @@ def test_two_ranks_give_the_answer_one_does(
 
 
 @pytest.fixture(scope="module")
-def locked_server() -> Iterator[ExoServer]:
-    with ExoServer(model_under_test(), env={"EXO_LM_API_KEY": "the-key"}) as running:
+def locked_server(model: str) -> Iterator[ExoServer]:
+    with ExoServer(model, env={"EXO_LM_API_KEY": "the-key"}) as running:
         yield running
 
 

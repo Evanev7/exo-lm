@@ -22,10 +22,11 @@ import httpx
 DEFAULT_MODEL = "mlx-community/Qwen3-0.6B-4bit"
 
 
-def model_under_test() -> str:
-    """The model the server tests load: EXO_LM_TEST_MODEL (an id in the Hugging Face cache, or
-    a directory), or the default."""
-    return os.environ.get("EXO_LM_TEST_MODEL", DEFAULT_MODEL)
+def models_under_test() -> list[str]:
+    """The models the server tests load, each in turn: EXO_LM_TEST_MODELS (ids in the Hugging
+    Face cache or directories, separated by commas), or the default alone."""
+    named = os.environ.get("EXO_LM_TEST_MODELS", DEFAULT_MODEL)
+    return [model.strip() for model in named.split(",") if model.strip()]
 
 
 class ServerStartError(Exception):
