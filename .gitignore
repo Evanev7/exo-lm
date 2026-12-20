@@ -47,3 +47,6 @@ skills-lock.json
 # nix build
 result
 result-*
+
+# this checkout only: recipes for its own machines (the justfile imports it if it is there)
+local.just

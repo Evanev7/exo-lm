@@ -1,5 +1,8 @@
 export NIX_CONFIG := "extra-experimental-features = nix-command flakes"
 
+# This checkout's own recipes, untracked: where its machines are
+import? 'local.just'
+
 fmt:
     treefmt || nix fmt
 
@@ -12,6 +15,10 @@ check:
     uv run zuban mypy || failed=1
     uv run pytest -q || failed=1
     exit $failed
+
+# The tests that start exo-lm on a real model (tests/server.py). EXO_LM_TEST_MODEL names it.
+test-server *args:
+    uv run pytest -m server -v {{ args }}
 
 # Python's bytecode caches under src/ and build/
 clean:

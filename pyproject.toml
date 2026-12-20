@@ -109,6 +109,11 @@ mypy_path = ".typings"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = [
+  "server: starts exo-lm on a real model; needs the model on the machine, and seconds to minutes",
+]
+# `just check` runs what needs no model; `just test-server` (pytest -m server) the rest
+addopts = "-m 'not server'"
 
 [tool.basedpyright]
 include = ["src"]
