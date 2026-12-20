@@ -23,6 +23,7 @@ from exo.engine.models.nemotron_h.spec import SPEC as NEMOTRON_H
 from exo.engine.models.qwen3.spec import SPEC as QWEN3
 from exo.engine.models.spec import FamilySpec
 from exo.engine.models.step.spec import SPEC as STEP
+from exo.engine.models.trinity.spec import SPEC as TRINITY
 
 # Rules that match on the model id (EOS ids here; prompt encoders and tokenizer loaders in
 # the worker registry) are tried family by family in this order, first match wins. The order
@@ -45,6 +46,7 @@ FAMILY_SPECS: tuple[FamilySpec, ...] = (
     INKLING,
     HY_V3,
     MUSE_SPARK,
+    TRINITY,
 )
 
 

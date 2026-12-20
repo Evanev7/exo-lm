@@ -41,6 +41,7 @@ from exo.engine.models.nemotron_h.family import FAMILY as NEMOTRON_H
 from exo.engine.models.qwen3.family import FAMILY as QWEN3
 from exo.engine.models.spec_registry import FAMILY_SPECS
 from exo.engine.models.step.family import FAMILY as STEP
+from exo.engine.models.trinity.family import FAMILY as TRINITY
 from exo.types.common import ModelId
 from exo.types.text_generation import TextGenerationTaskParams
 
@@ -64,6 +65,7 @@ FAMILIES: tuple[ModelFamily, ...] = (
     INKLING,
     HY_V3,
     MUSE_SPARK,
+    TRINITY,
 )
 assert tuple(family.spec for family in FAMILIES) == FAMILY_SPECS
 
