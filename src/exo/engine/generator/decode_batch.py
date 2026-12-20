@@ -5,6 +5,7 @@ batch_generate does that, one request at a time), and leaves when it ends. The c
 hard part: mlx-lm's cache classes merge a sequence's cache into a batch's, and filter rows out.
 """
 
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, Literal, cast
@@ -32,8 +33,8 @@ class _Row:
     prompt: list[int]
     # How many of the tokens it is fed next are its prompt's: those steps are not reported
     prompt_steps: int
-    # The tokens in its cache, for the logits processors
-    tokens: list[int] = field(default_factory=list[int])
+    # The last tokens in its cache (those the logits processors read), of those it was fed
+    tokens: deque[int]
     generated: int = 0
 
 
@@ -97,10 +98,13 @@ class DecodeBatch:
         sampler: Sampler,
         logits_processors: list[LogitsProcessor],
         max_tokens: int,
+        history: int | None,
     ) -> int:
         """A sequence joins: its cache holds its prompt but for `last_tokens`, which the
         batch's next steps feed it along with the other rows' sampled tokens, so that joining
-        costs no forward pass of its own. Returns the uid its steps will carry."""
+        costs no forward pass of its own. Returns the uid its steps will carry.
+
+        `history` is how many of its last tokens its logits processors read (None: all)."""
         row = _Row(
             self._next_uid,
             sampler,
@@ -108,6 +112,7 @@ class DecodeBatch:
             max_tokens,
             prompt=last_tokens[1:],
             prompt_steps=len(last_tokens),
+            tokens=deque(maxlen=history),
         )
         self._next_uid += 1
         merged: list[Any] = []
@@ -232,8 +237,17 @@ class DecodeBatch:
             processed: list[mx.array] = []
             for i, row in enumerate(rows):
                 row_logits = logits[i : i + 1]
-                for processor in row.logits_processors:
-                    row_logits = processor(mx.array(row.tokens), row_logits)
+                if row.logits_processors:
+                    # The tokens it was fed before, then the one it is fed now, as mlx-lm's
+                    # generate_step passes them
+                    tokens = mx.concatenate(
+                        [
+                            mx.array(list(row.tokens), dtype=inputs.dtype),
+                            inputs[i : i + 1],
+                        ]
+                    )
+                    for processor in row.logits_processors:
+                        row_logits = processor(tokens, row_logits)
                 processed.append(row_logits)
             logits = mx.concatenate(processed, axis=0)
 

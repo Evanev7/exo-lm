@@ -4,6 +4,9 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, cast
 
+from loguru import logger
+from pydantic import ValidationError
+
 from exo.api.types import ToolCallItem
 
 
@@ -226,16 +229,27 @@ def make_mlx_parser(
     def parse_tool_calls(
         text: str, tools: list[dict[str, Any]] | None
     ) -> list[ToolCallItem] | None:
+        text = text.removeprefix(tool_call_start)
+        text = text.removesuffix(tool_call_end)
         try:
-            text = text.removeprefix(tool_call_start)
-            text = text.removesuffix(tool_call_end)
             parsed = tool_parser(text, tools)
-            if isinstance(parsed, list):
-                return [ToolCallItem.model_validate(_flatten(p)) for p in parsed]
-            return [ToolCallItem.model_validate(_flatten(parsed))]
-
         # mlx-lm's parsers raise what they like on text that is not a call
-        except Exception:  # noqa: BLE001
+        except Exception as error:  # noqa: BLE001
+            logger.warning(f"Not a tool call ({error!r}): {text!r}")
+            return None
+        calls = cast(list[object], parsed if isinstance(parsed, list) else [parsed])
+        # Some (json_tools) return whatever JSON the model wrote: only objects with a name
+        # and arguments are calls
+        if not all(isinstance(call, dict) for call in calls):
+            logger.warning(f"Not a tool call (not an object): {parsed!r}")
+            return None
+        try:
+            return [
+                ToolCallItem.model_validate(_flatten(cast(dict[str, Any], call)))
+                for call in calls
+            ]
+        except ValidationError as error:
+            logger.warning(f"Not a tool call ({error}): {parsed!r}")
             return None
 
     return ToolParser(
@@ -245,40 +259,8 @@ def make_mlx_parser(
     )
 
 
-# TODO / example code:
-def _parse_json_calls(
-    text: str, _tools: list[dict[str, Any]] | None
-) -> list[ToolCallItem] | None:
-    try:
-        text = text.removeprefix("<tool_call>")
-        text = text.removesuffix("</tool_call>")
-        top_level = {
-            k: json.dumps(v) if isinstance(v, (dict, list)) else v
-            for k, v in json.loads(text).items()
-        }
-        return [ToolCallItem.model_validate(top_level)]
-    # Not JSON, not an object, or not a call (pydantic's ValidationError is a ValueError)
-    except (TypeError, ValueError, AttributeError, RecursionError):
-        return None
-
-
 def _flatten(p: dict[str, Any]) -> dict[str, str]:
     return {
         k: json.dumps(v) if isinstance(v, (dict, list)) else str(v)
         for k, v in p.items()
     }
-
-
-def make_json_parser() -> ToolParser:
-    return ToolParser(
-        start_parsing="<tool_call>",
-        end_parsing="</tool_call>",
-        _inner_parser=_parse_json_calls,
-    )
-
-
-def infer_tool_parser(chat_template: str) -> ToolParser | None:
-    """Attempt to auto-infer a tool parser from the chat template."""
-    if "<tool_call>" in chat_template and "tool_call.name" in chat_template:
-        return make_json_parser()
-    return None

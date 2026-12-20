@@ -191,15 +191,6 @@ class KVPrefixCache:
         self._access_counter: int = 0
         self._group = group
 
-    def clear(self) -> None:
-        """Clear all cached prompts and caches."""
-        self.prompts.clear()
-        self.caches.clear()
-        self._snapshots.clear()
-        self._last_used.clear()
-        self._entry_bytes.clear()
-        self.prefill_tps.clear()
-
     def add_kv_cache(
         self,
         prompt_tokens: mx.array,

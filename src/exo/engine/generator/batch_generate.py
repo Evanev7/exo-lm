@@ -32,6 +32,7 @@ from exo.engine.generator.generate import (
     eos_ids_from_tokenizer,
     extract_top_logprobs,
     prefill,
+    split_at_stop,
 )
 from exo.engine.models.registry import ServedModel
 from exo.engine.types import KVCacheType, Model
@@ -43,6 +44,8 @@ from exo.types.runner_response import GenerationResponse
 from exo.types.text_generation import TextGenerationTaskParams
 
 _MIN_PREFIX_HIT_RATIO_TO_UPDATE = 0.5
+# The tokens the penalties look back over, where the request doesn't say
+_PENALTY_CONTEXT_SIZE = 20
 
 
 def _stop_sequences(task_params: TextGenerationTaskParams) -> list[str]:
@@ -55,17 +58,14 @@ def _stop_sequences(task_params: TextGenerationTaskParams) -> list[str]:
 
 @dataclass
 class _EngineTask:
-    uid: int
     task_params: TextGenerationTaskParams
     all_prompt_tokens: mx.array
     prefix_hit_length: int
-    matched_index: int | None
     detokenizer: StreamingDetokenizer
     on_generation_token: Callable[[], None] | None = None
-    generated_text_parts: list[str] = field(default_factory=list)
-    potential_stop_sequence_text: str = ""
+    # Text that may be the start of a stop sequence, not sent until that is settled
+    held_text: str = ""
     completion_tokens: int = 0
-    generation_start_time: float = 0.0
     prefill_tps: float = 0.0
     prefix_cache_hit: Literal["none", "partial", "exact"] = "none"
     first_gen_token_time: float | None = None
@@ -203,15 +203,27 @@ class ExoBatchGenerator:
 
         last_tokens = prompt_tokens[-2:]
 
+        repetition_context_size = (
+            task_params.repetition_context_size
+            if task_params.repetition_context_size is not None
+            else _PENALTY_CONTEXT_SIZE
+        )
         logits_processors: list[Callable[[mx.array, mx.array], mx.array]] = (
             make_logits_processors(
                 repetition_penalty=task_params.repetition_penalty,
-                repetition_context_size=task_params.repetition_context_size
-                if task_params.repetition_context_size is not None
-                else 20,
+                repetition_context_size=repetition_context_size,
                 presence_penalty=task_params.presence_penalty,
+                presence_context_size=_PENALTY_CONTEXT_SIZE,
                 frequency_penalty=task_params.frequency_penalty,
+                frequency_context_size=_PENALTY_CONTEXT_SIZE,
             )
+        )
+        # The most of the row's last tokens the penalties read (mlx-lm's read
+        # tokens[-context_size:], all of them for a context size below 1)
+        penalty_history = (
+            max(repetition_context_size, _PENALTY_CONTEXT_SIZE)
+            if repetition_context_size > 0
+            else None
         )
         if is_bench:
             # Only sample length eos tokens
@@ -226,17 +238,15 @@ class ExoBatchGenerator:
             sampler,
             logits_processors,
             max_tokens,
+            penalty_history,
         )
 
         self._active_tasks[uid] = _EngineTask(
-            uid=uid,
             task_params=task_params,
             all_prompt_tokens=all_prompt_tokens,
             prefix_hit_length=prefix_hit_length,
-            matched_index=matched_index,
             detokenizer=self.tokenizer.detokenizer,
             on_generation_token=on_generation_token,
-            generation_start_time=time.perf_counter(),
             prefill_tps=_prefill_tps,
             prefix_cache_hit=prefix_cache_hit,
         )
@@ -272,29 +282,21 @@ class ExoBatchGenerator:
                 logger.debug(
                     f"[bench] uid={response.uid} tok#{state.completion_tokens} {text!r} t={delta:.4f}s"
                 )
-            state.generated_text_parts.append(text)
-            state.potential_stop_sequence_text += text
 
             finish_reason: FinishReason | None = cast(
                 FinishReason | None, response.finish_reason
             )
             task_params = state.task_params
-            stop_sequences = _stop_sequences(task_params)
-            max_stop_len = max((len(s) for s in stop_sequences), default=0)
-
-            if stop_sequences:
-                for stop_seq in stop_sequences:
-                    if stop_seq in state.potential_stop_sequence_text:
-                        stop_index = state.potential_stop_sequence_text.find(stop_seq)
-                        text_before_stop = state.potential_stop_sequence_text[
-                            :stop_index
-                        ]
-                        chunk_start = len(state.potential_stop_sequence_text) - len(
-                            text
-                        )
-                        text = text_before_stop[chunk_start:]
-                        finish_reason = "stop"
-                        break
+            text, state.held_text, stop_matched = split_at_stop(
+                state.held_text + text,
+                _stop_sequences(task_params),
+                final=finish_reason is not None,
+            )
+            if stop_matched:
+                if finish_reason is None:
+                    # Its row would go on decoding: it ends at the batch's next step
+                    self._batch.cancel(response.uid)
+                finish_reason = "stop"
 
             is_done = finish_reason is not None
 
@@ -308,7 +310,9 @@ class ExoBatchGenerator:
                     logprob, top_logprobs = extract_top_logprobs(
                         logprobs=response.logprobs,
                         tokenizer=self.tokenizer,
-                        top_logprobs=task_params.top_logprobs or DEFAULT_TOP_LOGPROBS,
+                        top_logprobs=task_params.top_logprobs
+                        if task_params.top_logprobs is not None
+                        else DEFAULT_TOP_LOGPROBS,
                         selected_token=response.token,
                         precomputed_indices=precomputed_indices,
                         precomputed_values=precomputed_values,
@@ -366,13 +370,6 @@ class ExoBatchGenerator:
 
             if is_done:
                 del self._active_tasks[response.uid]
-            elif (
-                max_stop_len > 0
-                and len(state.potential_stop_sequence_text) > max_stop_len
-            ):
-                state.potential_stop_sequence_text = state.potential_stop_sequence_text[
-                    -max_stop_len:
-                ]
 
         return results
 

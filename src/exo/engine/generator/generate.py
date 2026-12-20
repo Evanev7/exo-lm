@@ -1,7 +1,7 @@
 import functools
 import math
 import time
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Sequence
 from typing import cast, get_args
 
 import mlx.core as mx
@@ -92,13 +92,14 @@ def pipeline_parallel_prefill(
 ) -> None:
     """Prefill the KV cache for pipeline parallel with overlapping stages.
 
-    Each rank processes the full prompt through its real cache, offset by leading
-    and trailing dummy iterations.
+    Each rank processes the full prompt through its cache, offset by leading and
+    trailing dummy iterations, which run nothing but the distributed progress callback
+    (so that every rank calls it the same number of times).
 
     Total iterations per rank = N_real_chunks + world_size - 1:
-      - rank r leading dummies  (skip_pipeline_io, throwaway cache)
-      - N_real_chunks real      (pipeline IO active, real cache)
-      - (world_size-1-r) trailing dummies (skip_pipeline_io, throwaway cache)
+      - rank r leading dummies
+      - N_real_chunks real
+      - (world_size-1-r) trailing dummies
 
     e.g.
     Timeline (2 ranks, 3 chunks of 10240 tokens @ step=4096):
@@ -245,8 +246,8 @@ def prefill(
 
     set_pipeline_prefill(model, is_prefill=True)
 
-    # The batch's next decode step may still be running: let it finish before this prefill's
-    # collectives, as for the batch's own prompts (see opt_batch_gen._prompt_after_decode_step)
+    # The decode batch's next step may still be running: let it finish before this prefill's
+    # collectives
     mx.synchronize(generation_stream)
     mx_barrier(group)
     logger.info("Starting prefill")
@@ -365,8 +366,9 @@ def warmup_inference(
         tokens_generated += 1
         progress.tick()
 
+    # The tokens warm-up made in a second (its prefill counted in the time), at most 100
     check_for_cancel_every = min(
-        math.ceil(tokens_generated / min(time.monotonic() - t, 0.001)), 100
+        math.ceil(tokens_generated / max(time.monotonic() - t, 0.001)), 100
     )
 
     mx_barrier(group)
@@ -385,6 +387,30 @@ def warmup_inference(
     )
 
     return check_for_cancel_every
+
+
+def split_at_stop(
+    pending: str, stop_sequences: Sequence[str], final: bool
+) -> tuple[str, str, bool]:
+    """Split the text not yet sent at the request's stop sequences: (the text to send now,
+    the text held back, whether a stop sequence was reached).
+
+    `pending` is the text held back last time followed by the new text; what was sent before
+    it holds no stop sequence, nor the start of one. Text from the earliest stop sequence on is
+    dropped. Without one, the longest end of `pending` that begins a stop sequence is held back
+    until more text settles it, unless generation ends here (`final`)."""
+    starts = [i for s in stop_sequences if s and (i := pending.find(s)) >= 0]
+    if starts:
+        return pending[: min(starts)], "", True
+    held = 0
+    if not final:
+        for s in stop_sequences:
+            for n in range(min(len(s) - 1, len(pending)), held, -1):
+                if pending.endswith(s[:n]):
+                    held = n
+                    break
+    cut = len(pending) - held
+    return pending[:cut], pending[cut:], False
 
 
 def ban_token_ids(token_ids: list[int]) -> Callable[[mx.array, mx.array], mx.array]:
@@ -472,7 +498,7 @@ def mlx_generate(
     # Ensure that generation stats only contains peak memory for this generation
     mx.reset_peak_memory()
     # TODO: Randomise task seed and set in taskparams, instead of hard coding as 42.
-    seed = task.seed or 42
+    seed = task.seed if task.seed is not None else 42
     mx.random.seed(seed)
 
     # Encode prompt once at the top and fix unmatched think tags
@@ -534,7 +560,6 @@ def mlx_generate(
         if task.stop is not None
         else []
     )
-    max_stop_len = max((len(s) for s in stop_sequences), default=0)
 
     # The request's progress counts the tokens the prefix cache already held
     def report_prefill(processed: int, total: int) -> None:
@@ -586,8 +611,8 @@ def mlx_generate(
     last_token = prompt_tokens[-2:]
 
     max_tokens = task.max_output_tokens or MAX_TOKENS
-    accumulated_text = ""
-    generated_text_parts: list[str] = []
+    # Text that may be the start of a stop sequence, not sent until that is settled
+    held_text = ""
     generation_start_time = time.perf_counter()
     usage: Usage | None = None
     logger.info("Starting decode")
@@ -608,27 +633,14 @@ def mlx_generate(
         ),
         start=1,
     ):
-        generated_text_parts.append(out.text)
-        accumulated_text += out.text
-
-        # Check for stop sequences
-        text = out.text
         finish_reason: FinishReason | None = cast(
             FinishReason | None, out.finish_reason
         )
-        stop_matched = False
-
-        if stop_sequences:
-            for stop_seq in stop_sequences:
-                if stop_seq in accumulated_text:
-                    # Trim text to just before the stop sequence
-                    stop_index = accumulated_text.find(stop_seq)
-                    text_before_stop = accumulated_text[:stop_index]
-                    chunk_start = len(accumulated_text) - len(out.text)
-                    text = text_before_stop[chunk_start:]
-                    finish_reason = "stop"
-                    stop_matched = True
-                    break
+        text, held_text, stop_matched = split_at_stop(
+            held_text + out.text, stop_sequences, final=finish_reason is not None
+        )
+        if stop_matched:
+            finish_reason = "stop"
 
         is_done = finish_reason is not None
 
@@ -665,20 +677,23 @@ def mlx_generate(
                 logprob, top_logprobs = extract_top_logprobs(
                     logprobs=out.logprobs,
                     tokenizer=tokenizer,
-                    top_logprobs=task.top_logprobs or DEFAULT_TOP_LOGPROBS,
+                    top_logprobs=task.top_logprobs
+                    if task.top_logprobs is not None
+                    else DEFAULT_TOP_LOGPROBS,
                     selected_token=out.token,
                 )
 
         if is_done:
             # Log generation stats
             generation_elapsed = time.perf_counter() - generation_start_time
-            generated_tokens = len(generated_text_parts)
             generation_tps = (
-                generated_tokens / generation_elapsed if generation_elapsed > 0 else 0.0
+                completion_tokens / generation_elapsed
+                if generation_elapsed > 0
+                else 0.0
             )
             logger.debug(
-                f"Generation complete: prefill {prompt_tokens} tokens @ "
-                f"{prefill_tps:.1f} tok/s, generated {generated_tokens} tokens @ "
+                f"Generation complete: prefill {len(prompt_tokens)} tokens @ "
+                f"{prefill_tps:.1f} tok/s, generated {completion_tokens} tokens @ "
                 f"{generation_tps:.1f} tok/s"
             )
         if on_generation_token is not None:
@@ -697,7 +712,3 @@ def mlx_generate(
         if is_done:
             mx_barrier(group)
             break
-
-        # Limit accumulated_text to what's needed for stop sequence detection
-        if max_stop_len > 0 and len(accumulated_text) > max_stop_len:
-            accumulated_text = accumulated_text[-max_stop_len:]

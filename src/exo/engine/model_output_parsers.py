@@ -277,6 +277,3 @@ def parse_tool_calls(
             yield response.model_copy(
                 update={"text": "".join(tool_call_text_parts), "token": 0}
             )
-
-    if not accumulated_tool_calls:
-        logger.warning("Tool calls should have all been emitted but were not")

@@ -17,8 +17,21 @@ try:
 except ImportError:
     pass  # transformers < 5.0 or bytes_to_unicode not available
 
-from mlx_lm.tokenizer_utils import TokenizerWrapper
+import contextlib
 
+import mlx.core as mx
+from loguru import logger
+from mlx import nn
+from mlx.utils import tree_flatten
+from mlx_lm.generate import generation_stream
+from mlx_lm.tokenizer_utils import TokenizerWrapper
+from mlx_lm.tokenizer_utils import load as load_tokenizer
+from mlx_lm.utils import load_model
+
+from exo.engine.auto_parallel import (
+    pipeline_auto_parallel,
+    tensor_auto_parallel,
+)
 from exo.engine.constants import TRUST_REMOTE_CODE
 from exo.engine.models.registry import (
     ServedModel,
@@ -28,27 +41,9 @@ from exo.engine.models.registry import (
     get_model_classes,
     tokenizer_loader_for,
 )
-from exo.types.common import ModelId
-
-try:
-    from mlx_lm.tokenizer_utils import load_tokenizer
-except ImportError:
-    from mlx_lm.tokenizer_utils import load as load_tokenizer
-import contextlib
-
-import mlx.core as mx
-from loguru import logger
-from mlx import nn
-from mlx.utils import tree_flatten
-from mlx_lm.generate import generation_stream
-from mlx_lm.utils import load_model
-
-from exo.engine.auto_parallel import (
-    pipeline_auto_parallel,
-    tensor_auto_parallel,
-)
 from exo.engine.sharding.pipeline import get_inner_model, get_layers
 from exo.engine.types import Model
+from exo.types.common import ModelId
 from exo.types.model import ModelSpec
 from exo.types.runner_response import ModelLoadingResponse
 from exo.types.text_generation import ChatTemplateValue, TextGenerationTaskParams
@@ -169,7 +164,6 @@ def shard_and_load(
         model = yield from pipeline_auto_parallel(model, group, spec)
         mx.eval(model.parameters())
 
-    # TODO: Do we need this?
     mx.eval(model)
     run_post_load(model, model_path)
 

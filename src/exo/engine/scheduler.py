@@ -334,11 +334,6 @@ class BatchGenerator(Engine):
 
         if self._gen.has_work:
             for uid, response in self._gen.step():
-                if uid not in self._active_tasks:
-                    # A cancelled sequence, finishing (see ExoBatchGenerator.cancel)
-                    logger.debug(f"{uid=} not found in active tasks")
-                    continue
-
                 task, queue, output_generator = self._active_tasks[uid]
                 queue.push(response)
                 # If a generator fails to parse for some reason and returns early, we should not crash
