@@ -14,6 +14,10 @@ downloaded. Without `--uds` it listens on `--host`/`--port` (127.0.0.1:8000). Th
 appears once the model is ready. It speaks OpenAI (`/v1/chat/completions`, `/v1/responses`),
 Claude (`/v1/messages`) and Ollama (`/ollama/api/...`).
 
+With `EXO_LM_API_KEY` set, the API answers only requests that carry it, as
+`Authorization: Bearer KEY` or `x-api-key: KEY`; `/health` and the progress listener below stay
+open. Without it there is no authentication: whoever can reach the socket can use the model.
+
 Across machines, run the same command on each with its own `--rank`, rank 0 first. Only rank 0
 serves the API.
 

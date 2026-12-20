@@ -122,8 +122,12 @@ class ClaudeMessagesRequest(BaseModel):
 class ClaudeUsage(BaseModel, frozen=True):
     """Token usage in Claude Messages API response."""
 
+    # The prompt's tokens that the prefix cache didn't hold; with cache_read_input_tokens, all
+    # of the prompt
     input_tokens: int
     output_tokens: int
+    cache_creation_input_tokens: int = 0
+    cache_read_input_tokens: int = 0
 
 
 class ClaudeMessagesResponse(BaseModel, frozen=True):
@@ -204,10 +208,9 @@ class ClaudeContentBlockStopEvent(BaseModel, frozen=True):
     index: int
 
 
-class ClaudeMessageDeltaUsage(BaseModel, frozen=True):
-    """Usage in message_delta event."""
-
-    output_tokens: int
+class ClaudeMessageDeltaUsage(ClaudeUsage, frozen=True):
+    """Usage in message_delta event: the whole message's, as the prompt's tokens are counted
+    only once message_start has been sent."""
 
 
 class ClaudeMessageDelta(BaseModel, frozen=True):

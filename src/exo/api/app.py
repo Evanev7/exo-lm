@@ -2,6 +2,7 @@
 and Ollama, each an adapter (exo.api.adapters) over the same stream of chunks from the model.
 """
 
+import secrets
 import time
 from collections.abc import AsyncGenerator
 from http import HTTPStatus
@@ -11,6 +12,8 @@ from uuid import uuid4
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
+from starlette.datastructures import Headers
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from exo.api.adapters.chat_completions import (
     chat_request_to_text_generation,
@@ -80,15 +83,69 @@ _STREAM_HEADERS = {
 }
 
 
+# What answers without the key: whether the model is up says nothing of what it is or does
+_OPEN_PATHS = frozenset({"/health"})
+
+
+class RequireApiKey:
+    """Refuses a request that doesn't carry the key, as `Authorization: Bearer KEY` (OpenAI's
+    clients) or `x-api-key: KEY` (Claude's). A CORS preflight carries neither, and passes."""
+
+    def __init__(self, app: ASGIApp, api_key: str) -> None:
+        self.app = app
+        self.expected = (f"Bearer {api_key}".encode(), api_key.encode())
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if (
+            scope["type"] != "http"
+            or scope["method"] == "OPTIONS"
+            or scope["path"] in _OPEN_PATHS
+        ):
+            await self.app(scope, receive, send)
+            return
+        headers = Headers(scope=scope)
+        given = (
+            headers.get("authorization", "").encode(),
+            headers.get("x-api-key", "").encode(),
+        )
+        # Both are compared, whichever was sent, in the time it takes to compare either
+        matches = [
+            secrets.compare_digest(one, expected)
+            for one, expected in zip(given, self.expected, strict=True)
+        ]
+        if any(matches):
+            await self.app(scope, receive, send)
+            return
+        status = HTTPStatus.UNAUTHORIZED
+        error = ErrorResponse(
+            error=ErrorInfo(
+                message="This server needs its API key: Authorization: Bearer KEY, or x-api-key: KEY",
+                type=status.phrase,
+                code=status,
+            )
+        )
+        response = JSONResponse(
+            error.model_dump(),
+            status_code=status,
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+        await response(scope, receive, send)
+
+
 def create_app(
     streams: Streams,
     spec: ModelSpec,
     served_names: list[str],
     *,
     context_length: int,
+    api_key: str | None = None,
 ) -> FastAPI:
-    """The API for the model `spec`, which requests name by any of `served_names`."""
+    """The API for the model `spec`, which requests name by any of `served_names`, and which
+    answers only requests that carry `api_key`, if there is one."""
     app = FastAPI(title="exo")
+    # Added before CORS, so inside it: a refusal has the CORS headers a browser needs to read it
+    if api_key is not None:
+        app.add_middleware(RequireApiKey, api_key=api_key)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=["*"],
@@ -190,6 +247,11 @@ def create_app(
 
     # --- OpenAI -------------------------------------------------------------------------------
 
+    def include_usage(payload: ChatCompletionRequest) -> bool:
+        return (
+            payload.stream_options is not None and payload.stream_options.include_usage
+        )
+
     @app.post("/v1/chat/completions", response_model=None)
     async def chat_completions(
         payload: ChatCompletionRequest,
@@ -197,8 +259,17 @@ def create_app(
         stream = start(await chat_request_to_text_generation(payload))
         chunks = streams.chunks(stream)
         if payload.stream:
-            return sse(generate_chat_stream(stream.command_id, chunks))
-        return collected(collect_chat_response(stream.command_id, chunks))
+            return sse(
+                generate_chat_stream(
+                    stream.command_id,
+                    payload.model,
+                    chunks,
+                    include_usage=include_usage(payload),
+                )
+            )
+        return collected(
+            collect_chat_response(stream.command_id, payload.model, chunks)
+        )
 
     @app.post("/bench/chat/completions", response_model=None)
     async def bench_chat_completions(
@@ -217,11 +288,18 @@ def create_app(
             )
         )
         if payload.stream:
-            return sse(generate_chat_stream(stream.command_id, streams.chunks(stream)))
-        return await collect_bench_response(stream)
+            return sse(
+                generate_chat_stream(
+                    stream.command_id,
+                    payload.model,
+                    streams.chunks(stream),
+                    include_usage=include_usage(payload),
+                )
+            )
+        return await collect_bench_response(stream, payload.model)
 
     async def collect_bench_response(
-        stream: TokenStream,
+        stream: TokenStream, model: str
     ) -> BenchChatCompletionResponse:
         text_parts: list[str] = []
         tool_calls: list[ToolCall] = []
@@ -250,7 +328,7 @@ def create_app(
         return BenchChatCompletionResponse(
             id=stream.command_id,
             created=int(time.time()),
-            model=stream.model,
+            model=model,
             choices=[
                 ChatCompletionChoice(
                     index=0,

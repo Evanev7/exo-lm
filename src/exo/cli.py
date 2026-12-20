@@ -100,7 +100,7 @@ def parse_args(argv: list[str]) -> Args:
         "--served-model-name",
         nargs="+",
         metavar="NAME",
-        help="the name(s) requests give for the model (default: its id)",
+        help="the name(s) requests give for the model (default: MODEL as given here and, for a directory, its id: org/name in the Hugging Face cache, the directory's name otherwise)",
     )
 
     listen = parser.add_argument_group(

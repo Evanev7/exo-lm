@@ -85,7 +85,11 @@ def run(
 ) -> NoReturn:
     """Load the model `spec` describes and serve it until the process ends."""
     world_size = spec.world_size
-    served_names = args.served_model_name or [str(spec.model_id)]
+    # The model as the command line named it, which is what whoever started this will ask for,
+    # and its id where that differs (a directory's)
+    served_names = args.served_model_name or list(
+        dict.fromkeys([args.model, str(spec.model_id)])
+    )
 
     # Ctrl-C ends the process even while the model's thread is inside MLX
     signal.signal(signal.SIGINT, signal.SIG_DFL)
@@ -202,6 +206,8 @@ def run(
                 spec,
                 served_names,
                 context_length=engine.context_length,
+                # Not a flag: a command line is there for every user of the machine to read
+                api_key=os.environ.get("EXO_LM_API_KEY") or None,
             )
             serve_api(app, args, streams)
         progress.stage(READY)

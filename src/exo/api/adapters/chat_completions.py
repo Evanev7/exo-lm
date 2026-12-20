@@ -176,9 +176,10 @@ async def chat_request_to_text_generation(
 
 
 def chunk_to_response(
-    chunk: TokenChunk, command_id: CommandId
+    chunk: TokenChunk, command_id: CommandId, model: str
 ) -> ChatCompletionResponse:
-    """Convert a TokenChunk to a streaming ChatCompletionResponse."""
+    """Convert a TokenChunk to a streaming ChatCompletionResponse, of the model as the
+    request named it."""
     # Build logprobs if available
     logprobs: Logprobs | None = None
     if chunk.logprob is not None:
@@ -200,7 +201,7 @@ def chunk_to_response(
     return ChatCompletionResponse(
         id=command_id,
         created=int(time.time()),
-        model=chunk.model,
+        model=model,
         choices=[
             StreamingChoiceResponse(
                 index=0,
@@ -212,13 +213,29 @@ def chunk_to_response(
     )
 
 
+def _usage_only(command_id: CommandId, model: str, usage: Usage | None) -> str | None:
+    """The chunk a stream asked to `include_usage` ends with: no choices, only the usage"""
+    if usage is None:
+        return None
+    response = ChatCompletionResponse(
+        id=command_id, created=int(time.time()), model=model, choices=[], usage=usage
+    )
+    return f"data: {response.model_dump_json(exclude_none=True)}\n\n"
+
+
 async def generate_chat_stream(
     command_id: CommandId,
+    model: str,
     chunk_stream: AsyncGenerator[
         PrefillProgressChunk | ErrorChunk | ToolCallChunk | TokenChunk
     ],
+    *,
+    include_usage: bool = False,
 ) -> AsyncGenerator[str]:
-    """Generate Chat Completions API streaming events from chunks."""
+    """Generate Chat Completions API streaming events from chunks, for the model as the
+    request named it. The usage is on the chunk
+    with the finish_reason either way; with `include_usage` it is also, as OpenAI has it, on a
+    last chunk of its own."""
     last_usage: Usage | None = None
 
     async for chunk in chunk_stream:
@@ -260,7 +277,7 @@ async def generate_chat_stream(
                 tool_response = ChatCompletionResponse(
                     id=command_id,
                     created=int(time.time()),
-                    model=chunk.model,
+                    model=model,
                     choices=[
                         StreamingChoiceResponse(
                             index=0,
@@ -274,6 +291,10 @@ async def generate_chat_stream(
                     usage=last_usage,
                 )
                 yield f"data: {tool_response.model_dump_json(exclude_none=True)}\n\n"
+                if include_usage and (
+                    usage_only := _usage_only(command_id, model, last_usage)
+                ):
+                    yield usage_only
                 if chunk.stats is not None:
                     yield f": generation_stats {chunk.stats.model_dump_json()}\n\n"
                 yield "data: [DONE]\n\n"
@@ -282,7 +303,7 @@ async def generate_chat_stream(
             case TokenChunk():
                 last_usage = chunk.usage or last_usage
 
-                chunk_response = chunk_to_response(chunk, command_id)
+                chunk_response = chunk_to_response(chunk, command_id, model)
                 if chunk.finish_reason is not None:
                     chunk_response = chunk_response.model_copy(
                         update={"usage": last_usage}
@@ -290,6 +311,10 @@ async def generate_chat_stream(
                 yield f"data: {chunk_response.model_dump_json(exclude_none=True)}\n\n"
 
                 if chunk.finish_reason is not None:
+                    if include_usage and (
+                        usage_only := _usage_only(command_id, model, last_usage)
+                    ):
+                        yield usage_only
                     if chunk.stats is not None:
                         yield f": generation_stats {chunk.stats.model_dump_json()}\n\n"
                     yield "data: [DONE]\n\n"
@@ -298,6 +323,7 @@ async def generate_chat_stream(
 
 async def collect_chat_response(
     command_id: CommandId,
+    model: str,
     chunk_stream: AsyncGenerator[
         ErrorChunk | ToolCallChunk | TokenChunk | PrefillProgressChunk
     ],
@@ -309,7 +335,6 @@ async def collect_chat_response(
     thinking_parts: list[str] = []
     tool_calls: list[ToolCall] = []
     logprobs_content: list[LogprobsContentItem] = []
-    model: str | None = None
     finish_reason: FinishReason | None = None
     error: ErrorChunk | None = None
     last_usage: Usage | None = None
@@ -324,8 +349,6 @@ async def collect_chat_response(
                 break
 
             case TokenChunk():
-                if model is None:
-                    model = chunk.model
                 last_usage = chunk.usage or last_usage
                 if chunk.is_thinking:
                     thinking_parts.append(chunk.text)
@@ -343,8 +366,6 @@ async def collect_chat_response(
                     finish_reason = chunk.finish_reason
 
             case ToolCallChunk():
-                if model is None:
-                    model = chunk.model
                 last_usage = chunk.usage or last_usage
                 tool_calls.extend(
                     ToolCall(
@@ -361,7 +382,6 @@ async def collect_chat_response(
 
     combined_text = "".join(text_parts)
     combined_thinking = "".join(thinking_parts) if thinking_parts else None
-    assert model is not None
 
     yield ChatCompletionResponse(
         id=command_id,

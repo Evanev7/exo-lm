@@ -262,6 +262,19 @@ async def claude_request_to_text_generation(
     )
 
 
+def _usage_counts(usage: Usage | None, *, output_tokens: int) -> dict[str, int]:
+    """Claude's counts of a generation's usage, which keep the prompt's tokens read from the
+    prefix cache apart from the rest of it. `output_tokens` stands in where there is no usage."""
+    if usage is None:
+        return {"input_tokens": 0, "output_tokens": output_tokens}
+    cached = usage.prompt_tokens_details.cached_tokens
+    return {
+        "input_tokens": usage.prompt_tokens - cached,
+        "output_tokens": usage.completion_tokens,
+        "cache_read_input_tokens": cached,
+    }
+
+
 async def collect_claude_response(
     command_id: CommandId,
     model: str,
@@ -327,19 +340,12 @@ async def collect_claude_response(
     if not content:
         content.append(ClaudeTextBlock(text=""))
 
-    # Use actual usage data if available
-    input_tokens = last_usage.prompt_tokens if last_usage else 0
-    output_tokens = last_usage.completion_tokens if last_usage else 0
-
     yield ClaudeMessagesResponse(
         id=f"msg_{command_id}",
         model=model,
         content=content,
         stop_reason=stop_reason,
-        usage=ClaudeUsage(
-            input_tokens=input_tokens,
-            output_tokens=output_tokens,
-        ),
+        usage=ClaudeUsage(**_usage_counts(last_usage, output_tokens=0)),
     ).model_dump_json()
     return
 
@@ -358,11 +364,13 @@ async def generate_claude_stream(
         model=model,
         content=[],
         stop_reason=None,
+        # The prompt isn't counted yet: message_delta has the usage
         usage=ClaudeUsage(input_tokens=0, output_tokens=0),
     )
     start_event = ClaudeMessageStartEvent(message=initial_message)
     yield f"event: message_start\ndata: {start_event.model_dump_json()}\n\n"
 
+    # Counted a chunk at a time, for a stream that ends without the model's own count
     output_tokens = 0
     stop_reason: ClaudeStopReason | None = None
     last_usage: Usage | None = None
@@ -470,10 +478,6 @@ async def generate_claude_stream(
         if chunk.finish_reason is not None:
             stop_reason = finish_reason_to_claude_stop_reason(chunk.finish_reason)
 
-    # Use actual token count from usage if available
-    if last_usage is not None:
-        output_tokens = last_usage.completion_tokens
-
     # Close any open blocks
     if thinking_block_started and text_block_index == -1:
         block_stop = ClaudeContentBlockStopEvent(index=thinking_block_index)
@@ -494,7 +498,9 @@ async def generate_claude_stream(
     # message_delta
     message_delta = ClaudeMessageDeltaEvent(
         delta=ClaudeMessageDelta(stop_reason=stop_reason),
-        usage=ClaudeMessageDeltaUsage(output_tokens=output_tokens),
+        usage=ClaudeMessageDeltaUsage(
+            **_usage_counts(last_usage, output_tokens=output_tokens)
+        ),
     )
     yield f"event: message_delta\ndata: {message_delta.model_dump_json()}\n\n"
 
