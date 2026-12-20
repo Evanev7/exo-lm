@@ -8,7 +8,7 @@ from mlx import nn
 from mlx_lm.kernels import pre_norm
 from mlx_lm.models.muse_spark import Model, TransformerBlock, shard_experts_inplace
 
-from exo.engine.sharding.blocks import CustomMlxLayer, LayerCallable
+from exo.engine.sharding.blocks import CustomMlxLayer
 from exo.engine.sharding.pipeline import (
     PipelineFirstLayer,
     PipelineLastLayer,
@@ -107,7 +107,7 @@ def pipeline_parallel(
     rank, size = model_shard_meta.device_rank, model_shard_meta.world_size
     text_model = model.model.language_model
     layers = cast(
-        list[LayerCallable],
+        list[nn.Module],
         text_model.layers[model_shard_meta.start_layer : model_shard_meta.end_layer],
     )
     for i, layer in enumerate(layers):

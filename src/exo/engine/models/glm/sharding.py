@@ -14,11 +14,7 @@ from exo.engine.models.glm.glm5_next import (
 )
 from exo.engine.models.glm.glm5_next import Model as Glm5NextModel
 from exo.engine.models.glm.glm5_next import MoE as Glm5NextMoE
-from exo.engine.sharding.blocks import (
-    CustomMlxLayer,
-    LayerCallable,
-    ShardedMoE,
-)
+from exo.engine.sharding.blocks import CustomMlxLayer, ShardedMoE, replace_layer
 from exo.engine.sharding.pipeline import (
     PipelineFirstLayer,
     PipelineLastLayer,
@@ -79,8 +75,8 @@ class GLM4MoeLiteShardingStrategy(TensorParallelShardingStrategy):
                 self.all_to_sharded_linear_in_place(layer.mlp.switch_mlp.gate_proj)
                 self.sharded_to_all_linear_in_place(layer.mlp.switch_mlp.down_proj)
                 self.all_to_sharded_linear_in_place(layer.mlp.switch_mlp.up_proj)
-                layer.mlp = ShardedMoE(layer.mlp)  # pyright: ignore[reportArgumentType, reportAttributeAccessIssue]
-                layer.mlp.sharding_group = self.group  # pyright: ignore[reportAttributeAccessIssue]
+                sharded = replace_layer(layer, "mlp", ShardedMoE(layer.mlp))
+                sharded.sharding_group = self.group
             mx.eval(layer)
             mx.clear_cache()
 
@@ -120,8 +116,8 @@ class Glm4MoeShardingStrategy(TensorParallelShardingStrategy):
                     self.all_to_sharded_linear_in_place(
                         layer.mlp.shared_experts.up_proj
                     )
-                layer.mlp = ShardedMoE(layer.mlp)  # pyright: ignore[reportAttributeAccessIssue, reportArgumentType]
-                layer.mlp.sharding_group = self.group
+                sharded = replace_layer(layer, "mlp", ShardedMoE(layer.mlp))
+                sharded.sharding_group = self.group
 
             else:
                 layer.mlp.gate_proj = self.all_to_sharded_linear(layer.mlp.gate_proj)
@@ -138,7 +134,7 @@ class Glm4MoeShardingStrategy(TensorParallelShardingStrategy):
 def forward_shared_topk(
     model: nn.Module,
     inner_model_instance: nn.Module,
-    layers: list[LayerCallable],
+    layers: list[nn.Module],
     start_layer: int,
     end_layer: int,
 ) -> None:
@@ -216,9 +212,8 @@ class Glm5NextShardingStrategy(TensorParallelShardingStrategy):
                 self.all_to_sharded_linear_in_place(mlp.shared_experts.gate_proj)
                 self.all_to_sharded_linear_in_place(mlp.shared_experts.up_proj)
                 self.sharded_to_all_linear_in_place(mlp.shared_experts.down_proj)
-                sharded = ShardedMoE(cast(LayerCallable, cast(object, mlp)))
+                sharded = replace_layer(layer, "mlp", ShardedMoE(mlp))
                 sharded.sharding_group = self.group
-                layer.mlp = cast(Glm5NextMoE, cast(object, sharded))
             else:
                 mlp.gate_proj = self.all_to_sharded_linear(mlp.gate_proj)
                 mlp.up_proj = self.all_to_sharded_linear(mlp.up_proj)

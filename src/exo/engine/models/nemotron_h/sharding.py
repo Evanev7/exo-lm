@@ -11,7 +11,7 @@ from mlx_lm.models.nemotron_h import (
 )
 from mlx_lm.models.nemotron_h import NemotronHModel as NemotronHInnerModel
 
-from exo.engine.sharding.blocks import LayerCallable, ShardedMoE
+from exo.engine.sharding.blocks import ShardedMoE, replace_layer
 from exo.engine.sharding.pipeline import patch_hybrid_cache
 from exo.engine.sharding.tensor import TensorParallelShardingStrategy
 from exo.types.runner_response import ModelLoadingResponse
@@ -54,9 +54,8 @@ class NemotronHShardingStrategy(TensorParallelShardingStrategy):
                         rank,
                         self.N,
                     )
-                mixer = ShardedMoE(mixer)  # pyright: ignore[reportArgumentType]
-                mixer.sharding_group = self.group
-                layer.mixer = mixer  # pyright: ignore[reportAttributeAccessIssue]
+                sharded = replace_layer(layer, "mixer", ShardedMoE(mixer))
+                sharded.sharding_group = self.group
 
             mx.eval(layer)
             mx.clear_cache()
@@ -230,7 +229,7 @@ def shard_hidden_dimension(
 def fix_pipeline_shard(
     model: nn.Module,
     inner_model_instance: nn.Module,
-    layers: list[LayerCallable],
+    layers: list[nn.Module],
     start_layer: int,
     end_layer: int,
 ) -> None:

@@ -7,7 +7,7 @@ from mlx.nn.layers.distributed import sum_gradients
 
 from exo.engine.models.deepseek_v4.model import DeepseekV4MoE, V4Attention
 from exo.engine.models.deepseek_v4.model import Model as DeepseekV4Model
-from exo.engine.sharding.blocks import CustomMlxLayer, LayerCallable
+from exo.engine.sharding.blocks import CustomMlxLayer, replace_layer
 from exo.engine.sharding.tensor import TensorParallelShardingStrategy
 from exo.types.runner_response import ModelLoadingResponse
 
@@ -16,7 +16,7 @@ class ShardedMoEV4(CustomMlxLayer):
     """Same as ShardedMoE but for DeepseekV4MoE which takes (x, input_ids)."""
 
     def __init__(self, layer: DeepseekV4MoE):
-        super().__init__(cast(LayerCallable, cast(object, layer)))
+        super().__init__(cast(nn.Module, cast(object, layer)))
         self._v4_inner = layer
         self.sharding_group: mx.distributed.Group | None = None
 
@@ -173,9 +173,8 @@ class DeepseekV4ShardingStrategy(TensorParallelShardingStrategy):
             self.all_to_sharded_linear_in_place(ffn.switch_mlp.gate_proj)
             self.sharded_to_all_linear_in_place(ffn.switch_mlp.down_proj)
             self.all_to_sharded_linear_in_place(ffn.switch_mlp.up_proj)
-            wrapped = ShardedMoEV4(ffn)
+            wrapped = replace_layer(layer, "ffn", ShardedMoEV4(ffn))
             wrapped.sharding_group = self.group
-            layer.ffn = wrapped  # pyright: ignore[reportAttributeAccessIssue]
 
             mx.eval(layer)
             mx.clear_cache()

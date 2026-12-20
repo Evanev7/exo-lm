@@ -10,11 +10,7 @@ from mlx_lm.models.minimax import MiniMaxAttention
 from mlx_lm.models.minimax import Model as MiniMaxModel
 from mlx_lm.models.minimax_m3_vl import Model as MiniMaxM3Model
 
-from exo.engine.sharding.blocks import (
-    CustomMlxLayer,
-    LayerCallable,
-    ShardedMoE,
-)
+from exo.engine.sharding.blocks import CustomMlxLayer, ShardedMoE, replace_layer
 from exo.engine.sharding.tensor import TensorParallelShardingStrategy
 from exo.types.runner_response import ModelLoadingResponse
 
@@ -23,7 +19,7 @@ if TYPE_CHECKING:
 
 
 class WrappedMiniMaxAttention(CustomMlxLayer):
-    def __init__(self, layer: LayerCallable, group: mx.distributed.Group):
+    def __init__(self, layer: nn.Module, group: mx.distributed.Group):
         super().__init__(layer)
         self.group = group
 
@@ -118,7 +114,9 @@ class MiniMaxShardingStrategy(TensorParallelShardingStrategy):
             layer.self_attn.num_attention_heads //= self.N
             layer.self_attn.num_key_value_heads //= self.N
 
-            layer.self_attn = WrappedMiniMaxAttention(layer.self_attn, self.group)  # pyright: ignore[reportAttributeAccessIssue,reportArgumentType]
+            replace_layer(
+                layer, "self_attn", WrappedMiniMaxAttention(layer.self_attn, self.group)
+            )
 
             # Shard the MoE.
             self.all_to_sharded_linear_in_place(
@@ -130,8 +128,10 @@ class MiniMaxShardingStrategy(TensorParallelShardingStrategy):
             self.all_to_sharded_linear_in_place(
                 layer.block_sparse_moe.switch_mlp.up_proj
             )
-            layer.block_sparse_moe = ShardedMoE(layer.block_sparse_moe)  # pyright: ignore[reportArgumentType, reportAttributeAccessIssue]
-            layer.block_sparse_moe.sharding_group = self.group
+            sharded = replace_layer(
+                layer, "block_sparse_moe", ShardedMoE(layer.block_sparse_moe)
+            )
+            sharded.sharding_group = self.group
             mx.eval(layer)
             mx.clear_cache()
 

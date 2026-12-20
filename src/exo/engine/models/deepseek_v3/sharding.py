@@ -7,7 +7,7 @@ from mlx_lm.models.deepseek_v3 import DeepseekV3MLP
 from mlx_lm.models.deepseek_v3 import Model as DeepseekV3Model
 from mlx_lm.models.deepseek_v32 import DeepseekV32MLP
 
-from exo.engine.sharding.blocks import ShardedMoE
+from exo.engine.sharding.blocks import ShardedMoE, replace_layer
 from exo.engine.sharding.tensor import TensorParallelShardingStrategy
 from exo.types.runner_response import ModelLoadingResponse
 
@@ -68,8 +68,8 @@ class DeepSeekShardingStrategy(TensorParallelShardingStrategy):
                 self.all_to_sharded_linear_in_place(layer.mlp.switch_mlp.gate_proj)
                 self.sharded_to_all_linear_in_place(layer.mlp.switch_mlp.down_proj)
                 self.all_to_sharded_linear_in_place(layer.mlp.switch_mlp.up_proj)
-                layer.mlp = ShardedMoE(layer.mlp)  # pyright: ignore[reportArgumentType, reportAttributeAccessIssue]
-                layer.mlp.sharding_group = self.group
+                sharded = replace_layer(layer, "mlp", ShardedMoE(layer.mlp))
+                sharded.sharding_group = self.group
 
             mx.eval(layer)
 

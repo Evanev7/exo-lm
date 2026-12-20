@@ -107,6 +107,9 @@ files = ["src"]
 python_version = "3.13"
 mypy_path = ".typings"
 
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
 [tool.basedpyright]
 include = ["src"]
 typeCheckingMode = "strict"

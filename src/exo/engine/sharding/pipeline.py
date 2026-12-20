@@ -6,7 +6,7 @@ import mlx.core as mx
 from mlx import nn
 from mlx_lm.models.cache import ArraysCache, KVCache
 
-from exo.engine.sharding.blocks import CustomMlxLayer, LayerCallable
+from exo.engine.sharding.blocks import CustomMlxLayer
 from exo.types.model import ModelSpec
 from exo.types.runner_response import ModelLoadingResponse
 
@@ -44,7 +44,7 @@ def _indexed_keys(x: mx.array, cache: object) -> int:
 class PipelineFirstLayer(CustomMlxLayer):
     def __init__(
         self,
-        original_layer: LayerCallable,
+        original_layer: nn.Module,
         r: int,
         group: mx.distributed.Group,
     ):
@@ -82,7 +82,7 @@ class PipelineFirstLayer(CustomMlxLayer):
 class PipelineLastLayer(CustomMlxLayer):
     def __init__(
         self,
-        original_layer: LayerCallable,
+        original_layer: nn.Module,
         r: int,
         s: int,
         group: mx.distributed.Group,
@@ -209,13 +209,13 @@ def get_inner_model(model: nn.Module) -> nn.Module:
     )
 
 
-def get_layers(inner_model_instance: nn.Module) -> list[LayerCallable]:
+def get_layers(inner_model_instance: nn.Module) -> list[nn.Module]:
     # Handle both model.layers and model.h cases
-    layers: list[LayerCallable]
+    layers: list[nn.Module]
     if hasattr(inner_model_instance, "layers"):
-        layers = cast(list[LayerCallable], inner_model_instance.layers)
+        layers = cast(list[nn.Module], inner_model_instance.layers)
     elif hasattr(inner_model_instance, "h"):
-        layers = cast(list[LayerCallable], inner_model_instance.h)
+        layers = cast(list[nn.Module], inner_model_instance.h)
     else:
         raise ValueError("Model must have either a 'layers' or 'h' attribute")
 
@@ -230,7 +230,7 @@ class PipelineShardFixup(Protocol):
         self,
         model: nn.Module,
         inner_model_instance: nn.Module,
-        layers: list[LayerCallable],
+        layers: list[nn.Module],
         start_layer: int,
         end_layer: int,
     ) -> None: ...

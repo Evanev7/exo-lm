@@ -30,7 +30,7 @@ from exo.engine.models.qwen3.qwen4_exp import (
 from exo.engine.models.qwen3.qwen4_exp import (
     SparseMoeBlock as Qwen4ExpSparseMoeBlock,
 )
-from exo.engine.sharding.blocks import LayerCallable, ShardedMoE
+from exo.engine.sharding.blocks import ShardedMoE, replace_layer
 from exo.engine.sharding.pipeline import patch_hybrid_cache
 from exo.engine.sharding.tensor import TensorParallelShardingStrategy
 from exo.types.runner_response import ModelLoadingResponse
@@ -123,8 +123,8 @@ class QwenShardingStrategy(TensorParallelShardingStrategy):
                         layer.mlp.shared_expert.down_proj
                     )
                     self.all_to_sharded_linear_in_place(layer.mlp.shared_expert.up_proj)
-                layer.mlp = ShardedMoE(layer.mlp)  # pyright: ignore[reportAttributeAccessIssue, reportArgumentType]
-                layer.mlp.sharding_group = self.group
+                sharded = replace_layer(layer, "mlp", ShardedMoE(layer.mlp))
+                sharded.sharding_group = self.group
 
             # Shard the MLP
             else:
@@ -207,7 +207,7 @@ def shard_gated_delta_net_heads(
 def fix_pipeline_shard(
     model: nn.Module,
     inner_model_instance: nn.Module,
-    layers: list[LayerCallable],
+    layers: list[nn.Module],
     start_layer: int,
     end_layer: int,
 ) -> None:
@@ -268,9 +268,8 @@ class Qwen4ExpShardingStrategy(TensorParallelShardingStrategy):
             self.all_to_sharded_linear_in_place(moe.shared_expert.gate_proj)
             self.sharded_to_all_linear_in_place(moe.shared_expert.down_proj)
             self.all_to_sharded_linear_in_place(moe.shared_expert.up_proj)
-            sharded_moe = ShardedMoE(moe)  # pyright: ignore[reportArgumentType]
+            sharded_moe = replace_layer(layer, "mlp", ShardedMoE(moe))
             sharded_moe.sharding_group = self.group
-            layer.mlp = sharded_moe
 
             mx.eval(layer)
             mx.clear_cache()
@@ -281,7 +280,7 @@ class Qwen4ExpShardingStrategy(TensorParallelShardingStrategy):
 def fix_qwen4_exp_pipeline_shard(
     model: nn.Module,
     inner_model_instance: nn.Module,
-    layers: list[LayerCallable],
+    layers: list[nn.Module],
     start_layer: int,
     end_layer: int,
 ) -> None:

@@ -7,7 +7,6 @@ from mlx_lm.models.step3p5 import Model as Step35Model
 from mlx_lm.models.step3p5 import Step3p5MLP as Step35MLP
 from mlx_lm.models.step3p5 import Step3p5Model as Step35InnerModel
 
-from exo.engine.sharding.blocks import LayerCallable
 from exo.engine.sharding.tensor import TensorParallelShardingStrategy
 from exo.types.runner_response import ModelLoadingResponse
 
@@ -58,7 +57,7 @@ class Step35ShardingStrategy(TensorParallelShardingStrategy):
 def fix_pipeline_shard(
     model: nn.Module,
     inner_model_instance: nn.Module,
-    layers: list[LayerCallable],
+    layers: list[nn.Module],
     start_layer: int,
     end_layer: int,
 ) -> None:

@@ -6,7 +6,7 @@ from mlx import nn
 from mlx_lm.models.flint import MLP, FlintModel
 from mlx_lm.models.flint import Model as FlintCausalModel
 
-from exo.engine.sharding.blocks import LayerCallable, ShardedMoE
+from exo.engine.sharding.blocks import ShardedMoE, replace_layer
 from exo.engine.sharding.tensor import TensorParallelShardingStrategy
 from exo.types.runner_response import ModelLoadingResponse
 
@@ -48,8 +48,8 @@ class FlintShardingStrategy(TensorParallelShardingStrategy):
                     self.all_to_sharded_linear_in_place(experts.gate_proj)
                     self.sharded_to_all_linear_in_place(experts.down_proj)
                     self.all_to_sharded_linear_in_place(experts.up_proj)
-                layer.mlp = ShardedMoE(layer.mlp)  # pyright: ignore[reportAttributeAccessIssue, reportArgumentType]
-                layer.mlp.sharding_group = self.group
+                sharded = replace_layer(layer, "mlp", ShardedMoE(layer.mlp))
+                sharded.sharding_group = self.group
 
             mx.eval(layer)
             mx.clear_cache()
@@ -61,7 +61,7 @@ class FlintShardingStrategy(TensorParallelShardingStrategy):
 def fix_pipeline_shard(
     model: nn.Module,
     inner_model_instance: nn.Module,
-    layers: list[LayerCallable],
+    layers: list[nn.Module],
     start_layer: int,
     end_layer: int,
 ) -> None:

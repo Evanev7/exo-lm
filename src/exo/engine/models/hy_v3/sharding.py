@@ -5,7 +5,7 @@ import mlx.core as mx
 from mlx import nn
 
 from exo.engine.models.hy_v3.model import MLP, Model, MoE
-from exo.engine.sharding.blocks import ShardedMoE
+from exo.engine.sharding.blocks import ShardedMoE, replace_layer
 from exo.engine.sharding.tensor import TensorParallelShardingStrategy
 from exo.types.runner_response import ModelLoadingResponse
 
@@ -42,9 +42,8 @@ class HyV3ShardingStrategy(TensorParallelShardingStrategy):
                 self.sharded_to_all_linear_in_place(mlp.shared_mlp.down_proj)
                 # The routed and shared partial sums are added before ShardedMoE's
                 # all-reduce: one all-reduce per MoE layer.
-                sharded = ShardedMoE(mlp)  # pyright: ignore[reportArgumentType]
+                sharded = replace_layer(layer, "mlp", ShardedMoE(mlp))
                 sharded.sharding_group = self.group
-                layer.mlp = sharded  # pyright: ignore[reportAttributeAccessIssue]
             else:
                 assert isinstance(mlp, MLP)
                 mlp.gate_proj = self.all_to_sharded_linear(mlp.gate_proj)

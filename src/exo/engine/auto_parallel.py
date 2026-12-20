@@ -11,7 +11,6 @@ from mlx.nn.layers.distributed import (
 
 from exo.engine.models.family import Architecture
 from exo.engine.models.registry import architecture_for_model
-from exo.engine.sharding.blocks import LayerCallable
 from exo.engine.sharding.pipeline import (
     PipelineFirstLayer,
     PipelineLastLayer,
@@ -144,7 +143,7 @@ def tensor_auto_parallel(
 
 
 def _set_layers(
-    model: nn.Module, layers: list[LayerCallable], architecture: Architecture | None
+    model: nn.Module, layers: list[nn.Module], architecture: Architecture | None
 ) -> None:
     inner_model_instance = get_inner_model(model)
     layer_count = None if architecture is None else architecture.pipeline_layer_count

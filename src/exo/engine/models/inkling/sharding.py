@@ -10,7 +10,7 @@ from exo.engine.models.inkling.model import (
     MoE,
     ShortConvolution,
 )
-from exo.engine.sharding.blocks import ShardedMoE
+from exo.engine.sharding.blocks import ShardedMoE, replace_layer
 from exo.engine.sharding.tensor import TensorParallelShardingStrategy
 from exo.types.runner_response import ModelLoadingResponse
 
@@ -60,9 +60,8 @@ class InklingShardingStrategy(TensorParallelShardingStrategy):
                     self.all_to_sharded_linear_in_place(experts.gate_proj)
                     self.all_to_sharded_linear_in_place(experts.up_proj)
                     self.sharded_to_all_linear_in_place(experts.down_proj)
-                sharded = ShardedMoE(moe)  # pyright: ignore[reportArgumentType]
+                sharded = replace_layer(layer, "mlp", ShardedMoE(moe))
                 sharded.sharding_group = self.group
-                layer.mlp = sharded  # pyright: ignore[reportAttributeAccessIssue]
 
             mx.eval(layer)
             mx.clear_cache()

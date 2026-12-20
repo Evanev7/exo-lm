@@ -6,13 +6,13 @@ from mlx import nn
 from mlx.nn.layers.distributed import sum_gradients
 from mlx_lm.models.gemma4 import Model as Gemma4Model
 
-from exo.engine.sharding.blocks import CustomMlxLayer, LayerCallable
+from exo.engine.sharding.blocks import CustomMlxLayer, replace_layer
 from exo.engine.sharding.tensor import TensorParallelShardingStrategy
 from exo.types.runner_response import ModelLoadingResponse
 
 
 class WrappedGemma4Experts(CustomMlxLayer):
-    def __init__(self, layer: LayerCallable):
+    def __init__(self, layer: nn.Module):
         super().__init__(layer)
         self.sharding_group: mx.distributed.Group | None = None
 
@@ -57,8 +57,10 @@ class Gemma4ShardingStrategy(TensorParallelShardingStrategy):
                 self.all_to_sharded_linear_in_place(layer.experts.switch_glu.gate_proj)
                 self.sharded_to_all_linear_in_place(layer.experts.switch_glu.down_proj)
                 self.all_to_sharded_linear_in_place(layer.experts.switch_glu.up_proj)
-                layer.experts = WrappedGemma4Experts(layer.experts)  # pyright: ignore[reportAttributeAccessIssue,reportArgumentType]
-                layer.experts.sharding_group = self.group
+                sharded = replace_layer(
+                    layer, "experts", WrappedGemma4Experts(layer.experts)
+                )
+                sharded.sharding_group = self.group
 
             mx.eval(layer)
             mx.clear_cache()
