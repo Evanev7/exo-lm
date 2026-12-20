@@ -1,19 +1,17 @@
 """OpenAI Chat Completions API adapter for converting requests/responses."""
 
-import base64
 import json
-import re
 import time
 from collections.abc import AsyncGenerator
+from http import HTTPStatus
 from typing import Any
 
-import httpx
+from fastapi import HTTPException
 
 from exo.api.collected_response import GenerationFailedError, request_error
 from exo.api.types import (
     ChatCompletionChoice,
     ChatCompletionMessage,
-    ChatCompletionMessageImageUrl,
     ChatCompletionMessageText,
     ChatCompletionRequest,
     ChatCompletionResponse,
@@ -34,7 +32,6 @@ from exo.types.chunks import (
 )
 from exo.types.common import CommandId
 from exo.types.text_generation import (
-    Base64Image,
     InputMessage,
     InputMessageContent,
     TextGenerationTaskParams,
@@ -42,62 +39,29 @@ from exo.types.text_generation import (
 )
 
 
-def extract_base64_from_data_url(data_url: str) -> Base64Image:
-    match = re.match(r"data:[^;]+;base64,(.+)", data_url)
-    if match:
-        return Base64Image(match.group(1))
-    return Base64Image(data_url)
-
-
-async def fetch_image_url(url: str) -> Base64Image:
-    headers = {"User-Agent": "exo/1.0"}
-    async with httpx.AsyncClient(timeout=30, follow_redirects=True) as client:
-        response = await client.get(url, headers=headers)
-        response.raise_for_status()
-        return Base64Image(base64.b64encode(response.content).decode("ascii"))
-
-
-async def chat_request_to_text_generation(
+def chat_request_to_text_generation(
     request: ChatCompletionRequest,
 ) -> TextGenerationTaskParams:
+    if request.n is not None and request.n > 1:
+        raise HTTPException(
+            status_code=HTTPStatus.BAD_REQUEST,
+            detail="This server makes one choice per request: n must be 1",
+        )
     instructions: str | None = None
     input_messages: list[InputMessage] = []
     chat_template_messages: list[dict[str, Any]] = []
-    images: list[Base64Image] = []
 
     for msg in request.messages:
         # Normalize content to string
         content: str
-        has_images = False
         if msg.content is None:
             content = ""
         elif isinstance(msg.content, str):
             content = msg.content
         elif isinstance(msg.content, ChatCompletionMessageText):
             content = msg.content.text
-        elif isinstance(msg.content, ChatCompletionMessageImageUrl):
-            url = msg.content.image_url.get("url", "")
-            if url:
-                if url.startswith(("http://", "https://")):
-                    images.append(await fetch_image_url(url))
-                else:
-                    images.append(extract_base64_from_data_url(url))
-                has_images = True
-            content = ""
         else:
-            text_parts: list[str] = []
-            for part in msg.content:
-                if isinstance(part, ChatCompletionMessageText):
-                    text_parts.append(part.text)
-                else:
-                    url = part.image_url.get("url", "")
-                    if url:
-                        if url.startswith(("http://", "https://")):
-                            images.append(await fetch_image_url(url))
-                        else:
-                            images.append(extract_base64_from_data_url(url))
-                        has_images = True
-            content = "\n".join(text_parts)
+            content = "\n".join(part.text for part in msg.content)
 
         # Extract system message as instructions
         if msg.role == "system":
@@ -122,25 +86,7 @@ async def chat_request_to_text_generation(
                 )
 
             # Build full message dict for chat template (preserves tool_calls etc.)
-            # Normalize content for model_dump
-            if has_images:
-                multimodal_content: list[dict[str, Any]] = []
-                assert isinstance(msg.content, list)
-                for part in msg.content:
-                    if isinstance(part, ChatCompletionMessageText):
-                        multimodal_content.append({"type": "text", "text": part.text})
-                    else:
-                        multimodal_content.append({"type": "image"})
-                multimodal_msg: dict[str, Any] = {
-                    "role": msg.role,
-                    "content": multimodal_content,
-                }
-                if msg.reasoning_content is not None:
-                    multimodal_msg["reasoning_content"] = msg.reasoning_content
-                chat_template_messages.append(multimodal_msg)
-                continue
             msg_copy = msg.model_copy(update={"content": content})
-
             dumped: dict[str, Any] = msg_copy.model_dump(exclude_none=True)
             chat_template_messages.append(dumped)
 
@@ -153,14 +99,17 @@ async def chat_request_to_text_generation(
         input=input_messages
         or [InputMessage(role="user", content=InputMessageContent(""))],
         instructions=InputMessageContent(instructions) if instructions else None,
-        max_output_tokens=request.max_tokens,
+        max_output_tokens=request.max_completion_tokens
+        if request.max_completion_tokens is not None
+        else request.max_tokens,
         temperature=request.temperature,
         top_p=request.top_p,
         top_k=request.top_k,
         stop=request.stop,
         seed=request.seed,
         stream=request.stream,
-        tools=request.tools,
+        # tool_choice "none": the model is not shown the tools, so it can't call one
+        tools=None if request.tool_choice == "none" else request.tools,
         reasoning_effort=resolved_effort,
         enable_thinking=resolved_thinking,
         chat_template_messages=chat_template_messages or None,
@@ -171,7 +120,6 @@ async def chat_request_to_text_generation(
         repetition_context_size=request.repetition_context_size,
         presence_penalty=request.presence_penalty,
         frequency_penalty=request.frequency_penalty,
-        images=images,
     )
 
 
@@ -328,9 +276,8 @@ async def collect_chat_response(
         ErrorChunk | ToolCallChunk | TokenChunk | PrefillProgressChunk
     ],
 ) -> AsyncGenerator[str]:
-    # This is an AsyncGenerator[str] rather than returning a ChatCompletionReponse because
-    # FastAPI handles the cancellation better but wouldn't auto-serialize for some reason
-    """Collect all token chunks and return a single ChatCompletionResponse."""
+    """The whole reply as one ChatCompletionResponse, for a CollectedResponse: raises
+    GenerationFailedError if the generation fails."""
     text_parts: list[str] = []
     thinking_parts: list[str] = []
     tool_calls: list[ToolCall] = []

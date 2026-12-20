@@ -1,11 +1,8 @@
-from .api import BenchChatCompletionMessage as BenchChatCompletionMessage
 from .api import BenchChatCompletionRequest as BenchChatCompletionRequest
 from .api import BenchChatCompletionResponse as BenchChatCompletionResponse
 from .api import CancelCommandResponse as CancelCommandResponse
 from .api import ChatCompletionChoice as ChatCompletionChoice
-from .api import ChatCompletionContentPart as ChatCompletionContentPart
 from .api import ChatCompletionMessage as ChatCompletionMessage
-from .api import ChatCompletionMessageImageUrl as ChatCompletionMessageImageUrl
 from .api import ChatCompletionMessageText as ChatCompletionMessageText
 from .api import ChatCompletionRequest as ChatCompletionRequest
 from .api import ChatCompletionResponse as ChatCompletionResponse

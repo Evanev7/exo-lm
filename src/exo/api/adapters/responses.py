@@ -1,37 +1,20 @@
 """OpenAI Responses API adapter for converting requests/responses."""
 
-import json
 from collections.abc import AsyncGenerator
+from http import HTTPStatus
 from itertools import count
 from typing import Any
 
-from exo.api.adapters.chat_completions import (
-    extract_base64_from_data_url,
-    fetch_image_url,
-)
+from fastapi import HTTPException
+
 from exo.api.collected_response import GenerationFailedError
-from exo.api.types import Usage
+from exo.api.types import ToolCallItem, Usage
 from exo.api.types.openai_responses import (
-    ApplyPatchCallInputItem,
-    ApplyPatchCallOutputInputItem,
-    CodeInterpreterCallInputItem,
-    CompactionInputItem,
-    ComputerCallInputItem,
-    ComputerCallOutputInputItem,
-    CustomToolCallInputItem,
-    CustomToolCallOutputInputItem,
-    FileSearchCallInputItem,
+    BuiltInToolInputItem,
     FunctionCallInputItem,
     FunctionCallOutputInputItem,
-    ImageGenerationCallInputItem,
     InputTokensDetails,
     ItemReferenceInputItem,
-    LocalShellCallInputItem,
-    LocalShellCallOutputInputItem,
-    McpApprovalRequestInputItem,
-    McpApprovalResponseInputItem,
-    McpCallInputItem,
-    McpListToolsInputItem,
     OutputTokensDetails,
     ReasoningInputItem,
     ResponseCompletedEvent,
@@ -44,8 +27,8 @@ from exo.api.types.openai_responses import (
     ResponseFunctionCallArgumentsDeltaEvent,
     ResponseFunctionCallArgumentsDoneEvent,
     ResponseFunctionCallItem,
+    ResponseIncompleteDetails,
     ResponseInProgressEvent,
-    ResponseInputImagePart,
     ResponseInputMessage,
     ResponseItem,
     ResponseMessageItem,
@@ -61,16 +44,11 @@ from exo.api.types.openai_responses import (
     ResponsesRequest,
     ResponsesResponse,
     ResponsesStreamEvent,
+    ResponseStatus,
     ResponseTextDeltaEvent,
     ResponseTextDoneEvent,
     ResponseUsage,
-    ShellCallInputItem,
-    ShellCallOutputInputItem,
-    ToolSearchCallInputItem,
-    ToolSearchOutputInputItem,
-    WebSearchCallInputItem,
 )
-from exo.log import logger
 from exo.types.chunks import (
     ErrorChunk,
     PrefillProgressChunk,
@@ -79,12 +57,36 @@ from exo.types.chunks import (
 )
 from exo.types.common import CommandId
 from exo.types.text_generation import (
-    Base64Image,
     InputMessage,
     InputMessageContent,
     TextGenerationTaskParams,
     resolve_reasoning_params,
 )
+
+
+def _refuse(detail: str) -> HTTPException:
+    return HTTPException(status_code=HTTPStatus.BAD_REQUEST, detail=detail)
+
+
+def _status(
+    finish_reason: str | None,
+) -> tuple[ResponseStatus, ResponseIncompleteDetails | None]:
+    """A finished response's status, from the reason its generation ended"""
+    if finish_reason == "length":
+        return "incomplete", ResponseIncompleteDetails(reason="max_output_tokens")
+    if finish_reason == "content_filter":
+        return "incomplete", ResponseIncompleteDetails(reason="content_filter")
+    return "completed", None
+
+
+def _function_call_item(tool: ToolCallItem) -> ResponseFunctionCallItem:
+    """A tool call as an output item, with the same ids whether or not the response streams"""
+    return ResponseFunctionCallItem(
+        id=f"fc_{tool.id}",
+        call_id=f"call_{tool.id}",
+        name=tool.name,
+        arguments=tool.arguments,
+    )
 
 
 def _build_response_usage(usage: Usage) -> ResponseUsage:
@@ -111,14 +113,13 @@ def _extract_content(content: str | list[ResponseContentPart]) -> str:
     """Extract plain text from a content field that may be a string or list of parts."""
     if isinstance(content, str):
         return content
-    return "".join(
-        part.text for part in content if not isinstance(part, ResponseInputImagePart)
-    )
+    return "".join(part.text for part in content)
 
 
 def _append_tool_call(
     chat_template_messages: list[dict[str, Any]], tool_call: dict[str, Any]
-) -> None:
+) -> dict[str, Any]:
+    """Add a call to the assistant turn just before, or to a new one; returns that turn"""
     if chat_template_messages:
         prev = chat_template_messages[-1]
         if prev.get("role") == "assistant" and isinstance(prev.get("content"), str):
@@ -127,18 +128,60 @@ def _append_tool_call(
                 prev["tool_calls"] = [tool_call]
             else:
                 existing.append(tool_call)
-            return
-    chat_template_messages.append(
-        {"role": "assistant", "content": "", "tool_calls": [tool_call]}
-    )
+            return prev
+    turn: dict[str, Any] = {
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [tool_call],
+    }
+    chat_template_messages.append(turn)
+    return turn
 
 
-async def responses_request_to_text_generation(
+def _reasoning_text(item: ReasoningInputItem) -> str:
+    entries = item.content or item.summary or []
+    return "".join(str(entry.get("text", "")) for entry in entries)
+
+
+def _function_tools(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The request's tools in the Chat Completions format the chat templates take. The
+    Responses API gives a function's fields at the top level; Chat Completions' nested form
+    is taken too. Only function tools: this server runs none of OpenAI's own."""
+    normalised: list[dict[str, Any]] = []
+    for tool in tools:
+        if "function" in tool:
+            normalised.append(tool)
+            continue
+        if tool.get("type") != "function":
+            raise _refuse(
+                f"This server takes function tools only: the request has a {tool.get('type')!r} tool"
+            )
+        name = tool.get("name")
+        if not isinstance(name, str) or not name:
+            raise _refuse("A function tool needs a name")
+        normalised.append(
+            {
+                "type": "function",
+                "function": {
+                    "name": name,
+                    "description": tool.get("description", ""),
+                    "parameters": tool.get("parameters", {}),
+                    **({"strict": tool["strict"]} if "strict" in tool else {}),
+                },
+            }
+        )
+    return normalised
+
+
+def responses_request_to_text_generation(
     request: ResponsesRequest,
 ) -> TextGenerationTaskParams:
+    if request.previous_response_id is not None:
+        raise _refuse(
+            "This server keeps no responses: send the whole conversation as input, not previous_response_id"
+        )
     input_value: list[InputMessage]
     built_chat_template: list[dict[str, Any]] | None = None
-    images: list[Base64Image] = []
     if isinstance(request.input, str):
         input_value = [
             InputMessage(role="user", content=InputMessageContent(request.input))
@@ -146,7 +189,14 @@ async def responses_request_to_text_generation(
     else:
         input_messages: list[InputMessage] = []
         chat_template_messages: list[dict[str, Any]] = []
-        has_images = False
+        # Reasoning items come before the assistant turn they belong to
+        pending_reasoning = ""
+
+        def take_reasoning(turn: dict[str, Any]) -> None:
+            nonlocal pending_reasoning
+            if pending_reasoning and "reasoning_content" not in turn:
+                turn["reasoning_content"] = pending_reasoning
+            pending_reasoning = ""
 
         if request.instructions is not None:
             chat_template_messages.append(
@@ -157,190 +207,48 @@ async def responses_request_to_text_generation(
             match item:
                 case ResponseInputMessage():
                     content = _extract_content(item.content)
-                    if isinstance(item.content, list):
-                        for part in item.content:
-                            if (
-                                isinstance(part, ResponseInputImagePart)
-                                and part.image_url
-                            ):
-                                url = part.image_url
-                                if url.startswith(("http://", "https://")):
-                                    images.append(await fetch_image_url(url))
-                                else:
-                                    images.append(extract_base64_from_data_url(url))
-                                has_images = True
                     if item.role in ("user", "assistant", "developer"):
                         input_messages.append(
                             InputMessage(
                                 role=item.role, content=InputMessageContent(content)
                             )
                         )
-                    if item.role == "system":
-                        chat_template_messages.append(
-                            {"role": "system", "content": content}
+                    turn: dict[str, Any] = {"role": item.role, "content": content}
+                    if item.role == "assistant":
+                        take_reasoning(turn)
+                    chat_template_messages.append(turn)
+                case FunctionCallInputItem():
+                    take_reasoning(
+                        _append_tool_call(
+                            chat_template_messages,
+                            {
+                                "id": item.call_id,
+                                "type": "function",
+                                "function": {
+                                    "name": item.name,
+                                    "arguments": item.arguments,
+                                },
+                            },
                         )
-                    elif has_images:
-                        multimodal: list[dict[str, Any]] = []
-                        if isinstance(item.content, list):
-                            for part in item.content:
-                                if isinstance(part, ResponseInputImagePart):
-                                    multimodal.append({"type": "image"})
-                                elif hasattr(part, "text"):
-                                    multimodal.append(
-                                        {"type": "text", "text": part.text}
-                                    )
-                        chat_template_messages.append(
-                            {"role": item.role, "content": multimodal}
-                        )
-                        has_images = False
-                    else:
-                        chat_template_messages.append(
-                            {"role": item.role, "content": content}
-                        )
-                case (
-                    FunctionCallInputItem()
-                    | McpCallInputItem()
-                    | CustomToolCallInputItem()
-                ):
-                    _append_tool_call(
-                        chat_template_messages,
-                        {
-                            "id": item.call_id,
-                            "type": "function",
-                            "function": {
-                                "name": item.name,
-                                "arguments": item.arguments,
-                            },
-                        },
                     )
-                case (
-                    LocalShellCallInputItem()
-                    | ShellCallInputItem()
-                    | ComputerCallInputItem()
-                ):
-                    _append_tool_call(
-                        chat_template_messages,
-                        {
-                            "id": item.call_id,
-                            "type": "function",
-                            "function": {
-                                "name": item.type,
-                                "arguments": json.dumps(item.action),
-                            },
-                        },
-                    )
-                case ApplyPatchCallInputItem():
-                    _append_tool_call(
-                        chat_template_messages,
-                        {
-                            "id": item.call_id,
-                            "type": "function",
-                            "function": {
-                                "name": "apply_patch",
-                                "arguments": json.dumps({"patch": item.patch}),
-                            },
-                        },
-                    )
-                case (
-                    WebSearchCallInputItem()
-                    | FileSearchCallInputItem()
-                    | CodeInterpreterCallInputItem()
-                    | ImageGenerationCallInputItem()
-                    | ToolSearchCallInputItem()
-                ):
-                    args: dict[str, Any] = {}
-                    if isinstance(item, WebSearchCallInputItem):
-                        args = {"query": item.query}
-                    elif isinstance(item, FileSearchCallInputItem):
-                        args = {"queries": item.queries}
-                    elif isinstance(item, CodeInterpreterCallInputItem):
-                        args = {"code": item.code}
-                    elif isinstance(item, ImageGenerationCallInputItem):
-                        args = {"prompt": item.prompt}
-                    else:
-                        args = {"query": item.query}
-                    _append_tool_call(
-                        chat_template_messages,
-                        {
-                            "id": item.call_id,
-                            "type": "function",
-                            "function": {
-                                "name": item.type,
-                                "arguments": json.dumps(args),
-                            },
-                        },
-                    )
-                case (
-                    FunctionCallOutputInputItem()
-                    | LocalShellCallOutputInputItem()
-                    | ShellCallOutputInputItem()
-                    | ApplyPatchCallOutputInputItem()
-                    | ComputerCallOutputInputItem()
-                    | CustomToolCallOutputInputItem()
-                    | ToolSearchOutputInputItem()
-                ):
-                    output = (
-                        item.output
-                        if isinstance(item.output, str)
-                        else json.dumps(item.output)
-                    )
+                case FunctionCallOutputInputItem():
                     chat_template_messages.append(
                         {
                             "role": "tool",
                             "tool_call_id": item.call_id,
-                            "content": output,
+                            "content": item.output,
                         }
                     )
                 case ReasoningInputItem():
-                    reasoning_text = ""
-                    if item.content:
-                        reasoning_text = "".join(
-                            entry.get("text", "") for entry in item.content
-                        )
-                    elif item.summary:
-                        reasoning_text = "".join(
-                            entry.get("text", "") for entry in item.summary
-                        )
-                    if reasoning_text:
-                        chat_template_messages.append(
-                            {"role": "assistant", "content": reasoning_text}
-                        )
-                case CompactionInputItem():
-                    if item.summary:
-                        chat_template_messages.append(
-                            {"role": "system", "content": item.summary}
-                        )
-                case McpListToolsInputItem():
-                    tools_desc = ", ".join(t.get("name", "") for t in item.tools)
-                    if tools_desc:
-                        chat_template_messages.append(
-                            {
-                                "role": "system",
-                                "content": f"Available MCP tools ({item.server_label}): {tools_desc}",
-                            }
-                        )
-                case McpApprovalRequestInputItem():
-                    _append_tool_call(
-                        chat_template_messages,
-                        {
-                            "id": item.call_id,
-                            "type": "function",
-                            "function": {
-                                "name": item.name,
-                                "arguments": item.arguments,
-                            },
-                        },
-                    )
-                case McpApprovalResponseInputItem():
-                    chat_template_messages.append(
-                        {
-                            "role": "tool",
-                            "tool_call_id": item.approval_request_id,
-                            "content": f"{'Approved' if item.approve else 'Denied'}{': ' + item.reason if item.reason else ''}",
-                        }
+                    pending_reasoning += _reasoning_text(item)
+                case BuiltInToolInputItem():
+                    raise _refuse(
+                        f"This server runs function tools only: the input has a {item.type!r} item"
                     )
                 case ItemReferenceInputItem():
-                    logger.info("Cannot handle ItemReferenceInputItem, skipping")
+                    raise _refuse(
+                        "This server keeps no responses: the input can't refer to an item of one"
+                    )
 
         input_value = input_messages or [
             InputMessage(role="user", content=InputMessageContent(""))
@@ -352,27 +260,12 @@ async def responses_request_to_text_generation(
         effort_from_reasoning, request.enable_thinking
     )
 
-    # The responses API often does not provide tool args nested under a "function" field.
-    # Since we follow the chat completions format of tools in the backend (for MLX chat templates)
-    # we need to normalise to this format.
-    normalised_tools: list[dict[str, Any]] | None = None
-    if request.tools:
-        normalised_tools = []
-        for tool in request.tools:
-            if "function" in tool:
-                normalised_tools.append(tool)
-            else:
-                normalised_tools.append(
-                    {
-                        "type": "function",
-                        "function": {
-                            "name": tool.get("name", ""),
-                            "description": tool.get("description", ""),
-                            "parameters": tool.get("parameters", {}),
-                            **({"strict": tool["strict"]} if "strict" in tool else {}),
-                        },
-                    }
-                )
+    # tool_choice "none": the model is not shown the tools, so it can't call one
+    tools = (
+        _function_tools(request.tools)
+        if request.tools and request.tool_choice != "none"
+        else None
+    )
 
     return TextGenerationTaskParams(
         model=request.model,
@@ -384,14 +277,13 @@ async def responses_request_to_text_generation(
         temperature=request.temperature,
         top_p=request.top_p,
         stream=request.stream,
-        tools=normalised_tools,
+        tools=tools or None,
         top_k=request.top_k,
         stop=request.stop,
         seed=request.seed,
-        chat_template_messages=built_chat_template or request.chat_template_messages,
+        chat_template_messages=built_chat_template,
         reasoning_effort=resolved_effort,
         enable_thinking=resolved_thinking,
-        images=images,
     )
 
 
@@ -402,9 +294,8 @@ async def collect_responses_response(
         ErrorChunk | ToolCallChunk | TokenChunk | PrefillProgressChunk
     ],
 ) -> AsyncGenerator[str]:
-    # This is an AsyncGenerator[str] rather than returning a ChatCompletionReponse because
-    # FastAPI handles the cancellation better but wouldn't auto-serialize for some reason
-    """Collect all token chunks and return a single ResponsesResponse."""
+    """The whole reply as one ResponsesResponse, for a CollectedResponse: raises
+    GenerationFailedError if the generation fails."""
     response_id = f"resp_{command_id}"
     item_id = f"item_{command_id}"
     reasoning_id = f"rs_{command_id}"
@@ -412,6 +303,7 @@ async def collect_responses_response(
     thinking_parts: list[str] = []
     function_call_items: list[ResponseFunctionCallItem] = []
     last_usage: Usage | None = None
+    finish_reason: str | None = None
     error: ErrorChunk | None = None
 
     async for chunk in chunk_stream:
@@ -423,17 +315,10 @@ async def collect_responses_response(
             break
 
         last_usage = chunk.usage or last_usage
+        finish_reason = chunk.finish_reason or finish_reason
 
         if isinstance(chunk, ToolCallChunk):
-            for tool in chunk.tool_calls:
-                function_call_items.append(
-                    ResponseFunctionCallItem(
-                        id=tool.id,
-                        call_id=tool.id,
-                        name=tool.name,
-                        arguments=tool.arguments,
-                    )
-                )
+            function_call_items.extend(map(_function_call_item, chunk.tool_calls))
             continue
 
         if chunk.is_thinking:
@@ -447,6 +332,7 @@ async def collect_responses_response(
 
     # Create usage from usage data if available
     usage = _build_response_usage(last_usage) if last_usage is not None else None
+    status, incomplete_details = _status(finish_reason)
 
     output: list[ResponseItem] = []
     if thinking_parts:
@@ -460,7 +346,7 @@ async def collect_responses_response(
         ResponseMessageItem(
             id=item_id,
             content=[ResponseOutputText(text=accumulated_text)],
-            status="completed",
+            status=status,
         )
     )
     output.extend(function_call_items)
@@ -468,7 +354,8 @@ async def collect_responses_response(
     yield ResponsesResponse(
         id=response_id,
         model=model,
-        status="completed",
+        status=status,
+        incomplete_details=incomplete_details,
         output=output,
         output_text=accumulated_text,
         usage=usage,
@@ -483,7 +370,9 @@ async def generate_responses_stream(
         ErrorChunk | ToolCallChunk | TokenChunk | PrefillProgressChunk
     ],
 ) -> AsyncGenerator[str]:
-    """Generate OpenAI Responses API streaming events from TokenChunks."""
+    """Generate OpenAI Responses API streaming events from TokenChunks. The output items
+    are numbered in the order response.completed lists them: the reasoning, the message,
+    then the function calls."""
     response_id = f"resp_{command_id}"
     item_id = f"item_{command_id}"
     reasoning_id = f"rs_{command_id}"
@@ -510,15 +399,78 @@ async def generate_responses_stream(
 
     accumulated_text = ""
     accumulated_thinking = ""
-    function_call_items: list[ResponseFunctionCallItem] = []
+    # A reply's tool calls end it: they are sent after the message
+    tool_calls: list[ToolCallItem] = []
     last_usage: Usage | None = None
+    finish_reason: str | None = None
     next_output_index = 0
 
     # Track dynamic block creation
     reasoning_started = False
+    reasoning_done = False
     reasoning_output_index = -1
     message_started = False
     message_output_index = -1
+
+    def close_reasoning() -> list[str]:
+        nonlocal reasoning_done
+        reasoning_done = True
+        summary = ResponseReasoningSummaryText(text=accumulated_thinking)
+        return [
+            _format_sse(
+                ResponseReasoningSummaryTextDoneEvent(
+                    sequence_number=next(seq),
+                    item_id=reasoning_id,
+                    output_index=reasoning_output_index,
+                    summary_index=0,
+                    text=accumulated_thinking,
+                )
+            ),
+            _format_sse(
+                ResponseReasoningSummaryPartDoneEvent(
+                    sequence_number=next(seq),
+                    item_id=reasoning_id,
+                    output_index=reasoning_output_index,
+                    summary_index=0,
+                    part=summary,
+                )
+            ),
+            _format_sse(
+                ResponseOutputItemDoneEvent(
+                    sequence_number=next(seq),
+                    output_index=reasoning_output_index,
+                    item=ResponseReasoningItem(id=reasoning_id, summary=[summary]),
+                )
+            ),
+        ]
+
+    def start_message() -> list[str]:
+        nonlocal message_started, message_output_index, next_output_index
+        message_started = True
+        message_output_index = next_output_index
+        next_output_index += 1
+        return [
+            _format_sse(
+                ResponseOutputItemAddedEvent(
+                    sequence_number=next(seq),
+                    output_index=message_output_index,
+                    item=ResponseMessageItem(
+                        id=item_id,
+                        content=[ResponseOutputText(text="")],
+                        status="in_progress",
+                    ),
+                )
+            ),
+            _format_sse(
+                ResponseContentPartAddedEvent(
+                    sequence_number=next(seq),
+                    item_id=item_id,
+                    output_index=message_output_index,
+                    content_index=0,
+                    part=ResponseOutputText(text=""),
+                )
+            ),
+        ]
 
     async for chunk in chunk_stream:
         if isinstance(chunk, PrefillProgressChunk):
@@ -543,63 +495,16 @@ async def generate_responses_stream(
             return
 
         last_usage = chunk.usage or last_usage
+        finish_reason = chunk.finish_reason or finish_reason
 
         if isinstance(chunk, ToolCallChunk):
-            for tool in chunk.tool_calls:
-                fc_id = f"fc_{tool.id}"
-                call_id = f"call_{tool.id}"
+            tool_calls.extend(chunk.tool_calls)
+            continue
 
-                # response.output_item.added for function_call
-                fc_item = ResponseFunctionCallItem(
-                    id=fc_id,
-                    call_id=call_id,
-                    name=tool.name,
-                    arguments="",
-                    status="in_progress",
-                )
-                fc_added = ResponseOutputItemAddedEvent(
-                    sequence_number=next(seq),
-                    output_index=next_output_index,
-                    item=fc_item,
-                )
-                yield _format_sse(fc_added)
-
-                # response.function_call_arguments.delta
-                args_delta = ResponseFunctionCallArgumentsDeltaEvent(
-                    sequence_number=next(seq),
-                    item_id=fc_id,
-                    output_index=next_output_index,
-                    delta=tool.arguments,
-                )
-                yield _format_sse(args_delta)
-
-                # response.function_call_arguments.done
-                args_done = ResponseFunctionCallArgumentsDoneEvent(
-                    sequence_number=next(seq),
-                    item_id=fc_id,
-                    output_index=next_output_index,
-                    name=tool.name,
-                    arguments=tool.arguments,
-                )
-                yield _format_sse(args_done)
-
-                # response.output_item.done
-                fc_done_item = ResponseFunctionCallItem(
-                    id=fc_id,
-                    call_id=call_id,
-                    name=tool.name,
-                    arguments=tool.arguments,
-                    status="completed",
-                )
-                fc_item_done = ResponseOutputItemDoneEvent(
-                    sequence_number=next(seq),
-                    output_index=next_output_index,
-                    item=fc_done_item,
-                )
-                yield _format_sse(fc_item_done)
-
-                function_call_items.append(fc_done_item)
-                next_output_index += 1
+        if chunk.is_thinking and message_started:
+            # Thinking after the message's text: the reasoning item before the message can
+            # take no more deltas, so it is in response.completed's reasoning only
+            accumulated_thinking += chunk.text
             continue
 
         if chunk.is_thinking:
@@ -645,66 +550,14 @@ async def generate_responses_stream(
             yield _format_sse(rs_delta)
             continue
 
-        # Close reasoning block when transitioning to text
-        if reasoning_started and not message_started:
-            # response.reasoning_summary_text.done
-            rs_text_done = ResponseReasoningSummaryTextDoneEvent(
-                sequence_number=next(seq),
-                item_id=reasoning_id,
-                output_index=reasoning_output_index,
-                summary_index=0,
-                text=accumulated_thinking,
-            )
-            yield _format_sse(rs_text_done)
-
-            # response.reasoning_summary_part.done
-            rs_part_done = ResponseReasoningSummaryPartDoneEvent(
-                sequence_number=next(seq),
-                item_id=reasoning_id,
-                output_index=reasoning_output_index,
-                summary_index=0,
-                part=ResponseReasoningSummaryText(text=accumulated_thinking),
-            )
-            yield _format_sse(rs_part_done)
-
-            # response.output_item.done for reasoning
-            rs_item_done = ResponseOutputItemDoneEvent(
-                sequence_number=next(seq),
-                output_index=reasoning_output_index,
-                item=ResponseReasoningItem(
-                    id=reasoning_id,
-                    summary=[ResponseReasoningSummaryText(text=accumulated_thinking)],
-                ),
-            )
-            yield _format_sse(rs_item_done)
+        if reasoning_started and not reasoning_done:
+            for event in close_reasoning():
+                yield event
 
         # Start message block on first text token
         if not message_started:
-            message_started = True
-            message_output_index = next_output_index
-            next_output_index += 1
-
-            initial_item = ResponseMessageItem(
-                id=item_id,
-                content=[ResponseOutputText(text="")],
-                status="in_progress",
-            )
-            item_added = ResponseOutputItemAddedEvent(
-                sequence_number=next(seq),
-                output_index=message_output_index,
-                item=initial_item,
-            )
-            yield _format_sse(item_added)
-
-            initial_part = ResponseOutputText(text="")
-            content_part_added = ResponseContentPartAddedEvent(
-                sequence_number=next(seq),
-                item_id=item_id,
-                output_index=message_output_index,
-                content_index=0,
-                part=initial_part,
-            )
-            yield _format_sse(content_part_added)
+            for event in start_message():
+                yield event
 
         accumulated_text += chunk.text
 
@@ -719,61 +572,16 @@ async def generate_responses_stream(
         yield _format_sse(delta_event)
 
     # Close reasoning block if it was never followed by text
-    if reasoning_started and not message_started:
-        rs_text_done = ResponseReasoningSummaryTextDoneEvent(
-            sequence_number=next(seq),
-            item_id=reasoning_id,
-            output_index=reasoning_output_index,
-            summary_index=0,
-            text=accumulated_thinking,
-        )
-        yield _format_sse(rs_text_done)
-
-        rs_part_done = ResponseReasoningSummaryPartDoneEvent(
-            sequence_number=next(seq),
-            item_id=reasoning_id,
-            output_index=reasoning_output_index,
-            summary_index=0,
-            part=ResponseReasoningSummaryText(text=accumulated_thinking),
-        )
-        yield _format_sse(rs_part_done)
-
-        rs_item_done = ResponseOutputItemDoneEvent(
-            sequence_number=next(seq),
-            output_index=reasoning_output_index,
-            item=ResponseReasoningItem(
-                id=reasoning_id,
-                summary=[ResponseReasoningSummaryText(text=accumulated_thinking)],
-            ),
-        )
-        yield _format_sse(rs_item_done)
+    if reasoning_started and not reasoning_done:
+        for event in close_reasoning():
+            yield event
 
     # If no message block was started, create one now (empty text)
     if not message_started:
-        message_output_index = next_output_index
-        next_output_index += 1
+        for event in start_message():
+            yield event
 
-        initial_item = ResponseMessageItem(
-            id=item_id,
-            content=[ResponseOutputText(text="")],
-            status="in_progress",
-        )
-        item_added = ResponseOutputItemAddedEvent(
-            sequence_number=next(seq),
-            output_index=message_output_index,
-            item=initial_item,
-        )
-        yield _format_sse(item_added)
-
-        initial_part = ResponseOutputText(text="")
-        part_added_evt = ResponseContentPartAddedEvent(
-            sequence_number=next(seq),
-            item_id=item_id,
-            output_index=message_output_index,
-            content_index=0,
-            part=initial_part,
-        )
-        yield _format_sse(part_added_evt)
+    status, incomplete_details = _status(finish_reason)
 
     # response.output_text.done
     text_done = ResponseTextDoneEvent(
@@ -800,7 +608,7 @@ async def generate_responses_stream(
     final_message_item = ResponseMessageItem(
         id=item_id,
         content=[ResponseOutputText(text=accumulated_text)],
-        status="completed",
+        status=status,
     )
     item_done = ResponseOutputItemDoneEvent(
         sequence_number=next(seq),
@@ -808,6 +616,50 @@ async def generate_responses_stream(
         item=final_message_item,
     )
     yield _format_sse(item_done)
+
+    function_call_items: list[ResponseFunctionCallItem] = []
+    for tool in tool_calls:
+        fc_done_item = _function_call_item(tool)
+        fc_index = next_output_index
+        next_output_index += 1
+
+        # response.output_item.added for function_call
+        fc_added = ResponseOutputItemAddedEvent(
+            sequence_number=next(seq),
+            output_index=fc_index,
+            item=fc_done_item.model_copy(
+                update={"arguments": "", "status": "in_progress"}
+            ),
+        )
+        yield _format_sse(fc_added)
+
+        # response.function_call_arguments.delta
+        args_delta = ResponseFunctionCallArgumentsDeltaEvent(
+            sequence_number=next(seq),
+            item_id=fc_done_item.id,
+            output_index=fc_index,
+            delta=tool.arguments,
+        )
+        yield _format_sse(args_delta)
+
+        # response.function_call_arguments.done
+        args_done = ResponseFunctionCallArgumentsDoneEvent(
+            sequence_number=next(seq),
+            item_id=fc_done_item.id,
+            output_index=fc_index,
+            name=tool.name,
+            arguments=tool.arguments,
+        )
+        yield _format_sse(args_done)
+
+        # response.output_item.done
+        fc_item_done = ResponseOutputItemDoneEvent(
+            sequence_number=next(seq),
+            output_index=fc_index,
+            item=fc_done_item,
+        )
+        yield _format_sse(fc_item_done)
+        function_call_items.append(fc_done_item)
 
     # Create usage from usage data if available
     usage = _build_response_usage(last_usage) if last_usage is not None else None
@@ -826,7 +678,8 @@ async def generate_responses_stream(
     final_response = ResponsesResponse(
         id=response_id,
         model=model,
-        status="completed",
+        status=status,
+        incomplete_details=incomplete_details,
         output=output,
         output_text=accumulated_text,
         usage=usage,

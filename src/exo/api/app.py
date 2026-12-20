@@ -7,11 +7,11 @@ import time
 from collections.abc import AsyncGenerator
 from http import HTTPStatus
 from typing import Any
-from uuid import uuid4
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
+from pydantic import BaseModel, ValidationError
 from starlette.datastructures import Headers
 from starlette.types import ASGIApp, Receive, Scope, Send
 
@@ -38,7 +38,7 @@ from exo.api.adapters.responses import (
     generate_responses_stream,
     responses_request_to_text_generation,
 )
-from exo.api.collected_response import CollectedResponse
+from exo.api.collected_response import CollectedResponse, GenerationFailedError
 from exo.api.keepalive import with_sse_keepalive
 from exo.api.streams import Streams, TokenStream
 from exo.api.types import (
@@ -71,7 +71,12 @@ from exo.api.types.ollama_api import (
 )
 from exo.api.types.openai_responses import ResponsesRequest
 from exo.request_errors import message
-from exo.types.chunks import PrefillProgressChunk, TokenChunk, ToolCallChunk
+from exo.types.chunks import (
+    ErrorChunk,
+    PrefillProgressChunk,
+    TokenChunk,
+    ToolCallChunk,
+)
 from exo.types.common import CommandId
 from exo.types.model import ModelSpec
 from exo.types.text_generation import TextGenerationTaskParams
@@ -174,11 +179,6 @@ def create_app(
                 status_code=HTTPStatus.NOT_FOUND,
                 detail=f"No model {str(task_params.model)!r} here: this server serves {name!r}",
             )
-        if task_params.images:
-            raise HTTPException(
-                status_code=HTTPStatus.BAD_REQUEST,
-                detail="This server takes text only: the request has images",
-            )
         if streams.failure is not None:
             raise HTTPException(
                 status_code=HTTPStatus.SERVICE_UNAVAILABLE,
@@ -256,7 +256,7 @@ def create_app(
     async def chat_completions(
         payload: ChatCompletionRequest,
     ) -> StreamingResponse | CollectedResponse:
-        stream = start(await chat_request_to_text_generation(payload))
+        stream = start(chat_request_to_text_generation(payload))
         chunks = streams.chunks(stream)
         if payload.stream:
             return sse(
@@ -274,10 +274,10 @@ def create_app(
     @app.post("/bench/chat/completions", response_model=None)
     async def bench_chat_completions(
         payload: BenchChatCompletionRequest,
-    ) -> StreamingResponse | BenchChatCompletionResponse:
+    ) -> StreamingResponse | CollectedResponse:
         """A chat completion whose text isn't parsed (no tool calls, no thinking), answered
         with the generation's statistics"""
-        task_params = await chat_request_to_text_generation(payload)
+        task_params = chat_request_to_text_generation(payload)
         stream = start(
             task_params.model_copy(
                 update={
@@ -296,11 +296,13 @@ def create_app(
                     include_usage=include_usage(payload),
                 )
             )
-        return await collect_bench_response(stream, payload.model)
+        return collected(collect_bench_response(stream, payload.model))
 
     async def collect_bench_response(
         stream: TokenStream, model: str
-    ) -> BenchChatCompletionResponse:
+    ) -> AsyncGenerator[str]:
+        """The whole reply as one BenchChatCompletionResponse, for a CollectedResponse:
+        raises GenerationFailedError if the generation fails."""
         text_parts: list[str] = []
         tool_calls: list[ToolCall] = []
         finish_reason: FinishReason | None = None
@@ -309,23 +311,20 @@ def create_app(
         async for chunk in streams.chunks(stream):
             if isinstance(chunk, PrefillProgressChunk):
                 continue
-            if chunk.finish_reason == "error":
-                raise HTTPException(
-                    status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
-                    detail=chunk.error_message,
-                )
+            if isinstance(chunk, ErrorChunk):
+                raise GenerationFailedError(chunk.error)
             if isinstance(chunk, TokenChunk):
                 text_parts.append(chunk.text)
             if isinstance(chunk, ToolCallChunk):
                 tool_calls.extend(
-                    ToolCall(id=str(uuid4()), index=i, function=tool)
+                    ToolCall(id=tool.id, index=i, function=tool)
                     for i, tool in enumerate(chunk.tool_calls)
                 )
             stats = chunk.stats or stats
             if chunk.finish_reason is not None:
                 finish_reason = chunk.finish_reason
 
-        return BenchChatCompletionResponse(
+        yield BenchChatCompletionResponse(
             id=stream.command_id,
             created=int(time.time()),
             model=model,
@@ -341,13 +340,13 @@ def create_app(
                 )
             ],
             generation_stats=stats,
-        )
+        ).model_dump_json()
 
     @app.post("/v1/responses", response_model=None)
     async def openai_responses(
         payload: ResponsesRequest,
     ) -> StreamingResponse | CollectedResponse:
-        stream = start(await responses_request_to_text_generation(payload))
+        stream = start(responses_request_to_text_generation(payload))
         chunks = streams.chunks(stream)
         if payload.stream:
             return sse(
@@ -363,7 +362,7 @@ def create_app(
     async def claude_messages(
         payload: ClaudeMessagesRequest,
     ) -> StreamingResponse | CollectedResponse:
-        stream = start(await claude_request_to_text_generation(payload))
+        stream = start(claude_request_to_text_generation(payload))
         chunks = streams.chunks(stream)
         if payload.stream:
             return sse(generate_claude_stream(stream.command_id, payload.model, chunks))
@@ -373,6 +372,14 @@ def create_app(
 
     # --- Ollama: the request is read from the body whatever its Content-Type ---------------
 
+    async def ollama_body[T: BaseModel](request: Request, model: type[T]) -> T:
+        try:
+            return model.model_validate_json(await request.body())
+        except ValidationError as error:
+            raise HTTPException(
+                status_code=HTTPStatus.BAD_REQUEST, detail=str(error)
+            ) from error
+
     @app.post("/ollama/api/chat", response_model=None)
     @app.post("/ollama/api/api/chat", response_model=None)
     @app.post("/ollama/api/v1/chat", response_model=None)
@@ -380,23 +387,23 @@ def create_app(
     async def ollama_chat(
         request: Request,
     ) -> StreamingResponse | CollectedResponse:
-        payload = OllamaChatRequest.model_validate_json(await request.body())
+        payload = await ollama_body(request, OllamaChatRequest)
         stream = start(ollama_request_to_text_generation(payload))
         chunks = streams.chunks(stream)
         if payload.stream:
-            return ndjson(generate_ollama_chat_stream(stream.command_id, chunks))
-        return collected(collect_ollama_chat_response(stream.command_id, chunks))
+            return ndjson(generate_ollama_chat_stream(payload.model, chunks))
+        return collected(collect_ollama_chat_response(payload.model, chunks))
 
     @app.post("/ollama/api/generate", response_model=None)
     async def ollama_generate(
         request: Request,
     ) -> StreamingResponse | CollectedResponse:
-        payload = OllamaGenerateRequest.model_validate_json(await request.body())
+        payload = await ollama_body(request, OllamaGenerateRequest)
         stream = start(ollama_generate_request_to_text_generation(payload))
         chunks = streams.chunks(stream)
         if payload.stream:
-            return ndjson(generate_ollama_generate_stream(stream.command_id, chunks))
-        return collected(collect_ollama_generate_response(stream.command_id, chunks))
+            return ndjson(generate_ollama_generate_stream(payload.model, chunks))
+        return collected(collect_ollama_generate_response(payload.model, chunks))
 
     @app.get("/ollama/api/tags")
     @app.get("/ollama/api/api/tags")
@@ -419,7 +426,7 @@ def create_app(
 
     @app.post("/ollama/api/show")
     async def ollama_show(request: Request) -> OllamaShowResponse:
-        payload = OllamaShowRequest.model_validate_json(await request.body())
+        payload = await ollama_body(request, OllamaShowRequest)
         model_name = payload.name or payload.model
         if not model_name:
             raise HTTPException(

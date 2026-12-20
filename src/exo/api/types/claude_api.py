@@ -31,22 +31,6 @@ class ClaudeTextBlock(BaseModel, frozen=True):
     text: str
 
 
-class ClaudeImageSource(BaseModel, frozen=True):
-    """Image source for Claude image blocks."""
-
-    type: Literal["base64", "url"]
-    media_type: str | None = None
-    data: str | None = None
-    url: str | None = None
-
-
-class ClaudeImageBlock(BaseModel, frozen=True):
-    """Image content block in Claude Messages API."""
-
-    type: Literal["image"] = "image"
-    source: ClaudeImageSource
-
-
 class ClaudeThinkingBlock(BaseModel, frozen=True):
     """Thinking content block in Claude Messages API."""
 
@@ -69,22 +53,17 @@ class ClaudeToolResultBlock(BaseModel, frozen=True):
 
     type: Literal["tool_result"] = "tool_result"
     tool_use_id: str
-    content: str | list[ClaudeTextBlock | ClaudeImageBlock] | None = None
+    content: str | list[ClaudeTextBlock] | None = None
     is_error: bool | None = None
     cache_control: dict[str, str] | None = None
 
 
-ClaudeContentBlock = (
-    ClaudeTextBlock | ClaudeImageBlock | ClaudeThinkingBlock | ClaudeToolUseBlock
-)
+ClaudeContentBlock = ClaudeTextBlock | ClaudeThinkingBlock | ClaudeToolUseBlock
 
-# Input content blocks can also include tool_result (sent by user after tool_use)
+# Input content blocks can also include tool_result (sent by user after tool_use). Text
+# only: a block of any other type (an image) fails validation.
 ClaudeInputContentBlock = (
-    ClaudeTextBlock
-    | ClaudeImageBlock
-    | ClaudeThinkingBlock
-    | ClaudeToolUseBlock
-    | ClaudeToolResultBlock
+    ClaudeTextBlock | ClaudeThinkingBlock | ClaudeToolUseBlock | ClaudeToolResultBlock
 )
 
 
@@ -101,6 +80,12 @@ class ClaudeThinkingConfig(BaseModel, frozen=True):
     budget_tokens: int | None = None
 
 
+class ClaudeToolChoice(BaseModel, frozen=True):
+    type: Literal["auto", "any", "tool", "none"]
+    name: str | None = None
+    disable_parallel_tool_use: bool | None = None
+
+
 class ClaudeMessagesRequest(BaseModel):
     """Request body for Claude Messages API."""
 
@@ -114,6 +99,7 @@ class ClaudeMessagesRequest(BaseModel):
     top_p: float | None = None
     top_k: int | None = None
     tools: list[ClaudeToolDefinition] | None = None
+    tool_choice: ClaudeToolChoice | None = None
     metadata: dict[str, str] | None = None
     thinking: ClaudeThinkingConfig | None = None
 

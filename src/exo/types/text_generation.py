@@ -1,12 +1,12 @@
 """Canonical internal type for text generation task parameters.
 
-All external API formats (Chat Completions, Claude Messages, OpenAI Responses)
+All external API formats (Chat Completions, Claude Messages, OpenAI Responses, Ollama)
 are converted to TextGenerationTaskParams at the API boundary via adapters.
 """
 
 from typing import TYPE_CHECKING, Annotated, Any, Literal
 
-from pydantic import BaseModel, Field, WrapValidator
+from pydantic import BaseModel, WrapValidator
 
 from exo.types.common import ModelId, TruncatingString
 
@@ -15,23 +15,6 @@ if TYPE_CHECKING:
 
 MessageRole = Literal["user", "assistant", "system", "developer", "tool"]
 ReasoningEffort = Literal["none", "minimal", "low", "medium", "high", "xhigh"]
-# How a model wants prior-turn reasoning content handled. Drives both the
-# server-side encoder (drop vs keep) and the integration configs we emit
-# (e.g. opencode's per-model `interleaved` flag).
-#   - "none":            model has no reasoning channel.
-#   - "post_last_user":  reasoning is only meaningful for the latest assistant
-#                        turn; older turns can drop it (drop_thinking=True).
-#   - "suffix":          reasoning is embedded in the assistant content as a
-#                        suffix/prefix; round-tripping content already covers
-#                        it (no separate `reasoning_content` round-trip).
-#   - "channel":         reasoning lives on a dedicated channel (Harmony, etc.)
-#                        and must be sent back verbatim every turn.
-#   - "tool_conditional": always round-trip when the conversation has tools;
-#                        the model relies on prior reasoning to chain tool
-#                        calls (DeepSeek V3.2 / V4).
-ReasoningDialect = Literal[
-    "none", "post_last_user", "suffix", "channel", "tool_conditional"
-]
 
 
 def resolve_reasoning_params(
@@ -67,12 +50,8 @@ class InputMessage(BaseModel, frozen=True):
     content: InputMessageContent
 
 
-class Base64Image(TruncatingString):
-    truncate_length = 10
-
-
 def _wrap_chat_value(x: Any) -> Any:
-    if isinstance(x, (InputMessageContent, Base64Image)):
+    if isinstance(x, InputMessageContent):
         return x
     if isinstance(x, str):
         return InputMessageContent(x)
@@ -85,7 +64,6 @@ def _wrap_chat_value(x: Any) -> Any:
 
 type ChatTemplateValue = Annotated[
     InputMessageContent
-    | Base64Image
     | dict[str, ChatTemplateValue]
     | list[ChatTemplateValue]
     | str
@@ -127,8 +105,6 @@ class TextGenerationTaskParams(BaseModel, frozen=True):
     repetition_context_size: int | None = None
     presence_penalty: float | None = None
     frequency_penalty: float | None = None
-    # Sent inline with the request to the ranks that run it
-    images: list[Base64Image] = Field(default_factory=list)
 
     def with_sampling_defaults(
         self, defaults: "SamplingDefaults"

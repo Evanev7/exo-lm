@@ -1,7 +1,9 @@
+import json
 import time
-from typing import Any, Literal
+from typing import Any, Literal, cast
 from uuid import uuid4
 
+from loguru import logger
 from pydantic import BaseModel, Field
 
 from exo.types.common import CommandId, ModelId
@@ -48,18 +50,24 @@ class ChatCompletionMessageText(BaseModel):
     text: str
 
 
-class ChatCompletionMessageImageUrl(BaseModel):
-    type: Literal["image_url"] = "image_url"
-    image_url: dict[str, str]  # {"url": "data:image/png;base64,..."}
-
-
-ChatCompletionContentPart = ChatCompletionMessageText | ChatCompletionMessageImageUrl
-
-
 class ToolCallItem(BaseModel):
     id: str = Field(default_factory=lambda: str(uuid4()))
     name: str
     arguments: str
+
+    def arguments_object(self) -> dict[str, Any]:
+        """The arguments as a JSON object, for the APIs that send them as one: {} if the
+        model's text isn't one."""
+        try:
+            arguments = cast(object, json.loads(self.arguments))
+        except json.JSONDecodeError:
+            arguments = None
+        if not isinstance(arguments, dict):
+            logger.warning(
+                f"The arguments of a call to {self.name!r} are not a JSON object: sent as {{}}"
+            )
+            return {}
+        return cast(dict[str, Any], arguments)
 
 
 class ToolCall(BaseModel):
@@ -71,18 +79,15 @@ class ToolCall(BaseModel):
 
 class ChatCompletionMessage(BaseModel):
     role: Literal["system", "user", "assistant", "developer", "tool", "function"]
+    # Text only: a part of any other type fails validation
     content: (
-        str | ChatCompletionContentPart | list[ChatCompletionContentPart] | None
+        str | ChatCompletionMessageText | list[ChatCompletionMessageText] | None
     ) = None
     reasoning_content: str | None = None
     name: str | None = None
     tool_calls: list[ToolCall] | None = None
     tool_call_id: str | None = None
     function_call: dict[str, Any] | None = None
-
-
-class BenchChatCompletionMessage(ChatCompletionMessage):
-    pass
 
 
 class TopLogprobItem(BaseModel):
@@ -144,7 +149,6 @@ class ChatCompletionResponse(BaseModel):
     model: str
     choices: list[ChatCompletionChoice | StreamingChoiceResponse]
     usage: Usage | None = None
-    service_tier: str | None = None
 
 
 class GenerationStats(BaseModel):
@@ -173,6 +177,8 @@ class ChatCompletionRequest(BaseModel):
     logprobs: bool | None = None
     top_logprobs: int | None = None
     max_tokens: int | None = None
+    # What OpenAI now calls max_tokens; it wins where both are given
+    max_completion_tokens: int | None = None
     n: int | None = None
     presence_penalty: float | None = None
     response_format: dict[str, Any] | None = None

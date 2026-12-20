@@ -42,6 +42,7 @@ class OllamaMessage(BaseModel, frozen=True):
     tool_calls: list[OllamaToolCall] | None = None
     name: str | None = None
     tool_name: str | None = None
+    # Declared only so that a message with images is refused, not answered without them
     images: list[str] | None = None
 
 
@@ -52,6 +53,10 @@ class OllamaOptions(BaseModel, frozen=True):
     top_k: int | None = None
     stop: str | list[str] | None = None
     seed: int | None = None
+    min_p: float | None = None
+    repeat_penalty: float | None = None
+    presence_penalty: float | None = None
+    frequency_penalty: float | None = None
 
 
 class OllamaChatRequest(BaseModel, frozen=True):
@@ -75,6 +80,7 @@ class OllamaGenerateRequest(BaseModel, frozen=True):
     keep_alive: str | int | None = None
     think: bool | None = None
     raw: bool = False
+    # Declared only so that a request with images is refused, not answered without them
     images: list[str] | None = None
 
 

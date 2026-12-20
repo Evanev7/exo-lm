@@ -3,11 +3,8 @@
 import json
 import re
 from collections.abc import AsyncGenerator
-from typing import Any
+from typing import Any, Literal
 
-import httpx
-
-from exo.api.adapters.chat_completions import fetch_image_url
 from exo.api.collected_response import GenerationFailedError, request_error
 from exo.api.types import FinishReason, Usage
 from exo.api.types.claude_api import (
@@ -17,7 +14,6 @@ from exo.api.types.claude_api import (
     ClaudeContentBlockStopEvent,
     ClaudeErrorDetail,
     ClaudeErrorEvent,
-    ClaudeImageBlock,
     ClaudeInputJsonDelta,
     ClaudeMessageDelta,
     ClaudeMessageDeltaEvent,
@@ -36,7 +32,6 @@ from exo.api.types.claude_api import (
     ClaudeToolUseBlock,
     ClaudeUsage,
 )
-from exo.log import logger
 from exo.types.chunks import (
     ErrorChunk,
     PrefillProgressChunk,
@@ -45,7 +40,6 @@ from exo.types.chunks import (
 )
 from exo.types.common import CommandId
 from exo.types.text_generation import (
-    Base64Image,
     ChatTemplateValue,
     InputMessage,
     InputMessageContent,
@@ -70,14 +64,15 @@ def finish_reason_to_claude_stop_reason(
 
 
 def _extract_tool_result_text(block: ClaudeToolResultBlock) -> str:
-    """Extract plain text from a tool_result content field."""
+    """The text of a tool_result, marked as an error where the tool failed: chat templates
+    have no field for that."""
     if block.content is None:
-        return ""
-    if isinstance(block.content, str):
-        return block.content
-    return "".join(
-        sub.text for sub in block.content if isinstance(sub, ClaudeTextBlock)
-    )
+        text = ""
+    elif isinstance(block.content, str):
+        text = block.content
+    else:
+        text = "".join(sub.text for sub in block.content)
+    return f"Error: {text}" if block.is_error else text
 
 
 # Matches "x-anthropic-billing-header: ...;" (with optional trailing newline)
@@ -96,28 +91,12 @@ def _strip_volatile_headers(text: str) -> str:
     return _VOLATILE_HEADER_RE.sub("", text)
 
 
-async def handle_image_block(block: ClaudeImageBlock) -> Base64Image | None:
-    if block.source.type == "base64" and block.source.data:
-        return Base64Image(block.source.data)
-    if block.source.type == "url" and block.source.url:
-        try:
-            return await fetch_image_url(block.source.url)
-        # httpx.InvalidURL is not an HTTPError
-        except (httpx.HTTPError, httpx.InvalidURL):
-            logger.opt(exception=True).warning(
-                f"Failed to fetch image at {block.source.url}"
-            )
-
-    return None
-
-
-async def claude_request_to_text_generation(
+def claude_request_to_text_generation(
     request: ClaudeMessagesRequest,
 ) -> TextGenerationTaskParams:
     # Handle system message
     instructions: str | None = None
     chat_template_messages: list[dict[str, ChatTemplateValue]] = []
-    images: list[Base64Image] = []
 
     if request.system:
         if isinstance(request.system, str):
@@ -147,15 +126,10 @@ async def claude_request_to_text_generation(
         thinking_parts: list[str] = []
         tool_calls: list[dict[str, Any]] = []
         tool_results: list[ClaudeToolResultBlock] = []
-        has_images = False
 
         for block in msg.content:
             if isinstance(block, ClaudeTextBlock):
                 text_parts.append(block.text)
-            elif isinstance(block, ClaudeImageBlock):
-                if (img := await handle_image_block(block)) is not None:
-                    has_images = True
-                    images.append(img)
             elif isinstance(block, ClaudeThinkingBlock):
                 thinking_parts.append(block.thinking)
             elif isinstance(block, ClaudeToolUseBlock):
@@ -171,14 +145,6 @@ async def claude_request_to_text_generation(
                 )
             else:
                 tool_results.append(block)
-                if isinstance(block.content, list):
-                    for sub in block.content:
-                        if (
-                            isinstance(sub, ClaudeImageBlock)
-                            and (img := await handle_image_block(sub)) is not None
-                        ):
-                            has_images = True
-                            images.append(img)
 
         content = "".join(text_parts)
         reasoning_content = "".join(thinking_parts) if thinking_parts else None
@@ -208,17 +174,9 @@ async def claude_request_to_text_generation(
                         "content": _extract_tool_result_text(tr),
                     }
                 )
-        elif has_images:
-            multimodal_content: list[dict[str, Any]] = []
-            for block in msg.content:
-                if isinstance(block, ClaudeTextBlock):
-                    multimodal_content.append({"type": "text", "text": block.text})
-                elif isinstance(block, ClaudeImageBlock):
-                    multimodal_content.append({"type": "image"})
-            chat_msg = {"role": msg.role, "content": multimodal_content}
-            if reasoning_content:
-                chat_msg["reasoning_content"] = reasoning_content
-            chat_template_messages.append(chat_msg)
+            # Text sent beside the results follows them, as the user's
+            if content:
+                chat_template_messages.append({"role": msg.role, "content": content})
         else:
             chat_msg = {"role": msg.role, "content": content}
             if reasoning_content:
@@ -227,7 +185,10 @@ async def claude_request_to_text_generation(
 
     # Convert Claude tool definitions to OpenAI-style function tools
     tools: list[dict[str, Any]] | None = None
-    if request.tools:
+    # tool_choice "none": the model is not shown the tools, so it can't call one
+    if request.tools and (
+        request.tool_choice is None or request.tool_choice.type != "none"
+    ):
         tools = [
             {
                 "type": "function",
@@ -258,7 +219,6 @@ async def claude_request_to_text_generation(
         tools=tools,
         enable_thinking=enable_thinking,
         chat_template_messages=chat_template_messages or None,
-        images=images,
     )
 
 
@@ -282,9 +242,8 @@ async def collect_claude_response(
         ErrorChunk | ToolCallChunk | TokenChunk | PrefillProgressChunk
     ],
 ) -> AsyncGenerator[str]:
-    # This is an AsyncGenerator[str] rather than returning a ChatCompletionReponse because
-    # FastAPI handles the cancellation better but wouldn't auto-serialize for some reason
-    """Collect all token chunks and return a single ClaudeMessagesResponse."""
+    """The whole reply as one ClaudeMessagesResponse, for a CollectedResponse: raises
+    GenerationFailedError if the generation fails."""
     text_parts: list[str] = []
     thinking_parts: list[str] = []
     tool_use_blocks: list[ClaudeToolUseBlock] = []
@@ -308,7 +267,7 @@ async def collect_claude_response(
                     ClaudeToolUseBlock(
                         id=f"toolu_{tool.id}",
                         name=tool.name,
-                        input=json.loads(tool.arguments),
+                        input=tool.arguments_object(),
                     )
                 )
             stop_reason = "tool_use"
@@ -374,13 +333,24 @@ async def generate_claude_stream(
     output_tokens = 0
     stop_reason: ClaudeStopReason | None = None
     last_usage: Usage | None = None
+    # Blocks are numbered in order, and each is stopped before the next starts
     next_block_index = 0
+    # The text or thinking block being streamed, if one is open
+    open_block: tuple[Literal["text", "thinking"], int] | None = None
 
-    # Track whether we've started thinking/text blocks
-    thinking_block_started = False
-    thinking_block_index = -1
-    text_block_started = False
-    text_block_index = -1
+    def start_block(
+        block: ClaudeTextBlock | ClaudeThinkingBlock | ClaudeToolUseBlock,
+    ) -> str:
+        nonlocal next_block_index
+        event = ClaudeContentBlockStartEvent(
+            index=next_block_index, content_block=block
+        )
+        next_block_index += 1
+        return f"event: content_block_start\ndata: {event.model_dump_json()}\n\n"
+
+    def stop_block(index: int) -> str:
+        event = ClaudeContentBlockStopEvent(index=index)
+        return f"event: content_block_stop\ndata: {event.model_dump_json()}\n\n"
 
     async for chunk in chunk_stream:
         if isinstance(chunk, PrefillProgressChunk):
@@ -404,96 +374,61 @@ async def generate_claude_stream(
 
         if isinstance(chunk, ToolCallChunk):
             stop_reason = "tool_use"
+            if open_block is not None:
+                yield stop_block(open_block[1])
+                open_block = None
 
-            # Emit tool_use content blocks
             for tool in chunk.tool_calls:
-                tool_id = f"toolu_{tool.id}"
-                tool_input_json = tool.arguments
-
-                # content_block_start for tool_use
-                tool_block_start = ClaudeContentBlockStartEvent(
-                    index=next_block_index,
-                    content_block=ClaudeToolUseBlock(
-                        id=tool_id, name=tool.name, input={}
+                index = next_block_index
+                yield start_block(
+                    ClaudeToolUseBlock(id=f"toolu_{tool.id}", name=tool.name, input={})
+                )
+                # The input as the non-streaming response has it
+                tool_delta_event = ClaudeContentBlockDeltaEvent(
+                    index=index,
+                    delta=ClaudeInputJsonDelta(
+                        partial_json=json.dumps(tool.arguments_object())
                     ),
                 )
-                yield f"event: content_block_start\ndata: {tool_block_start.model_dump_json()}\n\n"
-
-                # content_block_delta with input_json_delta
-                tool_delta_event = ClaudeContentBlockDeltaEvent(
-                    index=next_block_index,
-                    delta=ClaudeInputJsonDelta(partial_json=tool_input_json),
-                )
                 yield f"event: content_block_delta\ndata: {tool_delta_event.model_dump_json()}\n\n"
-
-                # content_block_stop
-                tool_block_stop = ClaudeContentBlockStopEvent(index=next_block_index)
-                yield f"event: content_block_stop\ndata: {tool_block_stop.model_dump_json()}\n\n"
-
-                next_block_index += 1
+                yield stop_block(index)
             continue
 
         output_tokens += 1  # Count each chunk as one token
 
-        if chunk.is_thinking:
-            # Start thinking block on first thinking token
-            if not thinking_block_started:
-                thinking_block_started = True
-                thinking_block_index = next_block_index
-                next_block_index += 1
-                block_start = ClaudeContentBlockStartEvent(
-                    index=thinking_block_index,
-                    content_block=ClaudeThinkingBlock(thinking=""),
-                )
-                yield f"event: content_block_start\ndata: {block_start.model_dump_json()}\n\n"
-
-            delta_event = ClaudeContentBlockDeltaEvent(
-                index=thinking_block_index,
-                delta=ClaudeThinkingDelta(thinking=chunk.text),
+        # A chunk with no text (the one that only carries the finish) opens no block
+        if chunk.text:
+            kind: Literal["text", "thinking"] = (
+                "thinking" if chunk.is_thinking else "text"
             )
-            yield f"event: content_block_delta\ndata: {delta_event.model_dump_json()}\n\n"
-        else:
-            # Close thinking block when transitioning to text
-            if thinking_block_started and text_block_index == -1:
-                block_stop = ClaudeContentBlockStopEvent(index=thinking_block_index)
-                yield f"event: content_block_stop\ndata: {block_stop.model_dump_json()}\n\n"
-
-            # Start text block on first text token
-            if not text_block_started:
-                text_block_started = True
-                text_block_index = next_block_index
-                next_block_index += 1
-                block_start = ClaudeContentBlockStartEvent(
-                    index=text_block_index,
-                    content_block=ClaudeTextBlock(text=""),
+            if open_block is None or open_block[0] != kind:
+                if open_block is not None:
+                    yield stop_block(open_block[1])
+                open_block = (kind, next_block_index)
+                yield start_block(
+                    ClaudeThinkingBlock(thinking="")
+                    if chunk.is_thinking
+                    else ClaudeTextBlock(text="")
                 )
-                yield f"event: content_block_start\ndata: {block_start.model_dump_json()}\n\n"
 
             delta_event = ClaudeContentBlockDeltaEvent(
-                index=text_block_index,
-                delta=ClaudeTextDelta(text=chunk.text),
+                index=open_block[1],
+                delta=ClaudeThinkingDelta(thinking=chunk.text)
+                if chunk.is_thinking
+                else ClaudeTextDelta(text=chunk.text),
             )
             yield f"event: content_block_delta\ndata: {delta_event.model_dump_json()}\n\n"
 
         if chunk.finish_reason is not None:
             stop_reason = finish_reason_to_claude_stop_reason(chunk.finish_reason)
 
-    # Close any open blocks
-    if thinking_block_started and text_block_index == -1:
-        block_stop = ClaudeContentBlockStopEvent(index=thinking_block_index)
-        yield f"event: content_block_stop\ndata: {block_stop.model_dump_json()}\n\n"
+    if open_block is not None:
+        yield stop_block(open_block[1])
 
-    if text_block_started:
-        block_stop = ClaudeContentBlockStopEvent(index=text_block_index)
-        yield f"event: content_block_stop\ndata: {block_stop.model_dump_json()}\n\n"
-
-    if not thinking_block_started and not text_block_started:
-        empty_start = ClaudeContentBlockStartEvent(
-            index=0, content_block=ClaudeTextBlock(text="")
-        )
-        yield f"event: content_block_start\ndata: {empty_start.model_dump_json()}\n\n"
-        empty_stop = ClaudeContentBlockStopEvent(index=0)
-        yield f"event: content_block_stop\ndata: {empty_stop.model_dump_json()}\n\n"
+    # A reply with no content at all has an empty text block, as the non-streaming one does
+    if next_block_index == 0:
+        yield start_block(ClaudeTextBlock(text=""))
+        yield stop_block(0)
 
     # message_delta
     message_delta = ClaudeMessageDeltaEvent(

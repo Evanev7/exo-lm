@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import json
 from collections.abc import AsyncGenerator
-from typing import Any, cast
+from http import HTTPStatus
+from typing import Any
+
+from fastapi import HTTPException
 
 from exo.api.collected_response import GenerationFailedError
 from exo.api.types.ollama_api import (
@@ -22,9 +25,7 @@ from exo.types.chunks import (
     TokenChunk,
     ToolCallChunk,
 )
-from exo.types.common import CommandId
 from exo.types.text_generation import (
-    Base64Image,
     InputMessage,
     InputMessageContent,
     TextGenerationTaskParams,
@@ -47,24 +48,15 @@ def _map_done_reason(
     return "stop"
 
 
-def _try_parse_json(value: str) -> dict[str, Any] | str:
-    try:
-        return cast(dict[str, Any] | str, json.loads(value))
-    except json.JSONDecodeError:
-        return value
-
-
 def _build_tool_calls(chunk: ToolCallChunk) -> list[OllamaToolCall]:
     tool_calls: list[OllamaToolCall] = []
     for index, tool in enumerate(chunk.tool_calls):
-        # tool.arguments is always str; try to parse as JSON dict for Ollama format
-        arguments: dict[str, Any] | str = _try_parse_json(tool.arguments)
         tool_calls.append(
             OllamaToolCall(
                 id=tool.id,
                 type="function",
                 function=OllamaToolFunction(
-                    name=tool.name, arguments=arguments, index=index
+                    name=tool.name, arguments=tool.arguments_object(), index=index
                 ),
             )
         )
@@ -82,6 +74,18 @@ def _get_usage(
     return (None, None)
 
 
+def _refuse_images() -> HTTPException:
+    return HTTPException(
+        status_code=HTTPStatus.BAD_REQUEST,
+        detail="This server takes text only: the request has images",
+    )
+
+
+def _error_line(chunk: ErrorChunk) -> str:
+    """A failed generation, as Ollama ends a stream with one"""
+    return json.dumps({"error": chunk.error_message}) + "\n"
+
+
 def ollama_request_to_text_generation(
     request: OllamaChatRequest,
 ) -> TextGenerationTaskParams:
@@ -89,15 +93,12 @@ def ollama_request_to_text_generation(
     instructions: str | None = None
     input_messages: list[InputMessage] = []
     chat_template_messages: list[dict[str, Any]] = []
-    images: list[Base64Image] = []
     tool_message_index = 0
 
     for msg in request.messages:
-        content = msg.content or ""
-        has_images = False
         if msg.images:
-            images.extend(map(Base64Image, msg.images))
-            has_images = True
+            raise _refuse_images()
+        content = msg.content or ""
 
         if msg.role == "system":
             if instructions is None:
@@ -114,18 +115,6 @@ def ollama_request_to_text_generation(
                 InputMessage(role=msg.role, content=InputMessageContent(content))
             )
 
-        if has_images:
-            multimodal: list[dict[str, Any]] = [
-                {"type": "image"} for _ in (msg.images or [])
-            ]
-            if content:
-                multimodal.append({"type": "text", "text": content})
-            chat_template_messages.append({"role": msg.role, "content": multimodal})
-            if msg.role in ("user", "assistant"):
-                input_messages.append(
-                    InputMessage(role=msg.role, content=InputMessageContent(content))
-                )
-            continue
         dumped: dict[str, Any] = {"role": msg.role, "content": content}
         if msg.thinking is not None:
             dumped["thinking"] = msg.thinking
@@ -171,49 +160,42 @@ def ollama_request_to_text_generation(
         top_k=options.top_k if options else None,
         stop=options.stop if options else None,
         seed=options.seed if options else None,
+        min_p=options.min_p if options else None,
+        repetition_penalty=options.repeat_penalty if options else None,
+        presence_penalty=options.presence_penalty if options else None,
+        frequency_penalty=options.frequency_penalty if options else None,
         stream=request.stream,
         tools=request.tools,
         enable_thinking=request.think,
         chat_template_messages=chat_template_messages or None,
-        images=images,
     )
 
 
 async def generate_ollama_chat_stream(
-    _command_id: CommandId,
+    model: str,
     chunk_stream: AsyncGenerator[
         ErrorChunk | ToolCallChunk | TokenChunk | PrefillProgressChunk
     ],
 ) -> AsyncGenerator[str]:
-    """Generate streaming responses in Ollama format (newline-delimited JSON)."""
-    thinking_parts: list[str] = []
-
+    """Generate streaming responses in Ollama format (newline-delimited JSON), for the model
+    as the request named it."""
     async for chunk in chunk_stream:
         match chunk:
             case PrefillProgressChunk():
                 continue
 
             case ErrorChunk():
-                error_response = OllamaChatResponse(
-                    model=str(chunk.model),
-                    message=OllamaMessage(
-                        role="assistant", content=chunk.error_message
-                    ),
-                    done=True,
-                    done_reason="error",
-                )
-                yield f"{error_response.model_dump_json(exclude_none=True)}\n"
+                yield _error_line(chunk)
                 return
 
             case ToolCallChunk():
                 prompt_eval, eval_count = _get_usage(chunk)
                 response = OllamaChatResponse(
-                    model=str(chunk.model),
+                    model=model,
                     message=OllamaMessage(
                         role="assistant",
                         content="",
                         tool_calls=_build_tool_calls(chunk),
-                        thinking="".join(thinking_parts) if thinking_parts else None,
                     ),
                     done=True,
                     done_reason="tool_call",
@@ -227,9 +209,8 @@ async def generate_ollama_chat_stream(
                 done = chunk.finish_reason is not None
 
                 if chunk.is_thinking:
-                    thinking_parts.append(chunk.text)
                     response = OllamaChatResponse(
-                        model=str(chunk.model),
+                        model=model,
                         message=OllamaMessage(
                             role="assistant", content="", thinking=chunk.text
                         ),
@@ -239,7 +220,7 @@ async def generate_ollama_chat_stream(
                 elif done:
                     prompt_eval, eval_count = _get_usage(chunk)
                     response = OllamaChatResponse(
-                        model=str(chunk.model),
+                        model=model,
                         message=OllamaMessage(
                             role="assistant",
                             content=chunk.text,
@@ -252,7 +233,7 @@ async def generate_ollama_chat_stream(
                     yield f"{response.model_dump_json(exclude_none=True)}\n"
                 else:
                     response = OllamaChatResponse(
-                        model=str(chunk.model),
+                        model=model,
                         message=OllamaMessage(role="assistant", content=chunk.text),
                         done=False,
                     )
@@ -263,20 +244,16 @@ async def generate_ollama_chat_stream(
 
 
 async def collect_ollama_chat_response(
-    _command_id: CommandId,
+    model: str,
     chunk_stream: AsyncGenerator[
         ErrorChunk | ToolCallChunk | TokenChunk | PrefillProgressChunk
     ],
 ) -> AsyncGenerator[str]:
-    """Collect streaming chunks into a single non-streaming Ollama response.
-
-    Returns an AsyncGenerator[str] (single yield) for consistency with FastAPI
-    StreamingResponse cancellation handling.
-    """
+    """The whole reply as one Ollama chat response, for a CollectedResponse: raises
+    GenerationFailedError if the generation fails."""
     text_parts: list[str] = []
     thinking_parts: list[str] = []
     tool_calls: list[OllamaToolCall] = []
-    model: str | None = None
     finish_reason: str | None = None
     prompt_eval_count: int | None = None
     eval_count: int | None = None
@@ -290,8 +267,6 @@ async def collect_ollama_chat_response(
                 raise GenerationFailedError(chunk.error)
 
             case TokenChunk():
-                if model is None:
-                    model = str(chunk.model)
                 if chunk.is_thinking:
                     thinking_parts.append(chunk.text)
                 else:
@@ -301,15 +276,12 @@ async def collect_ollama_chat_response(
                     prompt_eval_count, eval_count = _get_usage(chunk)
 
             case ToolCallChunk():
-                if model is None:
-                    model = str(chunk.model)
                 tool_calls.extend(_build_tool_calls(chunk))
                 finish_reason = chunk.finish_reason
                 prompt_eval_count, eval_count = _get_usage(chunk)
 
     combined_text = "".join(text_parts)
     combined_thinking = "".join(thinking_parts) if thinking_parts else None
-    assert model is not None
 
     yield OllamaChatResponse(
         model=model,
@@ -334,18 +306,12 @@ def ollama_generate_request_to_text_generation(
     request: OllamaGenerateRequest,
 ) -> TextGenerationTaskParams:
     """Convert Ollama generate request to exo's internal text generation format."""
+    if request.images:
+        raise _refuse_images()
     chat_template_messages: list[dict[str, Any]] = []
-    images: list[Base64Image] = []
     if request.system:
         chat_template_messages.append({"role": "system", "content": request.system})
-    if request.images:
-        images.extend(map(Base64Image, request.images))
-        multimodal: list[dict[str, Any]] = [{"type": "image"} for _ in request.images]
-        if request.prompt:
-            multimodal.append({"type": "text", "text": request.prompt})
-        chat_template_messages.append({"role": "user", "content": multimodal})
-    else:
-        chat_template_messages.append({"role": "user", "content": request.prompt})
+    chat_template_messages.append({"role": "user", "content": request.prompt})
 
     options = request.options
     return TextGenerationTaskParams(
@@ -358,42 +324,38 @@ def ollama_generate_request_to_text_generation(
         top_k=options.top_k if options else None,
         stop=options.stop if options else None,
         seed=options.seed if options else None,
+        min_p=options.min_p if options else None,
+        repetition_penalty=options.repeat_penalty if options else None,
+        presence_penalty=options.presence_penalty if options else None,
+        frequency_penalty=options.frequency_penalty if options else None,
         stream=request.stream,
         enable_thinking=request.think,
         chat_template_messages=chat_template_messages or None,
-        images=images,
     )
 
 
 async def generate_ollama_generate_stream(
-    _command_id: CommandId,
+    model: str,
     chunk_stream: AsyncGenerator[
         ErrorChunk | ToolCallChunk | TokenChunk | PrefillProgressChunk
     ],
 ) -> AsyncGenerator[str]:
-    """Generate streaming responses for /api/generate in Ollama NDJSON format."""
-    thinking_parts: list[str] = []
-
+    """Generate streaming responses for /api/generate in Ollama NDJSON format, for the model
+    as the request named it."""
     async for chunk in chunk_stream:
         match chunk:
             case PrefillProgressChunk():
                 continue
 
             case ErrorChunk():
-                resp = OllamaGenerateResponse(
-                    model=str(chunk.model),
-                    response="",
-                    done=True,
-                    done_reason="error",
-                )
-                yield f"{resp.model_dump_json(exclude_none=True)}\n"
+                yield _error_line(chunk)
                 return
 
             case ToolCallChunk():
                 # generate endpoint doesn't support tools; emit as done
                 prompt_eval, eval_count = _get_usage(chunk)
                 resp = OllamaGenerateResponse(
-                    model=str(chunk.model),
+                    model=model,
                     response="",
                     done=True,
                     done_reason="stop",
@@ -407,9 +369,8 @@ async def generate_ollama_generate_stream(
                 done = chunk.finish_reason is not None
 
                 if chunk.is_thinking:
-                    thinking_parts.append(chunk.text)
                     resp = OllamaGenerateResponse(
-                        model=str(chunk.model),
+                        model=model,
                         response="",
                         thinking=chunk.text,
                         done=False,
@@ -418,7 +379,7 @@ async def generate_ollama_generate_stream(
                 elif done:
                     prompt_eval, eval_count = _get_usage(chunk)
                     resp = OllamaGenerateResponse(
-                        model=str(chunk.model),
+                        model=model,
                         response=chunk.text,
                         done=True,
                         done_reason=_map_done_reason(chunk.finish_reason),
@@ -428,7 +389,7 @@ async def generate_ollama_generate_stream(
                     yield f"{resp.model_dump_json(exclude_none=True)}\n"
                 else:
                     resp = OllamaGenerateResponse(
-                        model=str(chunk.model),
+                        model=model,
                         response=chunk.text,
                         done=False,
                     )
@@ -439,15 +400,15 @@ async def generate_ollama_generate_stream(
 
 
 async def collect_ollama_generate_response(
-    _command_id: CommandId,
+    model: str,
     chunk_stream: AsyncGenerator[
         ErrorChunk | ToolCallChunk | TokenChunk | PrefillProgressChunk
     ],
 ) -> AsyncGenerator[str]:
-    """Collect chunks into a single non-streaming /api/generate response."""
+    """The whole reply as one /api/generate response, for a CollectedResponse: raises
+    GenerationFailedError if the generation fails."""
     text_parts: list[str] = []
     thinking_parts: list[str] = []
-    model: str | None = None
     finish_reason: str | None = None
     prompt_eval_count: int | None = None
     eval_count: int | None = None
@@ -459,8 +420,6 @@ async def collect_ollama_generate_response(
             case ErrorChunk():
                 raise GenerationFailedError(chunk.error)
             case TokenChunk():
-                if model is None:
-                    model = str(chunk.model)
                 if chunk.is_thinking:
                     thinking_parts.append(chunk.text)
                 else:
@@ -469,12 +428,9 @@ async def collect_ollama_generate_response(
                     finish_reason = chunk.finish_reason
                     prompt_eval_count, eval_count = _get_usage(chunk)
             case ToolCallChunk():
-                if model is None:
-                    model = str(chunk.model)
                 finish_reason = chunk.finish_reason
                 prompt_eval_count, eval_count = _get_usage(chunk)
 
-    assert model is not None
     yield OllamaGenerateResponse(
         model=model,
         response="".join(text_parts),
