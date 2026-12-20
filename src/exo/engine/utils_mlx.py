@@ -113,9 +113,7 @@ def load_model_checked(model_path: Path) -> nn.Module:
 def load_mlx_items(
     spec: ModelSpec,
     group: mx.distributed.Group | None,
-) -> Generator[
-    ModelLoadingResponse, None, tuple[Model, TokenizerWrapper]
-]:
+) -> Generator[ModelLoadingResponse, None, tuple[Model, TokenizerWrapper]]:
     """Load this rank's part of the model, and its tokenizer, reporting
     progress layer by layer."""
     model_path = spec.model_path
