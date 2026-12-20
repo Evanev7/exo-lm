@@ -159,7 +159,7 @@ class TextArgs(BaseModelArgs):
 
     @classmethod
     def from_dict(cls, params: dict[str, object]) -> Self:
-        return cast(Self, super().from_dict(params))  # pyright: ignore[reportUnknownMemberType]
+        return cast(Self, super().from_dict(params))
 
     @property
     def eos_id(self) -> int:
@@ -203,7 +203,7 @@ class ModelArgs(BaseModelArgs):
     def from_dict(cls, params: dict[str, object]) -> Self:
         if "text_config" not in params:
             params = {**params, "text_config": params}
-        return cast(Self, super().from_dict(params))  # pyright: ignore[reportUnknownMemberType]
+        return cast(Self, super().from_dict(params))
 
 
 # ----------------------------------------------------------------------------- norms

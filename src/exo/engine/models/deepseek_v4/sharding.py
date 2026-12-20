@@ -163,7 +163,7 @@ class DeepseekV4ShardingStrategy(TensorParallelShardingStrategy):
             # Head-parallel attention with interleaved-per-group sharding.
             _shard_v4_attention_heads(layer.attn, self.N, self.group.rank())
             self.sharded_to_all_linear_in_place(layer.attn.wo_a)
-            layer.attn.wo_b = _AllSumLinear(layer.attn.wo_b, self.group)  # pyright: ignore[reportAttributeAccessIssue]
+            layer.attn.wo_b = _AllSumLinear(layer.attn.wo_b, self.group)
 
             ffn = layer.ffn
             if getattr(ffn, "shared_experts", None) is not None:

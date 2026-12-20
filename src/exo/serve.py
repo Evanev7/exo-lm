@@ -32,7 +32,7 @@ _FAILURE_FLUSH_SECONDS = 1.0
 def serve_api(app: "FastAPI", args: "Args", streams: "Streams") -> None:
     """Serve the API from a thread of its own, for as long as the process lives. Returns
     once it is listening."""
-    from hypercorn.asyncio import serve  # pyright: ignore[reportUnknownVariableType]
+    from hypercorn.asyncio import serve
     from hypercorn.config import Config
 
     config = Config()

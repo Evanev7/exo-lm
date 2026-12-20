@@ -416,7 +416,7 @@ def trim_cache(
                 raise ValueError(f"Cannot trim {type(c).__name__} without a snapshot")
             restored = copy_snapshot_entry(snapshot.states[i])
             assert restored is not None
-            cache[i] = restored  # pyright: ignore[reportIndexIssue]
+            cache[i] = restored
             continue
         # DeepSeek V4's cache can't trim its compressor state (its trim() is a no-op), so it
         # is restored from the snapshot like the other non-trimmable entries.
@@ -424,11 +424,11 @@ def trim_cache(
             if snapshot is not None and snapshot.states[i] is not None:
                 restored = copy_snapshot_entry(snapshot.states[i])
                 if restored is not None:
-                    cache[i] = restored  # pyright: ignore[reportIndexIssue]
+                    cache[i] = restored
             elif isinstance(c, (ArraysCache, RotatingKVCache)):
                 _clear_non_trimmable(c)
             elif isinstance(c, DeepseekV4Cache):
-                cache[i] = DeepseekV4Cache(c.local.max_size)  # pyright: ignore[reportIndexIssue, reportUnknownArgumentType, reportUnknownMemberType]
+                cache[i] = DeepseekV4Cache(c.local.max_size)
             else:
                 # CacheList without a snapshot — zero each inner cache's state
                 assert isinstance(c, CacheList)
@@ -465,7 +465,7 @@ def _entry_length(
         return c.offset
     # For CacheList
     if hasattr(c, "size"):
-        return int(c.size())  # pyright: ignore[reportAttributeAccessIssue, reportUnknownArgumentType, reportUnknownMemberType]
+        return int(c.size())
     return 0
 
 
@@ -506,7 +506,7 @@ def make_kv_cache(
 
     if hasattr(model, "make_cache"):
         logger.info("Using MLX LM's make cache")
-        return cast(KVCacheType, model.make_cache())  # pyright: ignore[reportUnknownMemberType]
+        return cast(KVCacheType, model.make_cache())
 
     if max_kv_size is None:
         if KV_CACHE_BITS is None:

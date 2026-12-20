@@ -410,7 +410,7 @@ class Attention(nn.Module):
         if kv_cache is not None:
             keys, values = cast(
                 tuple[mx.array, mx.array],
-                kv_cache.update_and_fetch(keys, values),  # pyright: ignore[reportUnknownMemberType]
+                kv_cache.update_and_fetch(keys, values),
             )
         num_keys = keys.shape[2]
         distances = key_distances(kv_cache, length, num_keys)

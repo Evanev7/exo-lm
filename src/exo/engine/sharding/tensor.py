@@ -19,17 +19,17 @@ def patch_tensor_model[T](model: T) -> T:
         *args: object,
         **kwargs: object,
     ) -> mx.array:
-        logits: mx.array = original_call(self, *args, **kwargs)  # pyright: ignore[reportAny]
+        logits: mx.array = original_call(self, *args, **kwargs)
         cache = call_signature.bind_partial(self, *args, **kwargs).arguments.get(
             "cache", None
         )
 
         # Add dependency to last cache entry to ensure distributed ops are evaluated
-        if cache is not None and len(cache) > 0:  # pyright: ignore[reportAny]
-            last = cache[-1]  # pyright: ignore[reportAny]
-            dep_cache = last[0] if hasattr(last, "caches") else last  # pyright: ignore[reportAny]
+        if cache is not None and len(cache) > 0:
+            last = cache[-1]
+            dep_cache = last[0] if hasattr(last, "caches") else last
             if hasattr(dep_cache, "keys"):
-                dep_cache.keys = mx.depends(dep_cache.keys, logits)  # pyright: ignore[reportAny]
+                dep_cache.keys = mx.depends(dep_cache.keys, logits)
 
         return logits
 

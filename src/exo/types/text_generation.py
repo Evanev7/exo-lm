@@ -71,16 +71,16 @@ class Base64Image(TruncatingString):
     truncate_length = 10
 
 
-def _wrap_chat_value(x: Any) -> Any:  # pyright: ignore[reportAny]
+def _wrap_chat_value(x: Any) -> Any:
     if isinstance(x, (InputMessageContent, Base64Image)):
         return x
     if isinstance(x, str):
         return InputMessageContent(x)
     if isinstance(x, dict):
-        return {k: _wrap_chat_value(v) for k, v in x.items()}  # pyright: ignore[reportUnknownVariableType]
+        return {k: _wrap_chat_value(v) for k, v in x.items()}
     if isinstance(x, list):
-        return [_wrap_chat_value(i) for i in x]  # pyright: ignore[reportUnknownVariableType]
-    return x  # pyright: ignore[reportAny]
+        return [_wrap_chat_value(i) for i in x]
+    return x
 
 
 type ChatTemplateValue = Annotated[
@@ -93,7 +93,7 @@ type ChatTemplateValue = Annotated[
     | float
     | MessageRole
     | bool,
-    WrapValidator(lambda a, b: b(_wrap_chat_value(a))),  # pyright: ignore[reportAny]
+    WrapValidator(lambda a, b: b(_wrap_chat_value(a))),
 ]
 
 

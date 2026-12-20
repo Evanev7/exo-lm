@@ -50,13 +50,13 @@ def load_tokenizer(
             TikTokenTokenizer,
         )
 
-    hf_tokenizer: Any = TikTokenTokenizer.from_pretrained(model_path)  # pyright: ignore[reportUnknownVariableType,reportUnknownMemberType]
+    hf_tokenizer: Any = TikTokenTokenizer.from_pretrained(model_path)
 
     # Patch encode to use internal tiktoken model directly
     # transformers 5.x has a bug in the encode->pad path for slow tokenizers
     def _patched_encode(text: str, **_kwargs: object) -> list[int]:
         # Pass allowed_special="all" to handle special tokens like <|im_user|>
-        return list(hf_tokenizer.model.encode(text, allowed_special="all"))  # pyright: ignore[reportUnknownMemberType,reportUnknownArgumentType]
+        return list(hf_tokenizer.model.encode(text, allowed_special="all"))
 
     hf_tokenizer.encode = _patched_encode
     return TokenizerWrapper(
@@ -92,11 +92,11 @@ def _parse_kimi_tool_calls(text: str) -> list[dict[str, Any]]:
         if func_args_match is None:
             raise ValueError("No tool call arguments found.")
         func_args = func_args_match.group(1)
-        arg_dct = json.loads(func_args)  # pyright: ignore[reportAny]
+        arg_dct = json.loads(func_args)
 
-        return {"id": tool_call_id, "name": func_name, "arguments": arg_dct}  # pyright: ignore[reportAny]
+        return {"id": tool_call_id, "name": func_name, "arguments": arg_dct}
 
     tool_matches = _tool_call_split_regex.findall(text)
     if tool_matches:
-        return [_parse_single_tool(match) for match in tool_matches]  # pyright: ignore[reportAny]
+        return [_parse_single_tool(match) for match in tool_matches]
     return [_parse_single_tool(text)]

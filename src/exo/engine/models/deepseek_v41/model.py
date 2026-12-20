@@ -110,7 +110,7 @@ class ModelArgs(BaseModelArgs):
                 **cast(dict[str, object], text_config),
                 "model_type": params["model_type"],
             }
-        return cast(Self, super().from_dict(params))  # pyright: ignore[reportUnknownMemberType]
+        return cast(Self, super().from_dict(params))
 
     def __post_init__(self) -> None:
         self.compress_ratios = tuple(self.compress_ratios)
@@ -460,7 +460,7 @@ def build_compressed_token_map(tokenizer_json: Path) -> tuple[list[int], int]:
             ]
         ),
     )
-    backend = cast(_Backend, Tokenizer.from_file(str(tokenizer_json)))  # pyright: ignore[reportUnknownMemberType]
+    backend = cast(_Backend, Tokenizer.from_file(str(tokenizer_json)))
     size = backend.get_vocab_size(with_added_tokens=True)
     key_to_new: dict[str, int] = {}
     lookup = [0] * size
@@ -683,7 +683,7 @@ class Engram(nn.Module):
     def attach(self, hasher: NgramHasher, table: HostEngramTable | None) -> None:
         self._hasher = hasher
         if table is not None:
-            self.embed._host = table  # pyright: ignore[reportPrivateUsage]
+            self.embed._host = table
 
     def _rows(self, inputs: mx.array, cache: "LayerCache", dtype: mx.Dtype) -> mx.array:
         hasher = self._hasher
@@ -1677,7 +1677,7 @@ class Model(nn.Module):
             attn.o_b_proj = shard_linear(attn.o_b_proj, "sharded-to-all", group=group)
             attn.num_heads //= size
             attn.o_groups //= size
-            attn._group_ids = mx.arange(attn.o_groups)[None]  # pyright: ignore[reportPrivateUsage]
+            attn._group_ids = mx.arange(attn.o_groups)[None]
             attn.sinks = attn.sinks[rank * attn.num_heads : (rank + 1) * attn.num_heads]
             layer.mlp.sharding_group = group
             switch_mlp = layer.mlp.experts.switch_mlp

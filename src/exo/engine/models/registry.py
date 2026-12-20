@@ -8,7 +8,7 @@ from typing import Any, cast, final
 
 from mlx import nn
 from mlx_lm.utils import (
-    _get_classes as mlx_lm_get_classes,  # pyright: ignore[reportPrivateUsage]
+    _get_classes as mlx_lm_get_classes,
 )
 
 from exo.engine.models.deepseek_v3.family import FAMILY as DEEPSEEK_V3

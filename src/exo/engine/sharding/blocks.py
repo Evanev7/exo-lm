@@ -10,7 +10,7 @@ class CustomMlxLayer(nn.Module):
 
     def __init__(self, original_layer: nn.Module):
         super().__init__()
-        dict.__setitem__(self, "_original_layer", original_layer)  # pyright: ignore[reportUnknownMemberType]
+        dict.__setitem__(self, "_original_layer", original_layer)
 
     @property
     def original_layer(self) -> nn.Module:

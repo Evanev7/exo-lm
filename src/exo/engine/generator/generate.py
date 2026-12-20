@@ -303,7 +303,7 @@ def prefill(
             assert pre_gen is not None
             restored = copy_snapshot_entry(pre_gen.states[i])
             if restored is not None:
-                cache[i] = restored  # pyright: ignore[reportIndexIssue]
+                cache[i] = restored
         else:
             assert not non_trimmable and not isinstance(c, SnapshotCache)
             c.trim(2)

@@ -25,7 +25,7 @@ from mlx import nn
 from mlx_lm.models.deepseek_v32 import ModelArgs as DeepseekV32ModelArgs
 from mlx_lm.models.deepseek_v32 import (
     MoEGate,
-    group_expert_select,  # pyright: ignore[reportUnknownVariableType]
+    group_expert_select,
 )
 from mlx_lm.models.glm_moe_dsa import Model as MlxLmModel
 from mlx_lm.models.glm_moe_dsa import ModelArgs
@@ -58,7 +58,7 @@ class Float32RouterGate(MoEGate):
 class Model(MlxLmModel):
     def __init__(self, config: ModelArgs) -> None:
         super().__init__(config)
-        layers = cast(list[nn.Module], self.model.layers)  # pyright: ignore[reportUnknownMemberType]
+        layers = cast(list[nn.Module], self.model.layers)
         for layer in layers:
             attention = cast(nn.Module, layer.self_attn)
             # Layers that reuse the previous layer's top-k ("shared") have no indexer.

@@ -10,7 +10,7 @@ import re
 from pathlib import Path
 from typing import Literal, cast
 
-from huggingface_hub import snapshot_download  # pyright: ignore[reportUnknownVariableType]
+from huggingface_hub import snapshot_download
 from huggingface_hub.errors import HFValidationError, LocalEntryNotFoundError
 
 from exo.types.base import FrozenModel
@@ -84,7 +84,7 @@ def resolve_model(model: str, revision: str | None = None) -> tuple[ModelId, Pat
     if path.is_dir():
         return model_id_from_path(path), path
     try:
-        snapshot = snapshot_download(model, revision=revision, local_files_only=True)  # pyright: ignore[reportUnknownMemberType]
+        snapshot = snapshot_download(model, revision=revision, local_files_only=True)
     except (LocalEntryNotFoundError, HFValidationError) as error:
         raise ModelConfigError(
             f"{model!r} is not a directory, and not a model in the Hugging Face cache "

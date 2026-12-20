@@ -130,6 +130,6 @@ def load_tokenizer(
 ) -> TokenizerWrapper:
     tokenizer = cast(
         PreTrainedTokenizerFast,
-        AutoTokenizer.from_pretrained(model_path),  # pyright: ignore[reportUnknownMemberType]
+        AutoTokenizer.from_pretrained(model_path),
     )
     return HyV3TokenizerWrapper(tokenizer, eos_token_ids)

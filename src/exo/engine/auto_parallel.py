@@ -52,7 +52,7 @@ def pipeline_auto_parallel(
     layers = layers[start_layer:end_layer]
     total = len(layers)
     for i, layer in enumerate(layers):
-        mx.eval(layer)  # pyright: ignore[reportArgumentType]
+        mx.eval(layer)
         mx.clear_cache()
         yield ModelLoadingResponse(layers_loaded=i, total=total)
 

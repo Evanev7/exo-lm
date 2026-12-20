@@ -308,7 +308,7 @@ async def collect_claude_response(
                     ClaudeToolUseBlock(
                         id=f"toolu_{tool.id}",
                         name=tool.name,
-                        input=json.loads(tool.arguments),  # pyright: ignore[reportAny]
+                        input=json.loads(tool.arguments),
                     )
                 )
             stop_reason = "tool_use"

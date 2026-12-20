@@ -43,7 +43,7 @@ def encode_messages(
     context: list[dict[str, Any]] | None = None,
     drop_thinking: bool = True,
     add_default_bos_token: bool = True,
-    tools: Any = None,  # pyright: ignore[reportAny]
+    tools: Any = None,
 ) -> str:
     # V3.2 (like V4) is `tool_conditional`: when tools are in play, prior-turn
     # reasoning_content must be retained so multi-step tool chains stay

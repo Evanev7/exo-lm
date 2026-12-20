@@ -156,7 +156,7 @@ def create_app(
     name = served_names[0]
 
     @app.exception_handler(HTTPException)
-    async def http_exception_handler(_: Request, exc: HTTPException) -> JSONResponse:  # pyright: ignore[reportUnusedFunction]
+    async def http_exception_handler(_: Request, exc: HTTPException) -> JSONResponse:
         error = ErrorResponse(
             error=ErrorInfo(
                 message=str(exc.detail),
@@ -208,7 +208,7 @@ def create_app(
     # --- the server ---------------------------------------------------------------------------
 
     @app.get("/health")
-    async def health() -> JSONResponse:  # pyright: ignore[reportUnusedFunction]
+    async def health() -> JSONResponse:
         """200 while the model takes requests (the server starts once it is loaded)"""
         if streams.failure is not None:
             raise HTTPException(
@@ -219,7 +219,7 @@ def create_app(
 
     @app.get("/models")
     @app.get("/v1/models")
-    async def list_models() -> ModelList:  # pyright: ignore[reportUnusedFunction]
+    async def list_models() -> ModelList:
         return ModelList(
             data=[
                 ModelListModel(
@@ -235,7 +235,7 @@ def create_app(
         )
 
     @app.post("/v1/cancel/{command_id}")
-    async def cancel(command_id: CommandId) -> CancelCommandResponse:  # pyright: ignore[reportUnusedFunction]
+    async def cancel(command_id: CommandId) -> CancelCommandResponse:
         if not streams.cancel(command_id):
             raise HTTPException(
                 status_code=HTTPStatus.NOT_FOUND,
@@ -255,7 +255,7 @@ def create_app(
     @app.post("/v1/chat/completions", response_model=None)
     async def chat_completions(
         payload: ChatCompletionRequest,
-    ) -> StreamingResponse | CollectedResponse:  # pyright: ignore[reportUnusedFunction]
+    ) -> StreamingResponse | CollectedResponse:
         stream = start(await chat_request_to_text_generation(payload))
         chunks = streams.chunks(stream)
         if payload.stream:
@@ -274,7 +274,7 @@ def create_app(
     @app.post("/bench/chat/completions", response_model=None)
     async def bench_chat_completions(
         payload: BenchChatCompletionRequest,
-    ) -> StreamingResponse | BenchChatCompletionResponse:  # pyright: ignore[reportUnusedFunction]
+    ) -> StreamingResponse | BenchChatCompletionResponse:
         """A chat completion whose text isn't parsed (no tool calls, no thinking), answered
         with the generation's statistics"""
         task_params = await chat_request_to_text_generation(payload)
@@ -346,7 +346,7 @@ def create_app(
     @app.post("/v1/responses", response_model=None)
     async def openai_responses(
         payload: ResponsesRequest,
-    ) -> StreamingResponse | CollectedResponse:  # pyright: ignore[reportUnusedFunction]
+    ) -> StreamingResponse | CollectedResponse:
         stream = start(await responses_request_to_text_generation(payload))
         chunks = streams.chunks(stream)
         if payload.stream:
@@ -362,7 +362,7 @@ def create_app(
     @app.post("/v1/messages", response_model=None)
     async def claude_messages(
         payload: ClaudeMessagesRequest,
-    ) -> StreamingResponse | CollectedResponse:  # pyright: ignore[reportUnusedFunction]
+    ) -> StreamingResponse | CollectedResponse:
         stream = start(await claude_request_to_text_generation(payload))
         chunks = streams.chunks(stream)
         if payload.stream:
@@ -379,7 +379,7 @@ def create_app(
     @app.post("/ollama/v1/chat/completions", response_model=None)
     async def ollama_chat(
         request: Request,
-    ) -> StreamingResponse | CollectedResponse:  # pyright: ignore[reportUnusedFunction]
+    ) -> StreamingResponse | CollectedResponse:
         payload = OllamaChatRequest.model_validate_json(await request.body())
         stream = start(ollama_request_to_text_generation(payload))
         chunks = streams.chunks(stream)
@@ -390,7 +390,7 @@ def create_app(
     @app.post("/ollama/api/generate", response_model=None)
     async def ollama_generate(
         request: Request,
-    ) -> StreamingResponse | CollectedResponse:  # pyright: ignore[reportUnusedFunction]
+    ) -> StreamingResponse | CollectedResponse:
         payload = OllamaGenerateRequest.model_validate_json(await request.body())
         stream = start(ollama_generate_request_to_text_generation(payload))
         chunks = streams.chunks(stream)
@@ -401,7 +401,7 @@ def create_app(
     @app.get("/ollama/api/tags")
     @app.get("/ollama/api/api/tags")
     @app.get("/ollama/api/v1/tags")
-    async def ollama_tags() -> OllamaTagsResponse:  # pyright: ignore[reportUnusedFunction]
+    async def ollama_tags() -> OllamaTagsResponse:
         now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         return OllamaTagsResponse(
             models=[
@@ -418,7 +418,7 @@ def create_app(
         )
 
     @app.post("/ollama/api/show")
-    async def ollama_show(request: Request) -> OllamaShowResponse:  # pyright: ignore[reportUnusedFunction]
+    async def ollama_show(request: Request) -> OllamaShowResponse:
         payload = OllamaShowRequest.model_validate_json(await request.body())
         model_name = payload.name or payload.model
         if not model_name:
@@ -446,7 +446,7 @@ def create_app(
         )
 
     @app.get("/ollama/api/ps")
-    async def ollama_ps() -> OllamaPsResponse:  # pyright: ignore[reportUnusedFunction]
+    async def ollama_ps() -> OllamaPsResponse:
         return OllamaPsResponse(
             models=[
                 OllamaPsModel(name=served_name, model=served_name, size=0)
@@ -457,7 +457,7 @@ def create_app(
     @app.head("/ollama/")
     @app.head("/ollama/api/version")
     @app.get("/ollama/api/version")
-    async def ollama_version() -> dict[str, str]:  # pyright: ignore[reportUnusedFunction]
+    async def ollama_version() -> dict[str, str]:
         return {"version": "1.0.0"}
 
     return app

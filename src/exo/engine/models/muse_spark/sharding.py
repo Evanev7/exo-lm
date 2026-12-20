@@ -112,7 +112,7 @@ def pipeline_parallel(
         text_model.layers[model_shard_meta.start_layer : model_shard_meta.end_layer],
     )
     for i, layer in enumerate(layers):
-        mx.eval(layer)  # pyright: ignore[reportArgumentType]
+        mx.eval(layer)
         mx.clear_cache()
         yield ModelLoadingResponse(layers_loaded=i, total=len(layers))
 

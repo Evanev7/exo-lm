@@ -154,11 +154,11 @@ class PipelineLastLayer(CustomMlxLayer):
                 # CacheList (used by MLA models like DeepSeekV32, GLM MoE DSA)
                 # doesn't have .keys directly; access via first sub-cache.
                 _cache = cache[0] if hasattr(cache, "caches") else cache
-                if hasattr(_cache, "keys"):  # pyright: ignore[reportAny]
+                if hasattr(_cache, "keys"):
                     _cache.keys = mx.depends(_cache.keys, output)
             mx.eval(output)
-            if cache is not None and hasattr(_cache, "keys"):  # pyright: ignore[reportPossiblyUnboundVariable]
-                mx.eval(_cache.keys)  # pyright: ignore[reportPossiblyUnboundVariable]
+            if cache is not None and hasattr(_cache, "keys"):
+                mx.eval(_cache.keys)
 
         if not self.is_prefill:
             # Wait for the other ranks on the CPU, as for the send and the receive: a GPU
@@ -176,13 +176,13 @@ class PipelineLastLayer(CustomMlxLayer):
 
 
 def set_pipeline_prefill(model: nn.Module, is_prefill: bool) -> None:
-    for layer in model.layers:  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+    for layer in model.layers:
         if isinstance(layer, (PipelineFirstLayer, PipelineLastLayer)):
             layer.is_prefill = is_prefill
 
 
 def set_pipeline_queue_sends(model: nn.Module, queue_sends: bool) -> None:
-    for layer in model.layers:  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+    for layer in model.layers:
         if isinstance(layer, PipelineLastLayer):
             layer.queue_sends = queue_sends
 

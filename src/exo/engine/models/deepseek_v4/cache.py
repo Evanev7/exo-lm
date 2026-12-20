@@ -10,7 +10,7 @@ from exo.engine.models.deepseek_v4.model import (
     DeepseekV4Cache,
 )
 from exo.engine.models.deepseek_v4.model import (
-    _CompressorBranch as CompressorBranch,  # pyright: ignore[reportPrivateUsage]
+    _CompressorBranch as CompressorBranch,
 )
 
 

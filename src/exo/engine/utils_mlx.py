@@ -123,7 +123,7 @@ def load_mlx_items(
             layers = get_layers(inner)
             total = len(layers)
             for i, layer in enumerate(layers):
-                mx.eval(layer)  # pyright: ignore[reportArgumentType]
+                mx.eval(layer)
                 yield ModelLoadingResponse(layers_loaded=i, total=total)
         except ValueError as e:
             logger.opt(exception=e).debug(
@@ -267,13 +267,13 @@ def _normalize_tool_calls(msg_dict: dict[str, Any]) -> None:
     if not tool_calls or not isinstance(tool_calls, list):
         return
 
-    for tc in tool_calls:  # pyright: ignore[reportUnknownVariableType]
+    for tc in tool_calls:
         if not isinstance(tc, dict):
             continue
-        func = tc.get("function")  # pyright: ignore[reportUnknownMemberType,reportUnknownVariableType]
+        func = tc.get("function")
         if not isinstance(func, dict):
             continue
-        args = func.get("arguments")  # pyright: ignore[reportUnknownMemberType,reportUnknownVariableType]
+        args = func.get("arguments")
         if isinstance(args, str):
             with contextlib.suppress(json.JSONDecodeError):
                 func["arguments"] = json.loads(args)
@@ -281,17 +281,17 @@ def _normalize_tool_calls(msg_dict: dict[str, Any]) -> None:
 
 def _collect_nested_property_names(schema: dict[str, Any]) -> set[str]:
     names: set[str] = set()
-    properties: dict[str, Any] = schema.get("properties", {})  # type: ignore[reportAny]
-    for prop_spec in properties.values():  # pyright: ignore[reportAny]
+    properties: dict[str, Any] = schema.get("properties", {})
+    for prop_spec in properties.values():
         if not isinstance(prop_spec, dict):
             continue
-        if prop_spec.get("type") == "array":  # type: ignore[reportAny]
-            items: dict[str, Any] | None = prop_spec.get("items")  # type: ignore[reportAny]
-            if isinstance(items, dict) and items.get("type") == "object":  # type: ignore[reportAny]
-                inner_props: dict[str, Any] = items.get("properties", {})  # type: ignore[reportAny]
-                for k in inner_props:  # pyright: ignore[reportUnknownVariableType]
-                    names.add(str(k))  # pyright: ignore[reportUnknownArgumentType]
-                names.update(_collect_nested_property_names(items))  # pyright: ignore[reportUnknownArgumentType]
+        if prop_spec.get("type") == "array":
+            items: dict[str, Any] | None = prop_spec.get("items")
+            if isinstance(items, dict) and items.get("type") == "object":
+                inner_props: dict[str, Any] = items.get("properties", {})
+                for k in inner_props:
+                    names.add(str(k))
+                names.update(_collect_nested_property_names(items))
     return names
 
 

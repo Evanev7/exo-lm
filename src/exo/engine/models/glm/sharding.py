@@ -29,11 +29,11 @@ class GLM4MoeLiteShardingStrategy(TensorParallelShardingStrategy):
         model: nn.Module,
     ) -> Generator[ModelLoadingResponse, None, nn.Module]:
         model = cast(GLM4MoeLiteModel, model)
-        total = len(model.layers)  # pyright: ignore[reportUnknownArgumentType, reportUnknownMemberType]
-        for i, layer in enumerate(model.layers):  # pyright: ignore[reportUnknownArgumentType, reportUnknownMemberType, reportUnknownVariableType]
+        total = len(model.layers)
+        for i, layer in enumerate(model.layers):
             layer = cast(Glm4MoeLiteDecoderLayer, layer)
             mx.eval(layer.parameters())
-            if layer.self_attn.q_lora_rank is None:  # pyright: ignore[reportUnnecessaryComparison]
+            if layer.self_attn.q_lora_rank is None:
                 layer.self_attn.q_proj = self.all_to_sharded_linear(
                     layer.self_attn.q_proj
                 )
