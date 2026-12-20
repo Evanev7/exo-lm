@@ -1,11 +1,12 @@
-"""The model families on the worker: sharding, prompt encoders, output parsers, tokenizer
-loaders and family-provided model classes, keyed by model_type.
+"""The model families: sharding, prompt encoders, output parsers, tokenizer loaders and
+family-provided model classes. `identify` asks them all what a loaded model is, once.
 
-The master-side part of each family (placement rules, EOS ids) is in ``spec_registry``,
+What is needed of a family before MLX is loaded (fast synch, EOS ids) is in ``spec_registry``,
 which this registry follows family for family.
 """
 
-from typing import Any, cast
+from dataclasses import dataclass
+from typing import Any, cast, final
 
 from mlx import nn
 from mlx_lm.utils import (
@@ -92,18 +93,14 @@ _ARCHITECTURES_BY_CLASS = _architectures_by_class()
 _MODEL_CLASSES_BY_MODEL_TYPE = _model_classes_by_model_type()
 
 
-def architecture_for_model_class(model_class: type) -> Architecture | None:
-    """The architecture registered for the class or, failing that, its nearest registered
-    base class."""
-    for cls in model_class.__mro__:
+def architecture_for_model(model: nn.Module) -> Architecture | None:
+    """The architecture registered for the model's class or, failing that, for its nearest
+    registered base class."""
+    for cls in type(model).__mro__:
         architecture = _ARCHITECTURES_BY_CLASS.get(cast(type[nn.Module], cls))
         if architecture is not None:
             return architecture
     return None
-
-
-def architecture_for_model(model: nn.Module) -> Architecture | None:
-    return architecture_for_model_class(type(model))
 
 
 def get_model_classes(config: dict[str, Any]) -> tuple[type[nn.Module], type]:
@@ -116,28 +113,23 @@ def get_model_classes(config: dict[str, Any]) -> tuple[type[nn.Module], type]:
     return mlx_lm_get_classes(config)
 
 
-def model_type_of(model: nn.Module) -> str | None:
-    """The config.json model_type a loaded model was built from (mlx-lm models keep it)."""
-    model_type: object = getattr(model, "model_type", None)
-    return model_type if isinstance(model_type, str) else None
+@final
+@dataclass(frozen=True)
+class ServedModel:
+    """What the loaded model is, as far as running requests on it goes: decided once, when it
+    is loaded, from its id, its config.json model_type and the class it loaded as."""
 
+    model_id: ModelId
+    architecture: Architecture | None
+    # Renders the prompt in place of the tokenizer's chat template
+    prompt_encoder: PromptEncoder | None
+    template_messages_hooks: tuple[TemplateMessagesHook, ...]
+    reasoning_effort_hook: ReasoningEffortHook | None
+    template_kwargs_hooks: tuple[TemplateKwargsHook, ...]
 
-def prompt_encoder_for(
-    task_params: TextGenerationTaskParams, model_type: str | None = None
-) -> PromptEncoder | None:
-    """The prompt encoder for the request's model. An encoder that lists model_types is
-    picked by the loaded model's type when that is known; the others (and every encoder,
-    when the type isn't known) by their applies_to on the request."""
-    for family in FAMILIES:
-        encoder = family.prompt_encoder
-        if encoder is None:
-            continue
-        if encoder.model_types and model_type is not None:
-            if model_type in encoder.model_types:
-                return encoder
-        elif encoder.applies_to(task_params):
-            return encoder
-    return None
+    # Whether a prompt keeps its think tags exactly as rendered: its prompt encoder says so,
+    # or, for a model rendered through its Jinja chat template, its architecture does
+    keeps_think_tags: bool
 
 
 # model_types whose architecture renders exact think tags through its Jinja chat template.
@@ -149,61 +141,50 @@ _EXACT_THINK_TAG_MODEL_TYPES = frozenset(
 )
 
 
-def keeps_think_tags(
-    task_params: TextGenerationTaskParams, model_type: str | None = None
-) -> bool:
-    """Whether the request's prompt keeps its think tags exactly as rendered: its prompt
-    encoder says so, or, for a model rendered through its Jinja chat template, its
-    architecture does."""
-    encoder = prompt_encoder_for(task_params, model_type)
-    if encoder is not None and encoder.exact_think_tags:
-        return True
-    return model_type in _EXACT_THINK_TAG_MODEL_TYPES
+def identify(model_id: ModelId, model: nn.Module) -> ServedModel:
+    """Find what the families say of the model. Their rules are tried family by family, in
+    FAMILIES' order. Most ask a request for its model's id; every request here is for this
+    model, so they are asked once."""
+    model_type: object = getattr(model, "model_type", None)  # mlx-lm models keep it
+    request = TextGenerationTaskParams(model=model_id, input=[])
 
+    def encodes(encoder: PromptEncoder | None) -> bool:
+        if encoder is None:
+            return False
+        # An encoder that lists model_types is picked by the loaded model's type alone
+        if encoder.model_types and isinstance(model_type, str):
+            return model_type in encoder.model_types
+        return encoder.applies_to(request)
 
-def model_type_keeps_think_tags(model_type: str | None) -> bool:
-    """Whether prompts for a loaded model of this type keep their think tags exactly as
-    rendered, for callers that have the prompt's token ids but not the request. Encoders that list model_types can say, and so can
-    architectures rendered through their Jinja chat template."""
-    return model_type is not None and (
-        model_type in _EXACT_THINK_TAG_MODEL_TYPES
-        or any(
-            encoder is not None
-            and model_type in encoder.model_types
-            and encoder.exact_think_tags
-            for encoder in (family.prompt_encoder for family in FAMILIES)
-        )
+    encoder = next(
+        (f.prompt_encoder for f in FAMILIES if encodes(f.prompt_encoder)), None
     )
-
-
-def template_messages_hooks_for(
-    task_params: TextGenerationTaskParams,
-) -> list[TemplateMessagesHook]:
-    return [
-        hook
-        for family in FAMILIES
-        if (hook := family.template_messages_hook) is not None
-        and hook.applies_to(task_params)
-    ]
-
-
-def reasoning_effort_hook_for(
-    task_params: TextGenerationTaskParams,
-) -> ReasoningEffortHook | None:
-    for family in FAMILIES:
-        hook = family.reasoning_effort_hook
-        if hook is not None and hook.applies_to(task_params):
-            return hook
-    return None
-
-
-def template_kwargs_for(task_params: TextGenerationTaskParams) -> dict[str, str]:
-    kwargs: dict[str, str] = {}
-    for family in FAMILIES:
-        hook: TemplateKwargsHook | None = family.template_kwargs_hook
-        if hook is not None and hook.applies_to(task_params):
-            kwargs.update(hook.kwargs(task_params))
-    return kwargs
+    return ServedModel(
+        model_id=model_id,
+        architecture=architecture_for_model(model),
+        prompt_encoder=encoder,
+        keeps_think_tags=(encoder is not None and encoder.exact_think_tags)
+        or model_type in _EXACT_THINK_TAG_MODEL_TYPES,
+        template_messages_hooks=tuple(
+            f.template_messages_hook
+            for f in FAMILIES
+            if f.template_messages_hook and f.template_messages_hook.applies_to(request)
+        ),
+        reasoning_effort_hook=next(
+            (
+                f.reasoning_effort_hook
+                for f in FAMILIES
+                if f.reasoning_effort_hook
+                and f.reasoning_effort_hook.applies_to(request)
+            ),
+            None,
+        ),
+        template_kwargs_hooks=tuple(
+            f.template_kwargs_hook
+            for f in FAMILIES
+            if f.template_kwargs_hook and f.template_kwargs_hook.applies_to(request)
+        ),
+    )
 
 
 def tokenizer_loader_for(model_id: ModelId) -> TokenizerLoader | None:

@@ -5,13 +5,12 @@ from loguru import logger
 from mlx_lm.tokenizer_utils import TokenizerWrapper
 
 from exo.api.types import ToolCallItem
-from exo.engine.models.registry import architecture_for_model_class
+from exo.engine.models.registry import ServedModel
 from exo.engine.tool_parsers import (
     ToolParser,
     coerce_tool_calls_to_schemas,
     tool_names,
 )
-from exo.engine.types import Model
 from exo.engine.utils_mlx import (
     detect_thinking_prompt_suffix,
 )
@@ -56,14 +55,14 @@ def apply_all_parsers(
     prompt: str,
     tool_parser: ToolParser | None,
     tokenizer: TokenizerWrapper,
-    model_type: type[Model],
-    model_id: ModelId,
+    served: ServedModel,
     tools: list[dict[str, Any]] | None,
 ) -> Iterator[GenerationChunk | None]:
     generator = receiver
 
+    model_id = served.model_id
     normalized_id = model_id.normalize().lower()
-    architecture = architecture_for_model_class(model_type)
+    architecture = served.architecture
     output_parser = None if architecture is None else architecture.output_parser
     if (
         output_parser is not None

@@ -16,7 +16,7 @@ from loguru import logger
 
 from exo.engine.cache import KVPrefixCache
 from exo.engine.context_length import read_model_context_length
-from exo.engine.models.registry import architecture_for_model
+from exo.engine.models.registry import identify
 from exo.engine.patches import apply_mlx_patches
 from exo.engine.progress import progress
 from exo.engine.ranks import Mailbox
@@ -77,8 +77,10 @@ def load_engine(
         )
     logger.info(f"Tool calling: {tool_parser is not None}")
 
-    architecture = architecture_for_model(model)
-    batches = batch and (architecture is None or architecture.batched_generation)
+    served = identify(spec.model_id, model)
+    batches = batch and (
+        served.architecture is None or served.architecture.batched_generation
+    )
     engine_type = BatchGenerator if batches else SequentialGenerator
     logger.info(f"Using {engine_type.__name__}")
     engine: Engine
@@ -89,7 +91,7 @@ def load_engine(
             group=group,
             tool_parser=tool_parser,
             kv_prefix_cache=KVPrefixCache(group),
-            model_id=spec.model_id,
+            served=served,
             mailbox=mailbox,
             emit=emit,
             context_length=context_length,
@@ -102,7 +104,7 @@ def load_engine(
             group=group,
             tool_parser=tool_parser,
             kv_prefix_cache=KVPrefixCache(group),
-            model_id=spec.model_id,
+            served=served,
             mailbox=mailbox,
             emit=emit,
             context_length=context_length,

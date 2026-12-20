@@ -37,7 +37,7 @@ from exo.engine.generator.generate import (
     extract_top_logprobs,
     prefill,
 )
-from exo.engine.models.registry import keeps_think_tags, model_type_of
+from exo.engine.models.registry import ServedModel
 from exo.engine.patches.opt_batch_gen import (
     set_needs_topk,
     take_ready_topk,
@@ -84,6 +84,7 @@ class _EngineTask:
 class ExoBatchGenerator:
     model: Model
     tokenizer: TokenizerWrapper
+    served: ServedModel
     group: mx.distributed.Group | None
     kv_prefix_cache: KVPrefixCache | None
     # The longest context the model takes; 0 if unknown
@@ -121,7 +122,7 @@ class ExoBatchGenerator:
         on_generation_token: Callable[[], None] | None = None,
     ) -> int:
         all_prompt_tokens = encode_prompt(self.tokenizer, prompt)
-        if not keeps_think_tags(task_params, model_type_of(self.model)):
+        if not self.served.keeps_think_tags:
             all_prompt_tokens = fix_unmatched_think_end_tokens(
                 all_prompt_tokens, self.tokenizer
             )

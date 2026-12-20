@@ -25,7 +25,7 @@ from exo.engine.generator.generate import (
     warmup_inference,
 )
 from exo.engine.model_output_parsers import apply_all_parsers, map_responses_to_chunks
-from exo.engine.models.registry import model_type_of
+from exo.engine.models.registry import ServedModel
 from exo.engine.ranks import Mailbox
 from exo.engine.tool_parsers import ToolParser
 from exo.engine.types import Model
@@ -64,12 +64,12 @@ class GeneratorQueue[T]:
 
 
 def _render_prompt(
-    tokenizer: TokenizerWrapper, params: TextGenerationTaskParams, model: Model
+    tokenizer: TokenizerWrapper, params: TextGenerationTaskParams, served: ServedModel
 ) -> str:
     """The request's prompt, from the model's chat template. A template that can't render the
     request (roles out of order, say) refuses it: the request is at fault, not the model."""
     try:
-        return apply_chat_template(tokenizer, params, model_type_of(model))
+        return apply_chat_template(tokenizer, params, served)
     except TemplateError as error:
         raise InvalidRequestError(
             f"the model's chat template failed: {user_facing_detail(str(error))}"
@@ -83,7 +83,7 @@ class Engine(ABC):
     group: mx.distributed.Group | None
     kv_prefix_cache: KVPrefixCache | None
     tool_parser: ToolParser | None
-    model_id: ModelId
+    served: ServedModel
     mailbox: Mailbox
     emit: Emit
     # The longest context the model takes; 0 if unknown (see context_length)
@@ -94,12 +94,16 @@ class Engine(ABC):
     _queue: deque[TextGeneration] = field(default_factory=deque, init=False)
     _cancelled: set[CommandId] = field(default_factory=set, init=False)
 
+    @property
+    def model_id(self) -> ModelId:
+        return self.served.model_id
+
     def warmup(self) -> None:
         self.check_for_cancel_every = warmup_inference(
             model=self.model,
             tokenizer=self.tokenizer,
             group=self.group,
-            model_id=self.model_id,
+            served=self.served,
         )
 
     def sync(self) -> None:
@@ -135,8 +139,7 @@ class Engine(ABC):
             prompt,
             self.tool_parser,
             self.tokenizer,
-            type(self.model),
-            self.model_id,
+            self.served,
             task.task_params.tools,
         )
 
@@ -231,7 +234,7 @@ class SequentialGenerator(Engine):
         while self._queue:
             task = self._queue.popleft()
             try:
-                prompt = _render_prompt(self.tokenizer, task.task_params, self.model)
+                prompt = _render_prompt(self.tokenizer, task.task_params, self.served)
                 gen = self._build_generator(task, prompt)
             except RequestRefusedError as refusal:
                 self._refuse(task, refusal)
@@ -260,6 +263,7 @@ class SequentialGenerator(Engine):
         return mlx_generate(
             model=self.model,
             tokenizer=self.tokenizer,
+            served=self.served,
             task=task.task_params,
             prompt=prompt,
             kv_prefix_cache=self.kv_prefix_cache,
@@ -293,6 +297,7 @@ class BatchGenerator(Engine):
         self._gen = ExoBatchGenerator(
             model=self.model,
             tokenizer=self.tokenizer,
+            served=self.served,
             group=self.group,
             kv_prefix_cache=self.kv_prefix_cache,
             context_length=self.context_length,
@@ -311,7 +316,7 @@ class BatchGenerator(Engine):
         while self._queue and len(self._active_tasks) < self.max_concurrent:
             task = self._queue.popleft()
             try:
-                prompt = _render_prompt(self.tokenizer, task.task_params, self.model)
+                prompt = _render_prompt(self.tokenizer, task.task_params, self.served)
                 uid = self._start_task(task, prompt)
             except PrefillCancelled:
                 self.emit(task.command_id, None)

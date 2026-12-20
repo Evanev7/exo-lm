@@ -21,12 +21,9 @@ from mlx_lm.tokenizer_utils import TokenizerWrapper
 
 from exo.engine.constants import TRUST_REMOTE_CODE
 from exo.engine.models.registry import (
+    ServedModel,
     architecture_for_model,
     get_model_classes,
-    prompt_encoder_for,
-    reasoning_effort_hook_for,
-    template_kwargs_for,
-    template_messages_hooks_for,
     tokenizer_loader_for,
 )
 from exo.engine.models.spec_registry import (
@@ -411,7 +408,7 @@ def render_chat_template(
     tokenizer: TokenizerWrapper,
     messages: list[dict[str, Any]],
     task_params: TextGenerationTaskParams,
-    model_type: str | None = None,
+    served: ServedModel,
 ) -> str:
     """
     Convert TextGenerationTaskParams to a chat template prompt.
@@ -430,9 +427,8 @@ def render_chat_template(
         partial_assistant_content = cast(str, formatted_messages[-1].get("content", ""))
         formatted_messages = formatted_messages[:-1]
 
-    prompt_encoder = prompt_encoder_for(task_params, model_type)
-    if prompt_encoder is not None:
-        prompt = prompt_encoder.encode(formatted_messages, task_params)
+    if served.prompt_encoder is not None:
+        prompt = served.prompt_encoder.encode(formatted_messages, task_params)
         if partial_assistant_content:
             prompt += partial_assistant_content
         return prompt
@@ -440,7 +436,7 @@ def render_chat_template(
     for msg in formatted_messages:
         _normalize_tool_calls(msg)
 
-    template_hooks = template_messages_hooks_for(task_params)
+    template_hooks = served.template_messages_hooks
     for hook in template_hooks:
         hook.prepare(formatted_messages)
 
@@ -450,14 +446,15 @@ def render_chat_template(
         # Jinja ignores unknown variables, so passing both is safe.
         extra_kwargs["enable_thinking"] = task_params.enable_thinking
         extra_kwargs["thinking"] = task_params.enable_thinking
-    effort_hook = reasoning_effort_hook_for(task_params)
+    effort_hook = served.reasoning_effort_hook
     if effort_hook is not None:
         template_effort = effort_hook.template_effort(task_params)
         if template_effort is not None:
             extra_kwargs["reasoning_effort"] = template_effort
     elif task_params.reasoning_effort is not None:
         extra_kwargs["reasoning_effort"] = task_params.reasoning_effort
-    extra_kwargs.update(template_kwargs_for(task_params))
+    for kwargs_hook in served.template_kwargs_hooks:
+        extra_kwargs.update(kwargs_hook.kwargs(task_params))
 
     patched_template: str | None = None
     if task_params.tools:
@@ -504,7 +501,7 @@ def render_chat_template(
 def apply_chat_template(
     tokenizer: TokenizerWrapper,
     task_params: TextGenerationTaskParams,
-    model_type: str | None = None,
+    served: ServedModel,
 ) -> str:
     messages: list[dict[str, ChatTemplateValue]] = []
     if task_params.chat_template_messages is not None:
@@ -522,7 +519,7 @@ def apply_chat_template(
                 continue
             messages.append({"role": msg.role, "content": msg.content})
 
-    prompt = render_chat_template(tokenizer, messages, task_params, model_type)
+    prompt = render_chat_template(tokenizer, messages, task_params, served)
     logger.debug(prompt)
 
     return prompt
