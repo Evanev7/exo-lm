@@ -7,7 +7,7 @@ in pieces.
 
 import json
 from collections.abc import Iterator
-from typing import Any, Literal
+from typing import Any
 
 import httpx
 import pytest
@@ -188,15 +188,49 @@ def test_openai_responses_is_the_same_answer(
     assert usage["total_tokens"] == usage["input_tokens"] + usage["output_tokens"]
 
 
-@pytest.mark.parametrize("sharding", ["tensor", "pipeline"])
-def test_two_ranks_give_the_answer_one_does(
-    whole: dict[str, Any], model: str, sharding: Literal["tensor", "pipeline"]
+TOP_LOGPROBS = 5
+
+
+def _tokens(completion: dict[str, Any]) -> list[dict[str, Any]]:
+    """Each token of a chat completion asked for logprobs: the token, and the likeliest."""
+    return completion["choices"][0]["logprobs"]["content"]
+
+
+def _assert_same_up_to_a_near_tie(
+    one: list[dict[str, Any]], other: list[dict[str, Any]]
 ) -> None:
-    """The model split across two processes on this machine, over the TCP ring: its family's
-    sharding, the ring, and the broadcast of a request from rank 0 are all between the
-    question and this answer. On a model with a mixture of experts, so are the wrappers
-    tensor sharding puts around those (replace_layer); the default model has none."""
-    with ExoServer(model, ranks=2, sharding=sharding) as group:
+    """The same tokens, or the same up to a place where each chose a token the other also
+    held among its likeliest: two that were all but tied, told apart by rounding. After such
+    a place the two are different texts, and nothing more is asked of them. (vLLM's
+    check_logprobs_close.)"""
+    for position, (a, b) in enumerate(zip(one, other, strict=False)):
+        if a["token"] == b["token"]:
+            continue
+        likeliest_a = {top["token"]: top["logprob"] for top in a["top_logprobs"]}
+        likeliest_b = {top["token"]: top["logprob"] for top in b["top_logprobs"]}
+        assert b["token"] in likeliest_a, (
+            position,
+            a["token"],
+            likeliest_a,
+            b["token"],
+        )
+        assert a["token"] in likeliest_b, (
+            position,
+            b["token"],
+            likeliest_b,
+            a["token"],
+        )
+        return
+    assert len(one) == len(other)
+
+
+def test_two_ranks_by_pipeline_give_the_answer_one_does(
+    whole: dict[str, Any], model: str
+) -> None:
+    """The model's layers split across two processes on this machine, over the TCP ring: the
+    same arithmetic in the same order, so the same answer, token for token. The ring and the
+    broadcast of a request from rank 0 are between the question and it."""
+    with ExoServer(model, ranks=2, sharding="pipeline") as group:
         split = _ok(
             group.client.post("/v1/chat/completions", json=_chat_request(model))
         )
@@ -204,8 +238,23 @@ def test_two_ranks_give_the_answer_one_does(
     assert _said(split["choices"][0]["message"]) == _said(
         whole["choices"][0]["message"]
     )
-    assert split["usage"]["completion_tokens"] == whole["usage"]["completion_tokens"]
-    assert split["usage"]["prompt_tokens"] == whole["usage"]["prompt_tokens"]
+    assert split["usage"] == whole["usage"]
+
+
+def test_two_ranks_by_tensor_give_the_answer_one_does_up_to_a_near_tie(
+    server: ExoServer, model: str
+) -> None:
+    """Every layer split across two processes and its halves summed: the family's tensor
+    sharding and, on a model with a mixture of experts, the wrappers put around those
+    (replace_layer). A sum of halves rounds differently from the whole, so two tokens that
+    were all but tied may swap; anything more is a fault in the sharding."""
+    request = _chat_request(model, logprobs=True, top_logprobs=TOP_LOGPROBS)
+    one = _ok(server.client.post("/v1/chat/completions", json=request))
+    with ExoServer(model, ranks=2, sharding="tensor") as group:
+        split = _ok(group.client.post("/v1/chat/completions", json=request))
+
+    _assert_same_up_to_a_near_tie(_tokens(one), _tokens(split))
+    assert split["usage"]["prompt_tokens"] == one["usage"]["prompt_tokens"]
 
 
 @pytest.fixture(scope="module")
