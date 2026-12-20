@@ -17,7 +17,6 @@ from loguru import logger
 from exo.engine.cache import KVPrefixCache
 from exo.engine.context_length import read_model_context_length
 from exo.engine.models.registry import identify
-from exo.engine.patches import apply_mlx_patches
 from exo.engine.progress import progress
 from exo.engine.ranks import Mailbox
 from exo.engine.scheduler import (
@@ -33,7 +32,6 @@ from exo.types.model import ModelSpec
 
 def prepare_mlx() -> None:
     """What must be done on the model's thread before anything else touches MLX"""
-    apply_mlx_patches()
     use_generation_stream_by_default()
 
 

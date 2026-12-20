@@ -17,7 +17,7 @@ Local changes against mlx-lm's file:
   (engram_tables="device"). Model.load_engram(model_path) attaches the tokenizer's
   compressed token map and the memory maps once the weights are loaded.
 - RoPE frequencies are computed as the reference computes them, rather than by mlx-lm's
-  YarnRoPE (so global rope patches do not change them).
+  YarnRoPE.
 - Power-of-two quantization scales are computed on the float32 bits, as the reference
   kernels do (log2 + ceil can be one off just above a power of two).
 - The logits are float32, from a float32 head, as the reference's ParallelHead.
