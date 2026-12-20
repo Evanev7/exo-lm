@@ -26,7 +26,6 @@ from exo.api.types import (
     ToolCall,
     Usage,
 )
-from exo.request_errors import generation_error_code
 from exo.types.chunks import (
     ErrorChunk,
     PrefillProgressChunk,
@@ -238,13 +237,12 @@ async def generate_chat_stream(
                 yield f": prefill_progress {progress}\n\n"
 
             case ErrorChunk():
-                message = chunk.error_message or "Internal server error"
                 error_response = ErrorResponse(
-                    error=request_error(message)
+                    error=request_error(chunk.error)
                     or ErrorInfo(
-                        message=message,
+                        message=chunk.error_message,
                         type="InternalServerError",
-                        code=generation_error_code(chunk.error_message) or 500,
+                        code=chunk.code,
                     )
                 )
                 yield f"data: {error_response.model_dump_json(exclude_none=True)}\n\n"
@@ -362,7 +360,7 @@ async def collect_chat_response(
                 finish_reason = chunk.finish_reason
 
     if error is not None:
-        raise GenerationFailedError(error.error_message or "Internal server error")
+        raise GenerationFailedError(error.error)
 
     combined_text = "".join(text_parts)
     combined_thinking = "".join(thinking_parts) if thinking_parts else None

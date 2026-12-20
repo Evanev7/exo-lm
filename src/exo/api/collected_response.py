@@ -5,33 +5,35 @@ from starlette.responses import StreamingResponse
 from starlette.types import Send
 
 from exo.api.types import ErrorInfo, ErrorResponse
-from exo.request_errors import GenerationErrorCode, generation_error_code
+from exo.request_errors import RefusedRequest, RequestError, code, message
 
 
-def request_error(message: str) -> ErrorInfo | None:
+def request_error(error: RequestError) -> ErrorInfo | None:
     """The error to answer with, the way OpenAI reports it, if a generation failed because of
     the request itself (one the client has to fix); None for any other failure."""
-    code = generation_error_code(message)
-    if code in ("context_length_exceeded", "invalid_request"):
+    if isinstance(error, RefusedRequest):
         return ErrorInfo(
-            message=message, type="invalid_request_error", param="messages", code=code
+            message=message(error),
+            type="invalid_request_error",
+            param="messages",
+            code=code(error),
         )
     return None
 
 
-class GenerationFailedError(ValueError):
-    """A generation that ended with an error, and the stable code saying why"""
+class GenerationFailedError(Exception):
+    """A generation that ended with an error"""
 
-    def __init__(self, message: str):
-        super().__init__(message)
-        self.code: GenerationErrorCode | None = generation_error_code(message)
+    def __init__(self, error: RequestError):
+        super().__init__(message(error))
+        self.error = error
 
 
 class CollectedResponse(StreamingResponse):
     """A non-streaming response that sends nothing until its body is complete.
 
-    The body comes from a collector that gathers a whole generation, raising ValueError if it
-    fails. A StreamingResponse would already have sent "200 OK" by then, so the client got an
+    The body comes from a collector that gathers a whole generation, raising
+    GenerationFailedError if it fails. A StreamingResponse would already have sent "200 OK" by then, so the client got an
     empty 200; this sends a 500 with the error instead. Like a StreamingResponse, it stops
     collecting, which cancels the generation, if the client disconnects first.
     """
@@ -39,18 +41,18 @@ class CollectedResponse(StreamingResponse):
     async def stream_response(self, send: Send) -> None:
         try:
             body = "".join([chunk async for chunk in self._collect()])
-        except ValueError as error:
-            if (info := request_error(str(error))) is not None:
-                self.status_code = HTTPStatus.BAD_REQUEST
-                body = ErrorResponse(error=info).model_dump_json()
-                await self._send(send, body)
-                return
-            code = error.code if isinstance(error, GenerationFailedError) else None
-            status = HTTPStatus.INTERNAL_SERVER_ERROR
+        except GenerationFailedError as failure:
+            info = request_error(failure.error)
+            status = (
+                HTTPStatus.BAD_REQUEST
+                if info is not None
+                else HTTPStatus.INTERNAL_SERVER_ERROR
+            )
             self.status_code = status
             body = ErrorResponse(
-                error=ErrorInfo(
-                    message=str(error), type=status.phrase, code=code or status
+                error=info
+                or ErrorInfo(
+                    message=str(failure), type=status.phrase, code=code(failure.error)
                 )
             ).model_dump_json()
         await self._send(send, body)

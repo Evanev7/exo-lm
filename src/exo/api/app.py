@@ -67,6 +67,7 @@ from exo.api.types.ollama_api import (
     OllamaTagsResponse,
 )
 from exo.api.types.openai_responses import ResponsesRequest
+from exo.request_errors import message
 from exo.types.chunks import PrefillProgressChunk, TokenChunk, ToolCallChunk
 from exo.types.common import CommandId
 from exo.types.model import ModelSpec
@@ -123,7 +124,8 @@ def create_app(
             )
         if streams.failure is not None:
             raise HTTPException(
-                status_code=HTTPStatus.SERVICE_UNAVAILABLE, detail=streams.failure
+                status_code=HTTPStatus.SERVICE_UNAVAILABLE,
+                detail=message(streams.failure),
             )
         return streams.start(
             task_params.model_copy(
@@ -153,7 +155,8 @@ def create_app(
         """200 while the model takes requests (the server starts once it is loaded)"""
         if streams.failure is not None:
             raise HTTPException(
-                status_code=HTTPStatus.SERVICE_UNAVAILABLE, detail=streams.failure
+                status_code=HTTPStatus.SERVICE_UNAVAILABLE,
+                detail=message(streams.failure),
             )
         return JSONResponse({"status": "ok"})
 
@@ -227,7 +230,7 @@ def create_app(
             if chunk.finish_reason == "error":
                 raise HTTPException(
                     status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
-                    detail=chunk.error_message or "Internal server error",
+                    detail=chunk.error_message,
                 )
             if isinstance(chunk, TokenChunk):
                 text_parts.append(chunk.text)

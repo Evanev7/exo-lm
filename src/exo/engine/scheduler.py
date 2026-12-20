@@ -17,7 +17,7 @@ from loguru import logger
 from mlx_lm.tokenizer_utils import TokenizerWrapper
 
 from exo.engine.cache import KVPrefixCache
-from exo.engine.context_length import InvalidRequestError, RequestRefusedError
+from exo.engine.context_length import RequestRefusedError
 from exo.engine.generator.batch_generate import ExoBatchGenerator
 from exo.engine.generator.generate import (
     PrefillCancelled,
@@ -30,7 +30,7 @@ from exo.engine.ranks import Mailbox
 from exo.engine.tool_parsers import ToolParser
 from exo.engine.types import Model
 from exo.engine.utils_mlx import apply_chat_template
-from exo.request_errors import user_facing_detail
+from exo.request_errors import InvalidRequest, user_facing_detail
 from exo.types.chunks import (
     Chunk,
     ErrorChunk,
@@ -71,8 +71,10 @@ def _render_prompt(
     try:
         return apply_chat_template(tokenizer, params, served)
     except TemplateError as error:
-        raise InvalidRequestError(
-            f"the model's chat template failed: {user_facing_detail(str(error))}"
+        raise RequestRefusedError(
+            InvalidRequest(
+                f"the model's chat template failed: {user_facing_detail(str(error))}"
+            )
         ) from error
 
 
@@ -147,9 +149,7 @@ class Engine(ABC):
         """A request the model can't run as it is: raised as the prompt is rendered or
         tokenized, the same way on every rank"""
         logger.info(f"Refusing request {task.command_id}: {refusal}")
-        self.emit(
-            task.command_id, ErrorChunk(model=self.model_id, error_message=str(refusal))
-        )
+        self.emit(task.command_id, ErrorChunk(model=self.model_id, error=refusal.error))
         self.emit(task.command_id, None)
 
     def _on_prefill_progress(

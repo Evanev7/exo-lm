@@ -9,7 +9,7 @@ from collections.abc import AsyncGenerator
 from dataclasses import dataclass, field
 
 from exo.engine.ranks import Mailbox
-from exo.request_errors import INTERRUPTED
+from exo.request_errors import Interrupted, RequestError
 from exo.types.chunks import (
     Chunk,
     ErrorChunk,
@@ -36,7 +36,7 @@ class Streams:
         self._mailbox = mailbox
         self._streams: dict[CommandId, TokenStream] = {}
         self._loop: asyncio.AbstractEventLoop | None = None
-        self._failure: str | None = None
+        self._failure: RequestError | None = None
 
     def bind(self, loop: asyncio.AbstractEventLoop) -> None:
         """Name the event loop the requests are served on, before any is"""
@@ -45,7 +45,7 @@ class Streams:
     # --- on the event loop -------------------------------------------------------------------
 
     @property
-    def failure(self) -> str | None:
+    def failure(self) -> RequestError | None:
         """Why the model can take no more requests, once it has failed"""
         return self._failure
 
@@ -76,7 +76,7 @@ class Streams:
                 if chunk is None:
                     # The model is done with the request, without a chunk that ends the reply
                     if not stream.cancelled:
-                        yield ErrorChunk(model=stream.model, error_message=INTERRUPTED)
+                        yield ErrorChunk(model=stream.model, error=Interrupted())
                     return
                 yield chunk
                 if (
@@ -100,14 +100,12 @@ class Streams:
             stream.finished = True
         stream.queue.put_nowait(chunk)
 
-    def _fail(self, message: str) -> None:
-        self._failure = message
+    def _fail(self, error: RequestError) -> None:
+        self._failure = error
         for stream in self._streams.values():
             if not stream.finished:
                 stream.finished = True
-                stream.queue.put_nowait(
-                    ErrorChunk(model=stream.model, error_message=message)
-                )
+                stream.queue.put_nowait(ErrorChunk(model=stream.model, error=error))
         self._streams.clear()
 
     # --- on the model's thread ---------------------------------------------------------------
@@ -117,7 +115,7 @@ class Streams:
         if self._loop is not None:
             self._loop.call_soon_threadsafe(self._deliver, command_id, chunk)
 
-    def fail(self, message: str) -> None:
+    def fail(self, error: RequestError) -> None:
         """The model failed: end every request in flight with this error, and refuse new ones."""
         if self._loop is not None:
-            self._loop.call_soon_threadsafe(self._fail, message)
+            self._loop.call_soon_threadsafe(self._fail, error)

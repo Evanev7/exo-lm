@@ -4,6 +4,7 @@ import json
 from collections.abc import AsyncGenerator
 from typing import Any
 
+from exo.api.collected_response import GenerationFailedError
 from exo.api.types.ollama_api import (
     OllamaChatRequest,
     OllamaChatResponse,
@@ -289,7 +290,7 @@ async def collect_ollama_chat_response(
                 continue
 
             case ErrorChunk():
-                raise ValueError(chunk.error_message or "Internal server error")
+                raise GenerationFailedError(chunk.error)
 
             case TokenChunk():
                 if model is None:
@@ -461,7 +462,7 @@ async def collect_ollama_generate_response(
             case PrefillProgressChunk():
                 continue
             case ErrorChunk():
-                raise ValueError(chunk.error_message or "Internal server error")
+                raise GenerationFailedError(chunk.error)
             case TokenChunk():
                 if model is None:
                     model = str(chunk.model)

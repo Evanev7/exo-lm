@@ -110,7 +110,7 @@ def run(
     from exo.engine.progress import READY, progress
     from exo.engine.ranks import Mailbox, connect
     from exo.engine.runner import Watchdog, load_engine, prepare_mlx, run_engine
-    from exo.request_errors import DEVICE_DISCONNECTED, MODEL_STALLED
+    from exo.request_errors import DeviceLeft, ModelStalled, RequestError
     from exo.types.chunks import Chunk, PrefillProgressChunk
     from exo.types.common import CommandId
 
@@ -140,10 +140,10 @@ def run(
         if streams is not None:
             streams.deliver(command_id, chunk)
 
-    def fail(message: str) -> NoReturn:
+    def fail(error: RequestError) -> NoReturn:
         """Tell the requests in flight why they are ending, and end the process"""
         if streams is not None:
-            streams.fail(message)
+            streams.fail(error)
             time.sleep(_FAILURE_FLUSH_SECONDS)
         _exit(1)
 
@@ -154,7 +154,7 @@ def run(
         )
         # Where the model's thread is stuck
         faulthandler.dump_traceback(all_threads=True)
-        fail(DEVICE_DISCONNECTED if world_size > 1 else MODEL_STALLED)
+        fail(DeviceLeft() if world_size > 1 else ModelStalled())
 
     # From here on, --stall-timeout without a sign of life ends the process: while joining the
     # other ranks, loading and warming up as much as while serving

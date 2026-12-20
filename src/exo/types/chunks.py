@@ -3,7 +3,9 @@
 from dataclasses import dataclass
 from typing import Literal
 
+from exo import request_errors
 from exo.api.types import GenerationStats, ToolCallItem, TopLogprobItem, Usage
+from exo.request_errors import GenerationErrorCode, RequestError
 from exo.types.common import ModelId
 
 
@@ -23,9 +25,17 @@ class TokenChunk:
 @dataclass(frozen=True, kw_only=True)
 class ErrorChunk:
     model: ModelId
-    # One short sentence for the user (see exo.request_errors); details go to the logs
-    error_message: str
+    error: RequestError
     finish_reason: Literal["error"] = "error"
+
+    @property
+    def error_message(self) -> str:
+        """One short sentence for the user; details go to the logs"""
+        return request_errors.message(self.error)
+
+    @property
+    def code(self) -> GenerationErrorCode:
+        return request_errors.code(self.error)
 
 
 @dataclass(frozen=True, kw_only=True)

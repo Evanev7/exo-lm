@@ -35,7 +35,6 @@ from exo.api.types.claude_api import (
     ClaudeUsage,
 )
 from exo.log import logger
-from exo.request_errors import generation_error_code
 from exo.types.chunks import (
     ErrorChunk,
     PrefillProgressChunk,
@@ -311,7 +310,7 @@ async def collect_claude_response(
             stop_reason = finish_reason_to_claude_stop_reason(chunk.finish_reason)
 
     if error is not None:
-        raise GenerationFailedError(error.error_message or "Internal server error")
+        raise GenerationFailedError(error.error)
 
     combined_text = "".join(text_parts)
     combined_thinking = "".join(thinking_parts)
@@ -384,10 +383,10 @@ async def generate_claude_stream(
             error_event = ClaudeErrorEvent(
                 error=ClaudeErrorDetail(
                     type="invalid_request_error"
-                    if request_error(chunk.error_message) is not None
+                    if request_error(chunk.error) is not None
                     else "api_error",
                     message=chunk.error_message,
-                    code=generation_error_code(chunk.error_message),
+                    code=chunk.code,
                 )
             )
             yield f"event: error\ndata: {error_event.model_dump_json()}\n\n"

@@ -1,18 +1,17 @@
 """What a request is told when the model fails while serving it.
 
 The error is often MLX's own words for a low-level fault. The log keeps those; the request gets
-one short sentence the user can act on (exo.request_errors, which also gives the stable
-code API clients see).
+a reason the user can act on (exo.request_errors).
 """
 
 import re
 
 from exo.request_errors import (
-    DEVICE_DISCONNECTED,
-    GPU_TIMEOUT,
-    MODEL_FAILED,
-    MODEL_FAILED_BECAUSE,
-    OUT_OF_MEMORY,
+    DeviceLeft,
+    GpuTimeout,
+    ModelFailed,
+    OutOfMemory,
+    RequestError,
     user_facing_detail,
 )
 
@@ -31,16 +30,13 @@ _METAL_OUT_OF_MEMORY = re.compile(
 )
 
 
-def describe_failure(error: Exception) -> str:
-    """Why the requests of a failed model ended, in one short sentence."""
+def describe_failure(error: Exception) -> RequestError:
+    """Why the requests of a failed model ended."""
     message = str(error)
     if _METAL_OUT_OF_MEMORY.search(message) is not None:
-        return OUT_OF_MEMORY
+        return OutOfMemory()
     if _METAL_GPU_TIMEOUT.search(message) is not None:
-        return GPU_TIMEOUT
+        return GpuTimeout()
     if any(marker in message.lower() for marker in _PEER_LOST_MARKERS):
-        return DEVICE_DISCONNECTED
-    detail = user_facing_detail(message)
-    if not detail:
-        return MODEL_FAILED
-    return f"{MODEL_FAILED_BECAUSE}{detail.rstrip('.')}."
+        return DeviceLeft()
+    return ModelFailed(user_facing_detail(message))

@@ -71,7 +71,6 @@ from exo.api.types.openai_responses import (
     WebSearchCallInputItem,
 )
 from exo.log import logger
-from exo.request_errors import generation_error_code
 from exo.types.chunks import (
     ErrorChunk,
     PrefillProgressChunk,
@@ -446,7 +445,7 @@ async def collect_responses_response(
         accumulated_text += chunk.text
 
     if error is not None:
-        raise GenerationFailedError(error.error_message or "Internal server error")
+        raise GenerationFailedError(error.error)
 
     # Create usage from usage data if available
     usage = _build_response_usage(last_usage) if last_usage is not None else None
@@ -536,8 +535,7 @@ async def generate_responses_stream(
                         "status": "failed",
                         "output_text": accumulated_text,
                         "error": ResponseError(
-                            code=generation_error_code(chunk.error_message)
-                            or "server_error",
+                            code=chunk.code,
                             message=chunk.error_message,
                         ),
                     }

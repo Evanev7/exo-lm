@@ -15,7 +15,6 @@ from exo.engine.utils_mlx import (
     detect_thinking_prompt_suffix,
 )
 from exo.types.chunks import (
-    ErrorChunk,
     GenerationChunk,
     TokenChunk,
     ToolCallChunk,
@@ -124,29 +123,23 @@ def map_responses_to_chunks(
         case None:
             return None
         case GenerationResponse():
-            if response.finish_reason == "error":
-                return ErrorChunk(
-                    error_message=response.text,
-                    model=model_id,
-                )
-            else:
-                finish_reason = response.finish_reason
-                assert finish_reason not in (
-                    "error",
-                    "tool_calls",
-                    "function_call",
-                )
-                return TokenChunk(
-                    model=model_id,
-                    text=response.text,
-                    token_id=response.token,
-                    usage=response.usage,
-                    finish_reason=finish_reason,
-                    stats=response.stats,
-                    logprob=response.logprob,
-                    top_logprobs=response.top_logprobs,
-                    is_thinking=response.is_thinking,
-                )
+            finish_reason = response.finish_reason
+            assert finish_reason not in (
+                "error",
+                "tool_calls",
+                "function_call",
+            )
+            return TokenChunk(
+                model=model_id,
+                text=response.text,
+                token_id=response.token,
+                usage=response.usage,
+                finish_reason=finish_reason,
+                stats=response.stats,
+                logprob=response.logprob,
+                top_logprobs=response.top_logprobs,
+                is_thinking=response.is_thinking,
+            )
         case ToolCallResponse():
             return ToolCallChunk(
                 tool_calls=response.tool_calls,

@@ -13,63 +13,33 @@ comes out the same on every rank, which all skip the request before any collecti
 import json
 from collections.abc import Mapping
 from pathlib import Path
-from typing import cast, final
+from typing import cast
 
 from loguru import logger
 
-from exo.request_errors import CONTEXT_LENGTH_EXCEEDED, INVALID_REQUEST
+from exo.request_errors import ContextLengthExceeded, RefusedRequest, message
 
 
 class RequestRefusedError(Exception):
-    """A request the model can't run as it is. Its message is said to the user."""
+    """A request the model can't run as it is."""
 
-
-@final
-class ContextLengthExceededError(RequestRefusedError):
-    pass
-
-
-@final
-class InvalidRequestError(RequestRefusedError):
-    def __init__(self, reason: str):
-        super().__init__(f"{INVALID_REQUEST}{reason.rstrip('.')}.")
-
-
-def context_length_error(
-    prompt_tokens: int, max_output_tokens: int | None, context_length: int
-) -> str | None:
-    """The error for a request that doesn't fit in the context window, or None if it fits.
-
-    The prompt plus max_tokens must fit; with no max_tokens (or "no limit", as Ollama's -1),
-    the prompt must leave room for one token. A context length of 0 means it's unknown.
-    """
-    completion = max_output_tokens if max_output_tokens and max_output_tokens > 0 else 0
-    if context_length <= 0 or prompt_tokens + max(completion, 1) <= context_length:
-        return None
-    if completion:
-        return (
-            f"{CONTEXT_LENGTH_EXCEEDED}{context_length} tokens. "
-            f"However, you requested {prompt_tokens + completion} tokens "
-            f"({prompt_tokens} in the messages, {completion} in the completion). "
-            "Please reduce the length of the messages or completion."
-        )
-    return (
-        f"{CONTEXT_LENGTH_EXCEEDED}{context_length} tokens. "
-        f"However, your messages resulted in {prompt_tokens} tokens. "
-        "Please reduce the length of the messages."
-    )
+    def __init__(self, error: RefusedRequest):
+        super().__init__(message(error))
+        self.error = error
 
 
 def check_context_length(
     prompt_tokens: int, max_output_tokens: int | None, context_length: int
 ) -> None:
-    """Raise ContextLengthExceededError if the request doesn't fit"""
-    if (
-        message := context_length_error(
-            prompt_tokens, max_output_tokens, context_length
+    """Refuse a request that doesn't fit in the context window.
+
+    The prompt plus max_tokens must fit; with no max_tokens (or "no limit", as Ollama's -1),
+    the prompt must leave room for one token. A context length of 0 means it's unknown."""
+    completion = max_output_tokens if max_output_tokens and max_output_tokens > 0 else 0
+    if context_length > 0 and prompt_tokens + max(completion, 1) > context_length:
+        raise RequestRefusedError(
+            ContextLengthExceeded(context_length, prompt_tokens, completion)
         )
-    ) is not None:
-        raise ContextLengthExceededError(message)
 
 
 def model_context_length(card_context_length: int, config: Mapping[str, object]) -> int:

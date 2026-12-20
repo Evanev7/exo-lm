@@ -1,74 +1,146 @@
-"""What a request is told when it ends with an error, and the stable code that says why.
+"""Why a request ends with an error: one variant per reason, each holding what it takes to
+say so.
 
-A failed request ends with one short sentence for the user; the details (MLX's own error,
-say) stay in the log. API clients get a stable code with it, which they can act on without
-parsing the sentence. The code is looked up from the sentence where the API answers.
+A failed request ends with one short sentence for the user (`message`); the details (MLX's own
+error, say) stay in the log. API clients get a stable code with it (`code`), which they can
+act on without parsing the sentence.
 """
 
 import re
-from typing import Literal
+from dataclasses import dataclass
+from typing import Literal, assert_never
 
-# Why a request ended with an error. Stable: clients match them.
+
+@dataclass(frozen=True)
+class DeviceLeft:
+    """Another rank of the model disconnected or stopped answering"""
+
+
+@dataclass(frozen=True)
+class OutOfMemory:
+    """The model ran out of GPU memory"""
+
+
+@dataclass(frozen=True)
+class GpuTimeout:
+    pass
+
+
+@dataclass(frozen=True)
+class ModelStalled:
+    """The model stopped making progress"""
+
+
+@dataclass(frozen=True)
+class ModelFailed:
+    """The model failed in some other way"""
+
+    # What its own error says, fit to tell a user (user_facing_detail); "" if nothing is
+    detail: str
+
+
+@dataclass(frozen=True)
+class Interrupted:
+    """The request's stream ended without the reply finishing"""
+
+
+@dataclass(frozen=True)
+class ContextLengthExceeded:
+    """The prompt and max_tokens don't fit in the model's context window"""
+
+    context_length: int
+    prompt_tokens: int
+    # The request's max_tokens; 0 if it gave none
+    completion_tokens: int
+
+
+@dataclass(frozen=True)
+class InvalidRequest:
+    """The request can't be run as it is (its chat template can't render it, say)"""
+
+    reason: str
+
+
+# The request itself is at fault: the client has to change it
+RefusedRequest = ContextLengthExceeded | InvalidRequest
+RequestError = (
+    DeviceLeft
+    | OutOfMemory
+    | GpuTimeout
+    | ModelStalled
+    | ModelFailed
+    | Interrupted
+    | RefusedRequest
+)
+# Stable: clients match them. context_length_exceeded is OpenAI's code.
 GenerationErrorCode = Literal[
-    # Another rank of the model disconnected or stopped answering
     "device_left",
-    # The model ran out of GPU memory
     "out_of_memory",
-    # The GPU timed out
     "gpu_timeout",
-    # The model stopped making progress
     "model_stalled",
-    # The model failed in some other way
     "model_failed",
-    # The request's stream ended without the reply finishing
     "interrupted",
-    # The prompt and max_tokens don't fit in the model's context window (OpenAI's code)
     "context_length_exceeded",
-    # The request can't be run as it is (its chat template can't render it, say)
     "invalid_request",
 ]
 
-DEVICE_DISCONNECTED = (
-    "A device serving this model disconnected before the reply finished."
-)
-OUT_OF_MEMORY = (
-    "A device serving this model ran out of GPU memory before the reply finished."
-)
-GPU_TIMEOUT = (
-    "The GPU of a device serving this model timed out before the reply finished."
-)
-MODEL_STALLED = "The model stopped responding before the reply finished."
-MODEL_FAILED = "The model stopped unexpectedly before the reply finished."
-# Followed by what the model's own error says
-MODEL_FAILED_BECAUSE = "The model stopped before the reply finished: "
-INTERRUPTED = "The model stopped serving this request before it finished"
-# Followed by the numbers: OpenAI's words, which clients and tools recognise
-CONTEXT_LENGTH_EXCEEDED = "This model's maximum context length is "
-# Followed by what was wrong with the request
-INVALID_REQUEST = "This request can't be run on this model: "
 
-_CODES: dict[str, GenerationErrorCode] = {
-    DEVICE_DISCONNECTED: "device_left",
-    OUT_OF_MEMORY: "out_of_memory",
-    GPU_TIMEOUT: "gpu_timeout",
-    MODEL_STALLED: "model_stalled",
-    MODEL_FAILED: "model_failed",
-    INTERRUPTED: "interrupted",
-}
-_PREFIX_CODES: tuple[tuple[str, GenerationErrorCode], ...] = (
-    (MODEL_FAILED_BECAUSE, "model_failed"),
-    (CONTEXT_LENGTH_EXCEEDED, "context_length_exceeded"),
-    (INVALID_REQUEST, "invalid_request"),
-)
+def code(error: RequestError) -> GenerationErrorCode:
+    match error:
+        case DeviceLeft():
+            return "device_left"
+        case OutOfMemory():
+            return "out_of_memory"
+        case GpuTimeout():
+            return "gpu_timeout"
+        case ModelStalled():
+            return "model_stalled"
+        case ModelFailed():
+            return "model_failed"
+        case Interrupted():
+            return "interrupted"
+        case ContextLengthExceeded():
+            return "context_length_exceeded"
+        case InvalidRequest():
+            return "invalid_request"
+        case _:
+            assert_never(error)
 
 
-def generation_error_code(message: str) -> GenerationErrorCode | None:
-    """The code of a request's error message, None for a message exo doesn't know"""
-    if (code := _CODES.get(message)) is not None:
-        return code
-    return next(
-        (code for prefix, code in _PREFIX_CODES if message.startswith(prefix)), None
-    )
+def message(error: RequestError) -> str:
+    match error:
+        case DeviceLeft():
+            return "A device serving this model disconnected before the reply finished."
+        case OutOfMemory():
+            return "A device serving this model ran out of GPU memory before the reply finished."
+        case GpuTimeout():
+            return "The GPU of a device serving this model timed out before the reply finished."
+        case ModelStalled():
+            return "The model stopped responding before the reply finished."
+        case ModelFailed(detail=""):
+            return "The model stopped unexpectedly before the reply finished."
+        case ModelFailed(detail):
+            return f"The model stopped before the reply finished: {detail.rstrip('.')}."
+        case Interrupted():
+            return "The model stopped serving this request before it finished"
+        # OpenAI's words, which clients and tools recognise
+        case ContextLengthExceeded(limit, prompt, 0):
+            return (
+                f"This model's maximum context length is {limit} tokens. "
+                f"However, your messages resulted in {prompt} tokens. "
+                "Please reduce the length of the messages."
+            )
+        case ContextLengthExceeded(limit, prompt, completion):
+            return (
+                f"This model's maximum context length is {limit} tokens. "
+                f"However, you requested {prompt + completion} tokens "
+                f"({prompt} in the messages, {completion} in the completion). "
+                "Please reduce the length of the messages or completion."
+            )
+        case InvalidRequest(reason):
+            return f"This request can't be run on this model: {reason.rstrip('.')}."
+        case _:
+            assert_never(error)
 
 
 # A file path: its folders (which can name the user) are left out of what the user is told
