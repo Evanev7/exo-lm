@@ -114,5 +114,6 @@ def _patched_initialize_rope(
 
 
 def patch_yarn_rope() -> None:
-    rope_utils.YarnRoPE.__init__ = _patched_yarn_init
-    rope_utils.initialize_rope = _patched_initialize_rope
+    # mlx-lm's own, replaced for every model loaded after this
+    rope_utils.YarnRoPE.__init__ = _patched_yarn_init  # type: ignore[method-assign]
+    rope_utils.initialize_rope = _patched_initialize_rope  # type: ignore[assignment]

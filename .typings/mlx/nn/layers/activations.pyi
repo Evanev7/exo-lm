@@ -6,9 +6,8 @@ from functools import partial
 from typing import Any
 
 import mlx.core as mx
-from base import Module
+from .base import Module
 
-@partial(mx.compile, shapeless=True)
 def sigmoid(x: mx.array) -> mx.array:
     r"""Applies the sigmoid function.
 
@@ -16,70 +15,60 @@ def sigmoid(x: mx.array) -> mx.array:
         \text{Sigmoid}(x) = \sigma(x) = \frac{1}{1 + \exp(-x)}
     """
 
-@partial(mx.compile, shapeless=True)
 def relu(x: mx.array) -> mx.array:
     r"""Applies the Rectified Linear Unit.
 
     Simply ``mx.maximum(x, 0)``.
     """
 
-@partial(mx.compile, shapeless=True)
 def relu2(x: mx.array) -> mx.array:
     r"""Applies the ReLU² activation function.
 
     Applies :math:`\max(0, x)^2` element wise.
     """
 
-@partial(mx.compile, shapeless=True)
 def relu6(x: mx.array) -> mx.array:
     r"""Applies the Rectified Linear Unit 6.
 
     Applies :math:`\min(\max(x, 0), 6)` element wise.
     """
 
-@partial(mx.compile, shapeless=True)
 def leaky_relu(x: mx.array, negative_slope=...) -> mx.array:
     r"""Applies the Leaky Rectified Linear Unit.
 
     Simply ``mx.maximum(negative_slope * x, x)``.
     """
 
-@partial(mx.compile, shapeless=True)
 def log_softmax(x: mx.array, axis=...):
     r"""Applies the Log Softmax function.
 
     Applies :math:`x + \log \sum_i e^{x_i}` element wise.
     """
 
-@partial(mx.compile, shapeless=True)
 def elu(x: mx.array, alpha=...) -> mx.array:
     r"""Applies the Exponential Linear Unit.
 
     Simply ``mx.where(x > 0, x, alpha * (mx.exp(x) - 1))``.
     """
 
-@partial(mx.compile, shapeless=True)
 def softmax(x: mx.array, axis=...) -> mx.array:
     r"""Applies the Softmax function.
 
     Applies :math:`\frac{e^{x_i}}{\sum_j e^{x_j}}` element wise.
     """
 
-@partial(mx.compile, shapeless=True)
 def softplus(x: mx.array) -> mx.array:
     r"""Applies the Softplus function.
 
     Applies :math:`\log(1 + \exp(x))` element wise.
     """
 
-@partial(mx.compile, shapeless=True)
 def softsign(x: mx.array) -> mx.array:
     r"""Applies the Softsign function.
 
     Applies :math:`\frac{x}{1 + |x|}` element wise.
     """
 
-@partial(mx.compile, shapeless=True)
 def softshrink(x: mx.array, lambd: float = ...) -> mx.array:
     r"""Applies the Softshrink activation function.
 
@@ -91,7 +80,6 @@ def softshrink(x: mx.array, lambd: float = ...) -> mx.array:
         \end{cases}
     """
 
-@partial(mx.compile, shapeless=True)
 def celu(x: mx.array, alpha=...) -> mx.array:
     r"""Applies the Continuously Differentiable Exponential Linear Unit.
 
@@ -99,7 +87,6 @@ def celu(x: mx.array, alpha=...) -> mx.array:
     element wise.
     """
 
-@partial(mx.compile, shapeless=True)
 def silu(x: mx.array) -> mx.array:
     r"""Applies the Sigmoid Linear Unit. Also known as Swish.
 
@@ -107,14 +94,12 @@ def silu(x: mx.array) -> mx.array:
     the logistic sigmoid.
     """
 
-@partial(mx.compile, shapeless=True)
 def log_sigmoid(x: mx.array) -> mx.array:
     r"""Applies the Log Sigmoid function.
 
     Applies :math:`\log(\sigma(x)) = -\log(1 + e^{-x})` element wise.
     """
 
-@partial(mx.compile, shapeless=True)
 def gelu(x: mx.array) -> mx.array:
     r"""Applies the Gaussian Error Linear Units function.
 
@@ -127,7 +112,6 @@ def gelu(x: mx.array) -> mx.array:
     approximations.
     """
 
-@partial(mx.compile, shapeless=True)
 def gelu_approx(x: mx.array) -> mx.array:
     r"""An approximation to Gaussian Error Linear Unit.
 
@@ -142,7 +126,6 @@ def gelu_approx(x: mx.array) -> mx.array:
 
     """
 
-@partial(mx.compile, shapeless=True)
 def gelu_fast_approx(x: mx.array) -> mx.array:
     r"""A fast approximation to Gaussian Error Linear Unit.
 
@@ -175,7 +158,6 @@ def glu(x: mx.array, axis: int = ...) -> mx.array:
         axis (int): The dimension to split along. Default: ``-1``
     """
 
-@partial(mx.compile, shapeless=True)
 def step(x: mx.array, threshold: float = ...) -> mx.array:
     r"""Applies the Step Activation Function.
 
@@ -192,7 +174,6 @@ def step(x: mx.array, threshold: float = ...) -> mx.array:
         threshold: The value to threshold at.
     """
 
-@partial(mx.compile, shapeless=True)
 def selu(x: mx.array) -> mx.array:
     r"""Applies the Scaled Exponential Linear Unit.
 
@@ -207,7 +188,6 @@ def selu(x: mx.array) -> mx.array:
     See also :func:`elu`.
     """
 
-@partial(mx.compile, shapeless=True)
 def prelu(x: mx.array, alpha: mx.array) -> mx.array:
     r"""Applies the element-wise parametric ReLU.
 
@@ -217,7 +197,6 @@ def prelu(x: mx.array, alpha: mx.array) -> mx.array:
     where :math:`a` is an array.
     """
 
-@partial(mx.compile, shapeless=True)
 def mish(x: mx.array) -> mx.array:
     r"""Applies the Mish function, element-wise.
 
@@ -230,7 +209,6 @@ def mish(x: mx.array) -> mx.array:
 
     """
 
-@partial(mx.compile, shapeless=True)
 def hardswish(x: mx.array) -> mx.array:
     r"""Applies the hardswish function, element-wise.
 
@@ -238,14 +216,12 @@ def hardswish(x: mx.array) -> mx.array:
         \text{Hardswish}(x) = x * \min(\max(x + 3, 0), 6) / 6
     """
 
-@partial(mx.compile, shapeless=True)
 def hard_tanh(x: mx.array, min_val=..., max_val=...) -> mx.array:
     r"""Applies the HardTanh function.
 
     Applies :math:`\max(\min(x, \text{max\_val}), \text{min\_val})` element-wise.
     """
 
-@partial(mx.compile, shapeless=True)
 def hard_shrink(x: mx.array, lambd=...) -> mx.array:
     r"""Applies the HardShrink activation function.
 
@@ -257,7 +233,6 @@ def hard_shrink(x: mx.array, lambd=...) -> mx.array:
         \end{cases}
     """
 
-@partial(mx.compile, shapeless=True)
 def softmin(x: mx.array, axis=...) -> mx.array:
     r"""Applies the Softmin function.
 

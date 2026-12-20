@@ -181,7 +181,7 @@ class DecodeBatch:
             # A row that reports has been through a forward pass: it has log-probs
             assert logprobs is not None
             row.generated += 1
-            finish_reason = None
+            finish_reason: Literal["stop", "length"] | None = None
             if row.generated >= row.max_tokens:
                 finish_reason = "length"
             if token in self.stop_tokens:

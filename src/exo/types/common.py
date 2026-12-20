@@ -14,8 +14,10 @@ class Id(str):
         cls, _source: type, handler: GetCoreSchemaHandler
     ) -> core_schema.CoreSchema:
         # Just use a plain string schema
+        # A class is a function of its constructor's argument; zuban does not see Self so
         return core_schema.no_info_after_validator_function(
-            cls, core_schema.str_schema()
+            cls,  # type: ignore[arg-type]
+            core_schema.str_schema(),
         )
 
 
@@ -48,7 +50,10 @@ class TruncatingString(str):
         source_type: Any,  # pyright: ignore[reportAny]
         handler: GetCoreSchemaHandler,
     ) -> CoreSchema:
-        return core_schema.no_info_after_validator_function(cls, handler(str))
+        return core_schema.no_info_after_validator_function(
+            cls,  # type: ignore[arg-type]
+            handler(str),
+        )
 
     def __repr__(self) -> str:
         tl = type(self).truncate_length

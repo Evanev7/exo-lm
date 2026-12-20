@@ -72,11 +72,11 @@ def _record_loaded_weight_names(names: set[str]) -> Generator[None]:
             names.update(name for name, _ in file_or_weights)
         return original(self, file_or_weights, strict=strict)
 
-    nn.Module.load_weights = recording
+    nn.Module.load_weights = recording  # type: ignore[method-assign]
     try:
         yield
     finally:
-        nn.Module.load_weights = original
+        nn.Module.load_weights = original  # type: ignore[method-assign]
 
 
 def load_model_checked(model_path: Path) -> nn.Module:
@@ -538,9 +538,9 @@ def system_prompt_token_count(
     else:
         if task_params.instructions:
             parts.append(task_params.instructions)
-        for msg in task_params.input:
-            if msg.role in ("system", "developer"):
-                parts.append(msg.content)
+        for message in task_params.input:
+            if message.role in ("system", "developer"):
+                parts.append(message.content)
     if len(parts) == 0:
         return 0
     return len(tokenizer.encode(" ".join(parts), add_special_tokens=False))

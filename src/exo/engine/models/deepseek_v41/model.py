@@ -1530,7 +1530,8 @@ class TextModel(nn.Module):
             )
         if stage is not None and stage.next_rank is not None:
             sent = self._send(stage, streams, pre_mix, start_pos, shared)
-            streams, pre_mix = mx.depends([streams, pre_mix], sent)
+            dependent = mx.depends([streams, pre_mix], sent)
+            streams, pre_mix = dependent
             last_window = caches[-1].window
             if last_window is not None:
                 caches[-1].window = mx.depends(last_window, sent)

@@ -186,7 +186,8 @@ def pipeline_parallel_prefill(
 
     assert _prompt_cache is not None
     with mx.stream(generation_stream):
-        mx.eval([c.state for c in _prompt_cache])  # pyright: ignore[reportArgumentType, reportAttributeAccessIssue, reportUnknownMemberType]
+        # Every mlx-lm cache has a state, a tree of arrays; the checker knows neither
+        mx.eval([c.state for c in _prompt_cache])  # type: ignore[union-attr, misc]
 
     # Final callback matching generate_step
     prompt_progress_callback(total, total)
@@ -431,8 +432,8 @@ def extract_top_logprobs(
         top_values = top_values[sort_order]
         mx.eval(selected_logprob_arr, top_indices, top_values)
         selected_logprob = float(selected_logprob_arr.item())
-        top_indices_list = top_indices.tolist()  # pyright: ignore[reportAssignmentType]
-        top_values_list = top_values.tolist()  # pyright: ignore[reportAssignmentType]
+        top_indices_list = cast(list[int], top_indices.tolist())
+        top_values_list = cast(list[float], top_values.tolist())
 
     # Convert to list of TopLogprobItem
     top_logprob_items: list[TopLogprobItem] = []

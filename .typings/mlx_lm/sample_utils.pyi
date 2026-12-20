@@ -70,7 +70,6 @@ def make_logits_processors(
             and returns the updated logits.
     """
 
-@partial(mx.compile, inputs=mx.random.state, outputs=mx.random.state)
 def apply_top_k(logprobs: mx.array, top_k: int) -> mx.array:
     """
     Sample from only the top K tokens ranked by probability.
@@ -80,7 +79,6 @@ def apply_top_k(logprobs: mx.array, top_k: int) -> mx.array:
         top_k (int): Top k tokens to sample from.
     """
 
-@partial(mx.compile, inputs=mx.random.state, outputs=mx.random.state)
 def apply_min_p(
     logprobs: mx.array, min_p: float, min_tokens_to_keep: int = ...
 ) -> mx.array:
@@ -101,7 +99,6 @@ def apply_min_p(
 
     """
 
-@partial(mx.compile, inputs=mx.random.state, outputs=mx.random.state)
 def apply_top_p(logprobs: mx.array, top_p: float) -> mx.array:
     """
     Apply top-p (nucleus) sampling to logits.
@@ -113,7 +110,6 @@ def apply_top_p(logprobs: mx.array, top_p: float) -> mx.array:
         token selected based on the top-p criterion.
     """
 
-@partial(mx.compile, inputs=mx.random.state, outputs=mx.random.state)
 def apply_xtc(
     logits: mx.array,
     xtc_probability: float,
@@ -130,7 +126,6 @@ def apply_xtc(
         special_tokens_ids (list(int)): List of special tokens IDs to be excluded from XTC sampling.
     """
 
-@partial(mx.compile, inputs=mx.random.state, outputs=mx.random.state)
 def categorical_sampling(logits, temp):  # -> array:
     ...
 def make_repetition_penalty(

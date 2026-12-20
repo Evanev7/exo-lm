@@ -1,6 +1,6 @@
 """Shared types for MLX-related functionality."""
 
-from collections.abc import Sequence
+from collections.abc import MutableSequence
 from typing import Protocol, runtime_checkable
 
 from mlx import core as mx
@@ -33,7 +33,7 @@ class SnapshotCache(Protocol):
 
 
 # This list contains one cache entry per transformer layer
-KVCacheType = Sequence[
+KVCacheType = MutableSequence[
     KVCache
     | RotatingKVCache
     | QuantizedKVCache
@@ -54,4 +54,6 @@ class Model(nn.Module):
         x: mx.array,
         cache: KVCacheType | None,
         input_embeddings: mx.array | None = None,
-    ) -> mx.array: ...
+    ) -> mx.array:
+        # Never instantiated: a loaded mlx-lm model is cast to this
+        raise NotImplementedError

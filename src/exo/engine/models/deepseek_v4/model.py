@@ -726,11 +726,11 @@ class _CompressorBranch:
     )
 
     def __init__(self):
-        self.buffer_kv = None
-        self.buffer_gate = None
-        self.prev_kv = None
-        self.prev_gate = None
-        self.pool = None
+        self.buffer_kv: mx.array | None = None
+        self.buffer_gate: mx.array | None = None
+        self.prev_kv: mx.array | None = None
+        self.prev_gate: mx.array | None = None
+        self.pool: mx.array | None = None
         self.buffer_lengths = None
         self.pool_lengths = None
         # In-place fast path: buffer_kv has shape [B, ratio, coff*d] and

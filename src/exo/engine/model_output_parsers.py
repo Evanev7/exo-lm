@@ -58,7 +58,9 @@ def apply_all_parsers(
     served: ServedModel,
     tools: list[dict[str, Any]] | None,
 ) -> Iterator[GenerationChunk | None]:
-    generator = receiver
+    # The model's own responses, then (thinking marked) what the tool-call parsers make of them
+    responses = receiver
+    parsed: Generator[GenerationResponse | ToolCallResponse | None]
 
     model_id = served.model_id
     normalized_id = model_id.normalize().lower()
@@ -70,33 +72,33 @@ def apply_all_parsers(
         and output_parser.applies_to_prompt(prompt)
     ):
         if output_parser.after_thinking_parser and tokenizer.has_thinking:
-            generator = parse_thinking_models(
-                generator,
+            responses = parse_thinking_models(
+                responses,
                 tokenizer.think_start,
                 tokenizer.think_end,
                 starts_in_thinking=detect_thinking_prompt_suffix(prompt, tokenizer),
             )
         if output_parser.parse_with_tool_names is not None and tools is not None:
-            generator = output_parser.parse_with_tool_names(
-                generator, tool_names(tools)
-            )
+            parsed = output_parser.parse_with_tool_names(responses, tool_names(tools))
         else:
-            generator = output_parser.parse(generator)
+            parsed = output_parser.parse(responses)
         if output_parser.coerces_to_tool_schemas and tools:
-            generator = coerce_tool_call_responses(generator, tools)
+            parsed = coerce_tool_call_responses(parsed, tools)
     else:
         if tokenizer.has_thinking:
-            generator = parse_thinking_models(
-                generator,
+            responses = parse_thinking_models(
+                responses,
                 tokenizer.think_start,
                 tokenizer.think_end,
                 starts_in_thinking=detect_thinking_prompt_suffix(prompt, tokenizer),
             )
 
         if tool_parser:
-            generator = parse_tool_calls(generator, tool_parser, tools)
+            parsed = parse_tool_calls(responses, tool_parser, tools)
+        else:
+            parsed = responses
 
-    generator = count_reasoning_tokens(generator)
+    generator = count_reasoning_tokens(parsed)
 
     return (map_responses_to_chunks(r, model_id) for r in generator)
 

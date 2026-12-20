@@ -1,1 +1,1 @@
-import cache as cache
+from . import cache as cache

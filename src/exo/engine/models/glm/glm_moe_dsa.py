@@ -38,7 +38,8 @@ INDEXER_KEY_NORM_EPS = 1e-6
 class Float32RouterGate(MoEGate):
     """mlx-lm's MoE gate with the router logits computed in float32."""
 
-    def __call__(self, x: mx.array) -> tuple[mx.array, mx.array]:
+    # A gate returns the experts and their scores, where a module is typed to return an array
+    def __call__(self, x: mx.array) -> tuple[mx.array, mx.array]:  # type: ignore[override]
         logits = x.astype(mx.float32) @ self.weight.T.astype(mx.float32)
         return cast(
             tuple[mx.array, mx.array],

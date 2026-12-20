@@ -75,7 +75,9 @@ class PipelineFirstLayer(CustomMlxLayer):
                         template, (self.r - 1), group=self.group
                     )
                     mx.eval(prev_topk)
-                    args = (mask, cache, prev_topk, *args[3:])
+                    # A list first: the length check above made args a tuple of two or
+                    # more, and a slice of that has no one type
+                    args = (mask, cache, prev_topk, *list(args)[3:])
         return self.original_layer(x, *args, **kwargs)
 
 
@@ -307,10 +309,10 @@ def patch_hybrid_cache(
         ) -> mx.array | Literal["causal"] | None:
             return orig_ssm_make_mask(n, **kw) if kw else None
 
-        cache[ssm_idx].make_mask = _ssm_mask  # pyright: ignore[reportAttributeAccessIssue]
+        cache[ssm_idx].make_mask = _ssm_mask  # type: ignore[method-assign, assignment]
         return cache
 
-    model.make_cache = patched
+    model.make_cache = patched  # type: ignore[method-assign]
 
 
 def patch_pipeline_model[T](model: T, group: mx.distributed.Group) -> T:
@@ -338,5 +340,5 @@ def patch_pipeline_model[T](model: T, group: mx.distributed.Group) -> T:
 
         return logits
 
-    cls.__call__ = patched_call
+    cls.__call__ = patched_call  # type: ignore[method-assign]
     return model

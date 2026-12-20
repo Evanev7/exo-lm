@@ -56,7 +56,8 @@ def serve_api(app: "FastAPI", args: "Args", streams: "Streams") -> None:
 
         # With a shutdown trigger hypercorn installs no signal handlers (it can't, off the
         # main thread): a signal ends the process
-        await serve(app, config, shutdown_trigger=never)  # pyright: ignore[reportArgumentType]
+        # hypercorn types an ASGI app more narrowly than FastAPI declares itself
+        await serve(app, config, shutdown_trigger=never)  # type: ignore[arg-type]
 
     def thread() -> None:
         try:

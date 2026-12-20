@@ -33,7 +33,7 @@ def patch_tensor_model[T](model: T) -> T:
 
         return logits
 
-    cls.__call__ = patched_call
+    cls.__call__ = patched_call  # type: ignore[method-assign]
     return model
 
 

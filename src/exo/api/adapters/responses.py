@@ -697,14 +697,14 @@ async def generate_responses_stream(
             yield _format_sse(item_added)
 
             initial_part = ResponseOutputText(text="")
-            part_added = ResponseContentPartAddedEvent(
+            content_part_added = ResponseContentPartAddedEvent(
                 sequence_number=next(seq),
                 item_id=item_id,
                 output_index=message_output_index,
                 content_index=0,
                 part=initial_part,
             )
-            yield _format_sse(part_added)
+            yield _format_sse(content_part_added)
 
         accumulated_text += chunk.text
 

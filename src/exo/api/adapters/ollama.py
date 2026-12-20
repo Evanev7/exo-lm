@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import AsyncGenerator
-from typing import Any
+from typing import Any, cast
 
 from exo.api.collected_response import GenerationFailedError
 from exo.api.types.ollama_api import (
@@ -49,7 +49,7 @@ def _map_done_reason(
 
 def _try_parse_json(value: str) -> dict[str, Any] | str:
     try:
-        return json.loads(value)
+        return cast(dict[str, Any] | str, json.loads(value))
     except json.JSONDecodeError:
         return value
 

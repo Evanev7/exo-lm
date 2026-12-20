@@ -46,7 +46,9 @@ def load_tokenizer(
         exec(compile(source, tok_path, "exec"), tok_module.__dict__)  # noqa: S102
         TikTokenTokenizer = tok_module.TikTokenTokenizer  # type: ignore[attr-defined]
     else:
-        from tokenization_kimi import TikTokenTokenizer  # type: ignore[import-not-found]
+        from tokenization_kimi import (  # type: ignore[import-not-found, no-redef]
+            TikTokenTokenizer,
+        )
 
     hf_tokenizer: Any = TikTokenTokenizer.from_pretrained(model_path)  # pyright: ignore[reportUnknownVariableType,reportUnknownMemberType]
 

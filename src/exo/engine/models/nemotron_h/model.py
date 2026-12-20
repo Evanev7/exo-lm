@@ -39,7 +39,8 @@ __all__ = [
 class Float32RouterGate(MoEGate):
     """mlx-lm's Nemotron-H MoE gate with the router logits computed in float32."""
 
-    def __call__(self, x: mx.array) -> tuple[mx.array, mx.array]:
+    # A gate returns the experts and their scores, where a module is typed to return an array
+    def __call__(self, x: mx.array) -> tuple[mx.array, mx.array]:  # type: ignore[override]
         logits = x.astype(mx.float32) @ self.weight.T.astype(mx.float32)
         return group_expert_select(
             logits,

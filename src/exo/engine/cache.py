@@ -88,7 +88,7 @@ def _copy_arrays_cache(ac: ArraysCache) -> ArraysCache:
 
 
 def _copy_cache_list(cl: CacheList) -> CacheList:
-    inners: list[object] = list(cl)  # type: ignore[reportUnknownArgumentType]
+    inners: list[object] = list(cl.caches)
     copied: list[object] = []
     for inner in inners:
         if isinstance(inner, RotatingKVCache):
@@ -139,7 +139,7 @@ def snapshot_ssm_states(cache: KVCacheType) -> CacheSnapshot:
             states.append(_copy_arrays_cache(c))
         elif isinstance(c, RotatingKVCache):
             states.append(copy_rotating_kv_cache(c))
-        elif isinstance(c, CacheList) and not bool(c.is_trimmable()):  # type: ignore[reportUnknownMemberType]
+        elif isinstance(c, CacheList) and not c.is_trimmable():
             states.append(_copy_cache_list(c))
         elif isinstance(c, DeepseekV4Cache):
             states.append(copy_deepseek_v4_cache(c))
@@ -171,7 +171,7 @@ def is_non_trimmable_cache_entry(c: object) -> bool:
     if isinstance(c, (ArraysCache, RotatingKVCache)):
         return True
     if isinstance(c, CacheList):
-        return not bool(c.is_trimmable())  # type: ignore[reportUnknownMemberType]
+        return not c.is_trimmable()
     return isinstance(c, (DeepseekV4Cache, SnapshotCache))
 
 
@@ -431,7 +431,8 @@ def trim_cache(
                 cache[i] = DeepseekV4Cache(c.local.max_size)  # pyright: ignore[reportIndexIssue, reportUnknownArgumentType, reportUnknownMemberType]
             else:
                 # CacheList without a snapshot — zero each inner cache's state
-                for inner in c:  # type: ignore[reportUnknownVariableType]
+                assert isinstance(c, CacheList)
+                for inner in c.caches:
                     if isinstance(inner, (ArraysCache, RotatingKVCache)):
                         _clear_non_trimmable(inner)
         else:
@@ -505,7 +506,7 @@ def make_kv_cache(
 
     if hasattr(model, "make_cache"):
         logger.info("Using MLX LM's make cache")
-        return model.make_cache()  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+        return cast(KVCacheType, model.make_cache())  # pyright: ignore[reportUnknownMemberType]
 
     if max_kv_size is None:
         if KV_CACHE_BITS is None:

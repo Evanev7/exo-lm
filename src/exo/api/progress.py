@@ -108,11 +108,11 @@ def serve_progress(
     path = f"{uds}.metrics" if uds is not None else None
     try:
         if path is not None:
-            Path(path).unlink(
-                missing_ok=True
-            )  # nothing unlinks a socket when its process ends
+            # Nothing unlinks a socket when its process ends
+            Path(path).unlink(missing_ok=True)
         server = (
-            _UnixServer(path, _Handler)  # pyright: ignore[reportArgumentType]
+            # typeshed gives every TCPServer a (host, port) address; a unix one takes a path
+            _UnixServer(path, _Handler)  # type: ignore[arg-type]
             if path is not None
             else _Server((host, port + 1), _Handler)
         )

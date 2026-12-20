@@ -484,6 +484,7 @@ class NGramTable:
             base, header = headers[file_name]
             info = header[key]
             dtype_name = cast(str, info["dtype"])
+            dtype: np.dtype[np.generic]
             if dtype_name == "U32":
                 dtype = np.dtype("<u4")
             elif dtype_name in _FLOAT_DTYPES:
@@ -563,8 +564,8 @@ class NGramTable:
         per_word = 32 // self.bits
         shifts = (self.bits * np.arange(per_word, dtype=np.uint32))[None, None]
         mask = np.uint32((1 << self.bits) - 1)
-        values = (weight.astype(np.uint32)[..., None] >> shifts) & mask
-        values = values.reshape(len(rows), -1, self.group_size).astype(np.float32)
+        packed = (weight.astype(np.uint32)[..., None] >> shifts) & mask
+        values = packed.reshape(len(rows), -1, self.group_size).astype(np.float32)
         scales = _to_float32(np.asarray(shard.scales[rows]), shard.scale_dtype)
         biases = _to_float32(np.asarray(shard.biases[rows]), shard.scale_dtype)
         return (values * scales[..., None] + biases[..., None]).reshape(len(rows), -1)

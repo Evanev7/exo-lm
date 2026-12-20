@@ -49,7 +49,6 @@ class SwitchLinear(nn.Module):
     ):  # -> QuantizedSwitchLinear:
         ...
 
-@partial(mx.compile, shapeless=True)
 def swiglu(x, gate): ...
 
 class SwiGLU(nn.Module):

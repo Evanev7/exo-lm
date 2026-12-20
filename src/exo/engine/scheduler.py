@@ -127,6 +127,10 @@ class Engine(ABC):
     @abstractmethod
     def close(self) -> None: ...
 
+    def _release(self) -> None:
+        """Let go of the model, for a close(): what holds its memory once the engine is done"""
+        del self.model, self.tokenizer, self.group
+
     def _parsed(
         self,
         task: TextGeneration,
@@ -275,7 +279,7 @@ class SequentialGenerator(Engine):
         )
 
     def close(self) -> None:
-        del self.model, self.tokenizer, self.group
+        self._release()
 
 
 @dataclass(eq=False, kw_only=True)
@@ -392,4 +396,4 @@ class BatchGenerator(Engine):
 
     def close(self) -> None:
         self._gen.close()
-        del self.model, self.tokenizer, self.group
+        self._release()

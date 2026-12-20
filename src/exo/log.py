@@ -20,6 +20,7 @@ class InterceptLogger(HypercornLogger):
 
 class _InterceptHandler(logging.Handler):
     def emit(self, record: logging.LogRecord) -> None:
+        level: str | int
         try:
             level = logger.level(record.levelname).name
         except ValueError:
@@ -40,8 +41,10 @@ def logger_setup(verbosity: int = 0, prefix: str = "") -> None:
 
     level = "WARNING" if verbosity < 0 else "INFO" if verbosity == 0 else "DEBUG"
     where = " | {name}:{function}:{line}" if verbosity > 0 else ""
-    logger.add(  # pyright: ignore[reportCallIssue]
-        sys.__stderr__,  # pyright: ignore[reportArgumentType]
+    # The process's own stderr, whatever sys.stderr has since been pointed at
+    assert sys.__stderr__ is not None
+    logger.add(
+        sys.__stderr__,
         format=f"[ {prefix}{{time:YYYY-MM-DD HH:mm:ss.SSS}} | <level>{{level: <8}}</level>{where} ] <level>{{message}}</level>",
         level=level,
         # Tracebacks without every frame's variables: a prompt is one of them

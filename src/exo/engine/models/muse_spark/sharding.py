@@ -92,7 +92,8 @@ class _PreNormedInput(CustomMlxLayer):
         if kwargs.get("attn_input") is None:
             norm = layer.input_layernorm
             kwargs["attn_input"] = pre_norm(x, norm, dtype=norm.weight.dtype)
-        return cast(mx.array, cast(object, layer(x, *args, **kwargs)))
+        # Passed through as given: the block checks its own arguments
+        return cast(mx.array, cast(object, layer(x, *args, **kwargs)))  # type: ignore[arg-type]
 
 
 def pipeline_parallel(
