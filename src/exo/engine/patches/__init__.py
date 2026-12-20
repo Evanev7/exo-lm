@@ -1,4 +1,3 @@
-from exo.engine.patches.opt_batch_gen import apply_batch_gen_patch
 from exo.engine.patches.standard_yarn_rope import patch_yarn_rope
 
 _applied = False
@@ -10,4 +9,3 @@ def apply_mlx_patches() -> None:
         return
     _applied = True
     patch_yarn_rope()
-    apply_batch_gen_patch()

@@ -5,12 +5,7 @@ from typing import Literal, cast
 
 import mlx.core as mx
 from loguru import logger
-from mlx_lm.generate import (
-    BatchGenerator as MlxBatchGenerator,
-)
-from mlx_lm.generate import (
-    generation_stream,
-)
+from mlx_lm.generate import generation_stream
 from mlx_lm.models.cache import RotatingKVCache
 from mlx_lm.sample_utils import make_logits_processors, make_sampler
 from mlx_lm.tokenizer_utils import StreamingDetokenizer, TokenizerWrapper
@@ -31,6 +26,7 @@ from exo.engine.cache import (
 )
 from exo.engine.constants import DEFAULT_TOP_LOGPROBS, MAX_TOKENS
 from exo.engine.context_length import check_context_length
+from exo.engine.generator.decode_batch import DecodeBatch
 from exo.engine.generator.generate import (
     ban_token_ids,
     eos_ids_from_tokenizer,
@@ -38,10 +34,6 @@ from exo.engine.generator.generate import (
     prefill,
 )
 from exo.engine.models.registry import ServedModel
-from exo.engine.patches.opt_batch_gen import (
-    set_needs_topk,
-    take_ready_topk,
-)
 from exo.engine.types import KVCacheType, Model
 from exo.engine.utils_mlx import (
     fix_unmatched_think_end_tokens,
@@ -90,27 +82,17 @@ class ExoBatchGenerator:
     # The longest context the model takes; 0 if unknown
     context_length: int = 0
 
-    _mlx_gen: MlxBatchGenerator = field(init=False)
+    _batch: DecodeBatch = field(init=False)
     _active_tasks: dict[int, _EngineTask] = field(default_factory=dict, init=False)
 
     def __post_init__(self) -> None:
-        self._mlx_gen = MlxBatchGenerator(
-            model=self.model,
-            stop_tokens=[[t] for t in eos_ids_from_tokenizer(self.tokenizer)],
-            prefill_step_size=4096,
+        self._batch = DecodeBatch(
+            self.model, frozenset(eos_ids_from_tokenizer(self.tokenizer))
         )
-        self._step_count = 0
-        # Cancelled sequences left to finish at their next step
-        self._finishing: set[int] = set()
 
     @property
     def has_work(self) -> bool:
-        return (
-            bool(self._active_tasks)
-            or bool(self._mlx_gen._unprocessed_sequences)
-            or len(self._mlx_gen._prompt_batch) > 0
-            or len(self._mlx_gen._generation_batch) > 0
-        )
+        return bool(self._active_tasks) or len(self._batch) > 0
 
     def submit(
         self,
@@ -238,17 +220,13 @@ class ExoBatchGenerator:
 
         max_tokens = task_params.max_output_tokens or MAX_TOKENS
 
-        uids = self._mlx_gen.insert(
-            prompts=[cast(list[int], last_tokens.tolist())],
-            max_tokens=[max_tokens],
-            caches=[list(cache)],
-            samplers=[sampler],
-            logits_processors=[logits_processors],
+        uid = self._batch.add(
+            cast(list[int], last_tokens.tolist()),
+            list(cache),
+            sampler,
+            logits_processors,
+            max_tokens,
         )
-
-        assert len(uids) == 1
-
-        uid = uids[0]
 
         self._active_tasks[uid] = _EngineTask(
             uid=uid,
@@ -269,30 +247,13 @@ class ExoBatchGenerator:
         if not self.has_work:
             return []
 
-        gb = self._mlx_gen._generation_batch
-        set_needs_topk(
-            gb,
-            any(t.task_params.logprobs for t in self._active_tasks.values()),
+        responses = self._batch.step(
+            want_top_k=any(t.task_params.logprobs for t in self._active_tasks.values())
         )
-        _step_tic = time.perf_counter()
-        _, responses = self._mlx_gen.next()
-        _next_elapsed = time.perf_counter() - _step_tic
-
-        topk = take_ready_topk(gb)
 
         results: list[tuple[int, GenerationResponse]] = []
 
         for response in responses:
-            if response.uid in self._finishing:
-                if response.finish_reason is not None:
-                    self._finishing.discard(response.uid)
-                continue
-            if response.uid not in self._active_tasks:
-                logger.warning(
-                    f"response uid {response.uid} was not found - should be active"
-                )
-                continue
-
             state = self._active_tasks[response.uid]
             now = time.perf_counter()
             if state.first_gen_token_time is None:
@@ -340,9 +301,8 @@ class ExoBatchGenerator:
             logprob: float | None = None
             top_logprobs: list[TopLogprobItem] | None = None
             if task_params.logprobs:
-                precomputed = topk.for_uid(response.uid)
                 precomputed_indices, precomputed_values, precomputed_selected = (
-                    precomputed if precomputed is not None else (None, None, None)
+                    response.top_k or (None, None, None)
                 )
                 with mx.stream(generation_stream):
                     logprob, top_logprobs = extract_top_logprobs(
@@ -414,35 +374,14 @@ class ExoBatchGenerator:
                     -max_stop_len:
                 ]
 
-        _step_elapsed = time.perf_counter() - _step_tic
-        _overhead = _step_elapsed - _next_elapsed
-        self._step_count += 1
-        if self._step_count % 64 == 0 and responses:
-            logger.debug(
-                f"step overhead: {_overhead * 1000:.2f}ms (next={_next_elapsed * 1000:.2f}ms total={_step_elapsed * 1000:.2f}ms)"
-            )
-
         return results
 
     def cancel(self, uids: list[int]) -> None:
-        # A sequence that is generating is finished by mlx_lm at its next step, as if it had
-        # reached its token limit, instead of being removed from the batch here. Removing it
-        # between steps deadlocked pipeline-parallel instances; finishing is the path every
-        # completed request takes. Its last token is discarded.
-        generation_batch = self._mlx_gen._generation_batch
-        generating = {uid: i for i, uid in enumerate(generation_batch.uids)}
         for uid in uids:
-            if uid in generating:
-                generation_batch.max_tokens[generating[uid]] = 0
-                self._finishing.add(uid)
-        waiting = [uid for uid in uids if uid not in generating]
-        if waiting:
-            self._mlx_gen.remove(waiting)
-        for uid in uids:
+            self._batch.cancel(uid)
             self._active_tasks.pop(uid, None)
 
     def close(self) -> None:
-        self._mlx_gen.close()
         mx.clear_cache()
 
     def _save_prefix_cache(
