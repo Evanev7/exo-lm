@@ -136,6 +136,8 @@ mypy_path = ".typings"
 testpaths = ["tests"]
 markers = [
   "server: starts exo-lm on a real model; needs the model on the machine, and seconds to minutes",
+  "reference: compares exo-lm with a reference server named by EXO_LM_REFERENCE_URL (tests/test_reference.py)",
 ]
-# `just check` runs what needs no model; `just test-server` (pytest -m server) the rest
-addopts = "-m 'not server'"
+# `just check` runs what needs no model; `just test-server` (pytest -m server) the rest, and
+# `pytest -m reference` the comparison with a reference server
+addopts = "-m 'not server and not reference'"
