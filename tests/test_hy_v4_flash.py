@@ -9,7 +9,7 @@ import numpy.typing as npt
 import pytest
 from mlx.utils import tree_flatten, tree_unflatten
 
-from exo.engine.models.hy_v4.engram import EngramHasher, EngramTable, fp8_round_trip
+from exo.engine.models.hy_v4.engram import EngramHasher, EngramTable
 from exo.engine.models.hy_v4.model import Model, ModelArgs
 
 VOCAB = 64
@@ -137,33 +137,6 @@ def test_the_ngram_hash_is_the_references() -> None:
         axis=-1,
     ) + np.array([0, 11, 24, 41])
     assert hasher(ngrams).tolist() == expected.tolist()
-
-
-def _positive_e4m3() -> npt.NDArray[np.float32]:
-    """The positive float8 e4m3fn values, by code (1 to 126; 127 is NaN)."""
-    codes = np.arange(1, 127)
-    exponent, mantissa = codes >> 3, codes & 7
-    magnitude = np.where(
-        exponent == 0,
-        mantissa * 2.0**-9,
-        (1 + mantissa / 8) * 2.0 ** (exponent - 7),
-    )
-    return magnitude.astype(np.float32)
-
-
-def test_the_fp8_round_trip_rounds_to_e4m3_nearest_even() -> None:
-    positive = _positive_e4m3()
-    values = np.concatenate([-positive[::-1], [0.0], positive]).astype(np.float32)
-    # Each e4m3 value at scale 1 (the row's maximum is 448) comes back as itself
-    assert positive[-1] == 448.0
-    assert np.array_equal(fp8_round_trip(values[None], bfloat16=False)[0], values)
-    # A midpoint goes to the neighbour with the even mantissa (code 1 + index here)
-    low, high = positive[:-1], positive[1:]
-    middle = ((low + high) / 2).astype(np.float32)
-    rows = np.concatenate([middle, [448.0]]).astype(np.float32)[None]
-    out = fp8_round_trip(rows, bfloat16=False)[0, :-1]
-    low_is_even = (np.arange(1, 126) % 2) == 0
-    assert np.array_equal(out, np.where(low_is_even, low, high))
 
 
 @pytest.mark.parametrize("bits", [0, 4, 8])

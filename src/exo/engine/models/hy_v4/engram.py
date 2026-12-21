@@ -1,6 +1,6 @@
 """Hy4-flash's Engram (PLE) memory, the part that runs on the host: the n-gram hash, the
-tables (left in the checkpoint's safetensors files and read through memory maps) and the
-per-vector fp8 round trip of the looked-up rows.
+tables (left in the checkpoint's safetensors files and read through memory maps) and their
+rows, read as they are stored.
 
 Each of the four tables holds 165M rows of 96 values (about 32 GB in bf16, 127 GB for the
 four), more than is worth loading for 16 rows per token per layer. See model.py for the
@@ -24,59 +24,12 @@ FloatArray = npt.NDArray[np.float32]
 # transformers' draw_hash_multipliers: a per-layer NumPy generator seeded with
 # seed + 10007 * (one-based) layer id
 _LAYER_SEED_STRIDE = 10007
-_E4M3_MAX = 448.0
-# The smallest normal e4m3 magnitude, and the spacing of its subnormals
-_E4M3_MIN_NORMAL = 2.0**-6
-_E4M3_SUBNORMAL_STEP = 2.0**-9
 
 _FLOAT_DTYPES: dict[str, np.dtype[np.generic]] = {
     "BF16": np.dtype("<u2"),
     "F16": np.dtype("<f2"),
     "F32": np.dtype("<f4"),
 }
-
-
-def round_to_bfloat16(x: FloatArray) -> FloatArray:
-    """Float32 values rounded to the nearest bfloat16 (ties to even), as float32."""
-    bits = np.ascontiguousarray(x, dtype=np.float32).view(np.uint32)
-    lsb = (bits >> np.uint32(16)) & np.uint32(1)
-    rounded = (bits + np.uint32(0x7FFF) + lsb) & np.uint32(0xFFFF0000)
-    return rounded.view(np.float32)
-
-
-def _round_to_e4m3(v: FloatArray) -> FloatArray:
-    """Values (within +-448) rounded to the nearest float8 e4m3fn (ties to even), as
-    float32: 3 mantissa bits, subnormals below 2**-6 spaced 2**-9 apart."""
-    magnitude = np.abs(v)
-    _, exponent = np.frexp(magnitude)
-    # frexp gives magnitude = m * 2**exponent with m in [0.5, 1): the spacing of 3
-    # mantissa bits is 2**(exponent - 4)
-    step = np.where(
-        magnitude >= _E4M3_MIN_NORMAL,
-        np.ldexp(np.float32(1.0), exponent - 4).astype(np.float32),
-        np.float32(_E4M3_SUBNORMAL_STEP),
-    )
-    rounded = np.minimum(np.rint(magnitude / step) * step, np.float32(_E4M3_MAX))
-    return np.copysign(rounded, v).astype(np.float32)
-
-
-def fp8_round_trip(rows: FloatArray, bfloat16: bool) -> FloatArray:
-    """transformers' ``_fp8_round_trip``: each vector (last axis) scaled by its absolute
-    maximum / 448, rounded to e4m3fn and scaled back, then ``x + (q - x)``. With
-    ``bfloat16`` every step is rounded to bfloat16 as torch's bfloat16 arithmetic does
-    (the model's activations are bfloat16); otherwise it is float32 throughout."""
-
-    def rounded(x: FloatArray) -> FloatArray:
-        return round_to_bfloat16(x) if bfloat16 else x.astype(np.float32)
-
-    x = rounded(rows)
-    floor = rounded(np.full((1,), 1e-12, dtype=np.float32))
-    amax = np.maximum(np.abs(x).max(axis=-1, keepdims=True), floor)
-    scale = rounded((amax / np.float32(_E4M3_MAX)).astype(np.float32))
-    normalized = np.clip(rounded(x / scale), -_E4M3_MAX, _E4M3_MAX)
-    quantized = rounded(_round_to_e4m3(normalized) * scale)
-    # The straight-through estimator, as the forward pass computes it
-    return rounded(x + rounded(quantized - x))
 
 
 class EngramHasher:

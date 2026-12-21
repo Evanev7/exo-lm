@@ -64,14 +64,15 @@ Local changes against the reference
 - The router's top-k, the routed experts' weighted sum and the hyper-connections run in
   float32 as in the reference; the routed sum is rounded once (transformers adds each
   expert's weighted output into a bfloat16 buffer).
-- Engram: the n-gram hash, the table reads and the fp8 round trip run on the host (NumPy),
-  bit-exact to the reference's int64 hash and bfloat16 arithmetic. The tables stay in the
+- Engram: the n-gram hash and the table reads run on the host (NumPy), bit-exact to the
+  reference's int64 hash. The tables stay in the
   checkpoint files and are read through memory maps (``engram.py``); ``sanitize`` drops them
   from the weights and ``attach_engram_tables`` maps them after loading. The n-gram context
   (the tokens before the first of a call) comes from a token-history ``KVCache`` that
-  Engram layers keep next to their attention cache (a ``CacheList``). Following the
-  reference, the fp8 round trip is always applied (the released config's
-  ``engram_fp8_embedding: false`` is a legacy flag transformers discards).
+  Engram layers keep next to their attention cache (a ``CacheList``). The looked-up rows
+  are used as the checkpoint stores them, as vLLM's Hy4-flash does
+  (vllm/models/hy_v4_flash/common/engram*.py at a60fea0f): the transformers PR rounds
+  each row through fp8 and back, which vLLM, Tencent's recommended server, does not.
 - The LM head runs in float32 (``enable_lm_head_fp32``), quantised heads included; its
   float32 weight (or affine scales and biases) is cast once and kept (``_Float32Head``).
 - Checkpoints: the official one (bf16), its block-fp8 release (dequantised to bf16 in
@@ -111,7 +112,6 @@ from exo.engine.models.hy_v4.engram import (
     EngramTable,
     FloatArray,
     IntArray,
-    fp8_round_trip,
 )
 
 __all__ = [
@@ -1071,9 +1071,7 @@ class EngramLayer(nn.Module):
         batch, length = ids.shape
         rows = self._hasher(self._ngrams(ids, history))  # (B, L, heads)
         heads = rows.shape[-1]
-        looked_up = fp8_round_trip(
-            self._table(rows.reshape(-1)), bfloat16=streams.dtype == mx.bfloat16
-        )
+        looked_up = self._table(rows.reshape(-1))
         embeddings = mx.array(looked_up).reshape(batch, length, heads, self.width)
         embeddings = embeddings.astype(streams.dtype)
         normed = mx.stack(
