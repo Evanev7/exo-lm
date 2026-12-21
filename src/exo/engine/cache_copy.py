@@ -12,25 +12,26 @@ def detached_copy(a: mx.array) -> mx.array:
     return mx.array(np.array(a))
 
 
-def copy_rotating_kv_cache(cache: RotatingKVCache) -> RotatingKVCache | None:
+def copy_rotating_kv_cache(cache: RotatingKVCache) -> RotatingKVCache:
     """
-    Deepcopy copies the metadata associated with an mx array.
-    Specifically, it shares a shared_ptr to the underlying data and
-    the mlx graph inputs of the array. This causes a memory leak for rotating
-    kv cache. By creating an np array, no metadata is stored so the old cache
-    can be cleaned up nicely.
+    A copy of the cache that is the same cache: its whole key and value buffers, and where
+    it is in them (offset, the ring's next slot `_idx`, keep, max_size), as mlx-lm's `state`
+    has it. The buffers are copied through numpy: a deepcopy shares the arrays' data and
+    their mlx graph inputs, which keeps the old cache alive.
+
+    Not a slice of the buffers: a buffer is allocated a step at a time, ahead of the keys
+    written into it, and once full it is a ring whose oldest key is at `_idx`, not at 0. A
+    copy of an empty cache is an empty cache, where it is too: nothing in mlx-lm empties a
+    cache past its start, but nothing makes an empty one be at its start either.
     """
-    if cache.keys is None or cache.values is None:
-        return None
-    n = min(cache.max_size, cache.keys.shape[2])
-    k_slice = detached_copy(cache.keys[..., -n:, :])
-    v_slice = detached_copy(cache.values[..., -n:, :])
-    mx.eval(k_slice, v_slice)
-    snap = RotatingKVCache.__new__(RotatingKVCache)
-    snap.keys = k_slice
-    snap.values = v_slice
+    snap = RotatingKVCache(max_size=cache.max_size, keep=cache.keep)
     snap.offset = cache.offset
-    snap._idx = n
-    snap.keep = cache.keep
-    snap.max_size = cache.max_size
+    snap._idx = cache._idx
+    if cache.keys is None or cache.values is None:
+        return snap
+    keys = detached_copy(cache.keys)
+    values = detached_copy(cache.values)
+    mx.eval(keys, values)
+    snap.keys = keys
+    snap.values = values
     return snap

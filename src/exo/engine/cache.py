@@ -92,8 +92,7 @@ def _copy_cache_list(cl: CacheList) -> CacheList:
     copied: list[object] = []
     for inner in inners:
         if isinstance(inner, RotatingKVCache):
-            snap = copy_rotating_kv_cache(inner)
-            copied.append(snap if snap is not None else deepcopy(inner))
+            copied.append(copy_rotating_kv_cache(inner))
         elif isinstance(inner, ArraysCache):
             copied.append(_copy_arrays_cache(inner))
         else:
@@ -113,8 +112,7 @@ def copy_snapshot_entry(
         case None:
             return None
         case RotatingKVCache():
-            snap = copy_rotating_kv_cache(entry)
-            return snap if snap is not None else deepcopy(entry)
+            return copy_rotating_kv_cache(entry)
         case ArraysCache():
             return _copy_arrays_cache(entry)
         case CacheList():

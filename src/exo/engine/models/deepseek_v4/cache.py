@@ -40,16 +40,7 @@ def copy_deepseek_v4_cache(c: DeepseekV4Cache) -> DeepseekV4Cache:
     snap = DeepseekV4Cache.__new__(DeepseekV4Cache)
 
     local: RotatingKVCache = c.local
-    local_snap = copy_rotating_kv_cache(local)
-    if local_snap is None:
-        local_snap = RotatingKVCache.__new__(RotatingKVCache)
-        local_snap.keys = None
-        local_snap.values = None
-        local_snap.offset = local.offset
-        local_snap._idx = 0
-        local_snap.keep = local.keep
-        local_snap.max_size = local.max_size
-    snap.local = local_snap
+    snap.local = copy_rotating_kv_cache(local)
 
     snap._branches = {
         key: _copy_compressor_branch(branch) for key, branch in c._branches.items()

@@ -9,6 +9,9 @@ log-probabilities at every position of its prompt (prompt_logprobs). The prompt 
 to cross every threshold of the tiny checkpoint (tests/test_batching.py), so every position on
 either side of one is held against one rank's.
 
+One rank is also asked the next token after each of the prompt's first tokens, a request each,
+and what it generates is held against what the whole prompt's prefill scored at that place.
+
 The models of the server tests (EXO_LM_TEST_MODELS) are run the same way under `-m server`:
 real weights, quantised as they are served.
 """
@@ -23,6 +26,7 @@ import pytest
 from exo.engine.models.family import Architecture
 from exo.engine.models.registry import FAMILIES
 from tests.asking import COMPLETION_LOGPROBS, chat_request, completion_request, ok
+from tests.batching import device_tolerance
 from tests.server import ExoServer, ServerStartError, models_under_test
 from tests.test_batching import LATE_THRESHOLD_MARGIN, THRESHOLDS_BELOW
 from tests.tiny import MODEL_VOCABULARY_SIZE, tiny_marks, write_tiny_checkpoint
@@ -41,6 +45,17 @@ PIPELINE_XFAIL = {
 SCORED_PROMPT_MARGIN = 2 * LATE_THRESHOLD_MARGIN
 # A served model's scored prompt: past the sliding windows of most
 SERVED_SCORED_PROMPT_TOKENS = 1024
+# How far a generated token's log-probability may be from what the prompt's prefill scored at
+# its place, in a tiny checkpoint. The prefill and the decode step that generates it run
+# kernels of other shapes, which round differently: in the last places on the CPU, more on an
+# Apple GPU (tests/batching.py), and a log-probability moves by a few times a logit's error.
+TINY_NEXT_TOKEN_TOLERANCE = 5 * device_tolerance()
+# The places whose next token is generated, shortest prompt first. The first ones leave a
+# cache of no tokens or one (the last two of a prompt go to the decode batch); then each
+# prompt starts as the one before it did, so that it starts from what the prefix cache kept
+# of that one, a sliding window's cache restored from a snapshot.
+NEXT_TOKEN_SHORT_PLACES = 12
+NEXT_TOKEN_PLACES = 8
 
 
 @dataclass(frozen=True)
@@ -111,6 +126,15 @@ class Answers:
     chat: dict[str, Any]
     # The completion of the checkpoint's scored prompt
     completion: dict[str, Any]
+    # The token generated after the scored prompt's first tokens, by how many there are
+    next_tokens: dict[int, dict[str, Any]]
+
+
+def _next_token_places(prompt: list[int]) -> list[int]:
+    """Every short prompt, then a few longer ones spread out to the whole prompt's end"""
+    short = list(range(1, min(NEXT_TOKEN_SHORT_PLACES, len(prompt) - 1) + 1))
+    spread = np.linspace(short[-1], len(prompt) - 1, NEXT_TOKEN_PLACES + 1)
+    return sorted({*short, *(int(place) for place in spread)})
 
 
 def _ask(server: ExoServer, checkpoint: Checkpoint) -> Answers:
@@ -119,6 +143,22 @@ def _ask(server: ExoServer, checkpoint: Checkpoint) -> Answers:
     return Answers(
         chat=ok(server.client.post("/v1/chat/completions", json=chat)),
         completion=ok(server.client.post("/v1/completions", json=completion)),
+        next_tokens={
+            place: ok(
+                server.client.post(
+                    "/v1/completions",
+                    json=completion_request(
+                        server.model,
+                        checkpoint.scored_prompt[:place],
+                        max_tokens=1,
+                        # A prompt scored is not read from the prefix cache, nor kept in it
+                        prompt_logprobs=None,
+                        return_tokens_as_token_ids=True,
+                    ),
+                )
+            )
+            for place in _next_token_places(checkpoint.scored_prompt)
+        },
     )
 
 
@@ -246,6 +286,41 @@ def _assert_same_up_to_a_near_tie(
         )
         return
     assert len(one) == len(other)
+
+
+def _as_chat_token(token: str, top: dict[str, float]) -> dict[str, Any]:
+    """A token and its likeliest, as a chat completion's logprobs name them"""
+    return {
+        "token": token,
+        "top_logprobs": [
+            {"token": other, "logprob": logprob} for other, logprob in top.items()
+        ],
+    }
+
+
+def test_a_generated_token_is_scored_as_its_place_in_the_prompt(
+    one_rank: Answers, checkpoint: Checkpoint
+) -> None:
+    """The token after the prompt's first tokens, generated (their prefill, then a decode
+    step), is the likeliest that the whole prompt's prefill found at that place, as likely,
+    up to rounding: the two paths of a model through a prompt are the same model."""
+    scored = one_rank.completion["choices"][0]["prompt_logprobs"]
+    tolerance = (
+        None if checkpoint.logprob_tolerance is None else TINY_NEXT_TOKEN_TOLERANCE
+    )
+    for place, answer in one_rank.next_tokens.items():
+        logprobs = answer["choices"][0]["logprobs"]
+        [name] = logprobs["tokens"]
+        [top] = logprobs["top_logprobs"]
+        generated = {
+            other.removeprefix("token_id:"): logprob for other, logprob in top.items()
+        }
+        likeliest = _likeliest_scores(scored[place])
+        _assert_same_up_to_a_near_tie(
+            [_as_chat_token(max(likeliest, key=likeliest.__getitem__), likeliest)],
+            [_as_chat_token(name.removeprefix("token_id:"), generated)],
+            tolerance,
+        )
 
 
 def test_two_ranks_by_pipeline_give_the_answer_one_does(
