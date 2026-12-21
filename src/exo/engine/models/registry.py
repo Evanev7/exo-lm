@@ -36,6 +36,7 @@ from exo.engine.models.laguna.family import FAMILY as LAGUNA
 from exo.engine.models.llama.family import FAMILY as LLAMA
 from exo.engine.models.mimo.family import FAMILY as MIMO
 from exo.engine.models.minimax.family import FAMILY as MINIMAX
+from exo.engine.models.mistral_large4.family import FAMILY as MISTRAL_LARGE4
 from exo.engine.models.muse_spark.family import FAMILY as MUSE_SPARK
 from exo.engine.models.nemotron_h.family import FAMILY as NEMOTRON_H
 from exo.engine.models.qwen3.family import FAMILY as QWEN3
@@ -67,6 +68,7 @@ FAMILIES: tuple[ModelFamily, ...] = (
     MUSE_SPARK,
     TRINITY,
     MIMO,
+    MISTRAL_LARGE4,
 )
 
 
