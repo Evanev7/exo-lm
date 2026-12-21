@@ -137,7 +137,11 @@ class Architecture:
     # dimensions) are even. Its thresholds (sliding windows, sparse-attention budgets,
     # n-gram sizes: anything past which the model takes another path) sit below the prompt
     # lengths of tests/test_batching.py, THRESHOLDS_BELOW tokens, so that the tests reach
-    # them; a comment beside the config says where each is.
+    # them; a comment beside the config says where each is. Sizes a Metal kernel divides
+    # among its threads (head dims, state sizes) are at least 32 and multiples of it, as
+    # the real checkpoint's are: below that mlx-lm's kernels are skipped for their ops or,
+    # worse, run and compute nothing (its SSM kernel at a state of 8), and the tests on a
+    # GPU then check a path no real checkpoint takes.
     tiny_config: Mapping[str, object]
     # The token from which a threshold of tiny_config is reached, for one that cannot sit
     # below THRESHOLDS_BELOW (a ratio the checkpoint's config allows no smaller value of);
