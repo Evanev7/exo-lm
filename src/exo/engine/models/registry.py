@@ -33,6 +33,7 @@ from exo.engine.models.inkling.family import FAMILY as INKLING
 from exo.engine.models.kimi.family import FAMILY as KIMI
 from exo.engine.models.laguna.family import FAMILY as LAGUNA
 from exo.engine.models.llama.family import FAMILY as LLAMA
+from exo.engine.models.mimo.family import FAMILY as MIMO
 from exo.engine.models.minimax.family import FAMILY as MINIMAX
 from exo.engine.models.muse_spark.family import FAMILY as MUSE_SPARK
 from exo.engine.models.nemotron_h.family import FAMILY as NEMOTRON_H
@@ -63,6 +64,7 @@ FAMILIES: tuple[ModelFamily, ...] = (
     HY_V3,
     MUSE_SPARK,
     TRINITY,
+    MIMO,
 )
 
 
