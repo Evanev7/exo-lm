@@ -45,7 +45,8 @@
 #     of different lengths now raise where they were truncated), unused variables
 #     dropped, _merge_batch_state's padding branch restructured, comparisons and
 #     tuple building rewritten, annotations on _CompressorBranch;
-#   - docstrings and comments that no longer matched the code corrected.
+#   - docstrings and comments that no longer matched the code corrected;
+#   - V4Attention.wo_b annotated as any nn.Module (tensor sharding wraps it).
 # Nothing else is meant to differ from the file at that commit; nothing in this
 # repository checks that, or checks the fixes above against DeepSeek's reference.
 # exo loads it for config model_type "deepseek_v4" through
@@ -2279,7 +2280,8 @@ class V4Attention(nn.Module):
 
         group_feat = (self.n_heads * self.head_dim) // self.n_groups
         self.wo_a = nn.Linear(group_feat, self.n_groups * self.o_lora_rank, bias=False)
-        self.wo_b = nn.Linear(
+        # Any module: tensor sharding replaces it with one that sums the ranks' wo_a first
+        self.wo_b: nn.Module = nn.Linear(
             self.n_groups * self.o_lora_rank, self.dim, bias=args.attention_bias
         )
 

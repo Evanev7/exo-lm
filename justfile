@@ -12,7 +12,7 @@ check:
     failed=0
     uv run ruff format --check . || failed=1
     uv run ruff check . || failed=1
-    uv run zuban mypy || failed=1
+    uv run zuban check || failed=1
     uv run pytest -q || failed=1
     exit $failed
 

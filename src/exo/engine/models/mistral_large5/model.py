@@ -398,7 +398,10 @@ class LatentMoE(nn.Module):
         self.bias_on_logits = args.router_bias_space == "logit"
         self.shortcut_wide_residual = WideResidualReadout(args.num_residual_streams)
         self.shortcut_norm = nn.RMSNorm(hidden, eps=args.rms_norm_eps)
-        self.gate = nn.Linear(hidden, args.n_routed_experts, bias=False)
+        # A conversion that quantizes the router replaces it with a QuantizedLinear
+        self.gate: nn.Linear | nn.QuantizedLinear = nn.Linear(
+            hidden, args.n_routed_experts, bias=False
+        )
         self.router_biases: mx.array | None = (
             mx.zeros((args.n_routed_experts,), dtype=mx.float32)
             if args.use_load_balancing_bias

@@ -124,12 +124,13 @@ ignore = [
 "src/exo/engine/models/glm/glm5_next.py" = ["PGH003"]
 "src/exo/engine/models/kimi/kimi_k3.py" = ["PGH003"]
 
-[tool.mypy]
-# Read by zuban (`zuban mypy`, in `just check`): mypy's rules, where a function without
-# annotations is untyped and strict asks for them, not inferred.
+[tool.zuban]
+# Read by `zuban check` (in `just check`), in zuban's own mode: it infers what it can
+# (an unannotated function's return type, narrowing), and strict asks for annotations.
 strict = true
 files = ["src", "tests", "scripts"]
 python_version = "3.13"
+# The stubs of packages that ship no types (.typings): zuban's name for the option
 mypy_path = ".typings"
 
 [tool.pytest.ini_options]

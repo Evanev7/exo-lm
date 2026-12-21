@@ -815,11 +815,18 @@ class ReferenceConfig:
         url = _environment("EXO_LM_REFERENCE_URL")
         if url is None:
             raise ComparisonError("EXO_LM_REFERENCE_URL is not set")
-        mode = _environment("EXO_LM_REFERENCE_MODE") or "auto"
-        if mode not in ("auto", "prompt_logprobs", "per_position"):
-            raise ComparisonError(
-                f"EXO_LM_REFERENCE_MODE is auto, prompt_logprobs or per_position, not {mode!r}"
-            )
+        mode_name = _environment("EXO_LM_REFERENCE_MODE") or "auto"
+        mode: Mode | None
+        match mode_name:
+            case "auto":
+                mode = None
+            case "prompt_logprobs" | "per_position":
+                mode = mode_name
+            case _:
+                raise ComparisonError(
+                    "EXO_LM_REFERENCE_MODE is auto, prompt_logprobs or per_position, "
+                    f"not {mode_name!r}"
+                )
         extra_text = _environment("EXO_LM_REFERENCE_EXTRA")
         extra = cast(object, json.loads(extra_text)) if extra_text else {}
         if not isinstance(extra, dict):
@@ -830,17 +837,21 @@ class ReferenceConfig:
             if lengths_text
             else DEFAULT_LENGTHS
         )
-        sharding = _environment("EXO_LM_TEST_SHARDING") or "tensor"
-        if sharding not in ("tensor", "pipeline"):
-            raise ComparisonError(
-                f"EXO_LM_TEST_SHARDING is tensor or pipeline, not {sharding!r}"
-            )
+        sharding_name = _environment("EXO_LM_TEST_SHARDING") or "tensor"
+        sharding: Literal["tensor", "pipeline"]
+        match sharding_name:
+            case "tensor" | "pipeline":
+                sharding = sharding_name
+            case _:
+                raise ComparisonError(
+                    f"EXO_LM_TEST_SHARDING is tensor or pipeline, not {sharding_name!r}"
+                )
         report = _environment("EXO_LM_REFERENCE_REPORT")
         return cls(
             # The client's base is the server's root: /v1 is in the paths asked
             url=url.rstrip("/").removesuffix("/v1"),
             model=_environment("EXO_LM_REFERENCE_MODEL"),
-            mode=None if mode == "auto" else cast(Mode, mode),
+            mode=mode,
             extra=cast(dict[str, object], extra),
             api_key=_environment("EXO_LM_REFERENCE_API_KEY"),
             report=None if report is None else Path(report),
@@ -849,7 +860,7 @@ class ReferenceConfig:
                 _environment("EXO_LM_REFERENCE_POSITIONS") or DEFAULT_MAX_POSITIONS
             ),
             ranks=int(_environment("EXO_LM_TEST_RANKS") or 1),
-            sharding=cast(Literal["tensor", "pipeline"], sharding),
+            sharding=sharding,
         )
 
     def describe(self) -> dict[str, Any]:
