@@ -79,10 +79,7 @@ SCORED_MAX_TOKENS = 6
 
 # Architectures expected to get rows wrong when rows at different positions share a batch,
 # by model_type, and why. Strict: one that gets them right after all fails until taken out.
-RAGGED_BATCH_XFAIL = {
-    "minimax_m3_vl": "mlx-lm's MiniMax M3 indexer cuts key blocks over the batch's cache "
-    "slots, so a left-padded row is given other blocks than it is alone",
-}
+RAGGED_BATCH_XFAIL: dict[str, str] = {}
 
 
 def _architectures() -> list[Any]:

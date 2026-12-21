@@ -111,6 +111,13 @@ class Attention(nn.Module):
     index_rope: nn.Module
 
     def __init__(self, args: TextArgs, layer_idx: int) -> None: ...
+    def _block_mask(
+        self,
+        x: mx.array,
+        mask: Optional[mx.array],
+        offset: Any,
+        cache: Optional[Any],
+    ) -> Optional[mx.array]: ...
     def __call__(
         self,
         x: mx.array,

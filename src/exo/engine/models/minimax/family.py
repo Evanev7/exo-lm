@@ -1,11 +1,13 @@
 from mlx_lm.models.minimax import Model as MiniMaxModel
-from mlx_lm.models.minimax_m3_vl import Model as MiniMaxM3Model
 
 from exo.engine.models.family import (
     Architecture,
+    ModelClasses,
     ModelFamily,
     OutputParser,
 )
+from exo.engine.models.minimax.m3 import Model as MiniMaxM3Model
+from exo.engine.models.minimax.m3 import ModelArgs as MiniMaxM3ModelArgs
 from exo.engine.models.minimax.parser import parse_minimax_m3
 from exo.engine.models.minimax.reasoning import (
     HOOK as REASONING_EFFORT_HOOK,
@@ -46,7 +48,8 @@ FAMILY = ModelFamily(
                 "rope_theta": 5000000.0,
             },
         ),
-        # mlx-lm's minimax_m3_vl is the text model; the checkpoints' vision tower isn't
+        # mlx-lm's minimax_m3_vl is the text model, with its indexer's blocks cut over a
+        # batched row's own positions (m3.py); the checkpoints' vision tower isn't
         # loaded. Every layer keeps its own KV cache, so a pipeline split needs no fixup.
         Architecture(
             model_type="minimax_m3_vl",
@@ -85,6 +88,13 @@ FAMILY = ModelFamily(
                 after_thinking_parser=False,
                 coerces_to_tool_schemas=True,
             ),
+        ),
+    ),
+    model_classes=(
+        ModelClasses(
+            model_type="minimax_m3_vl",
+            model_class=MiniMaxM3Model,
+            model_args_class=MiniMaxM3ModelArgs,
         ),
     ),
     reasoning_effort_hooks=(REASONING_EFFORT_HOOK,),
