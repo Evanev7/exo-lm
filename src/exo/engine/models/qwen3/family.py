@@ -8,11 +8,20 @@ from mlx_lm.models.qwen3_moe import Model as Qwen3MoeModel
 from mlx_lm.models.qwen3_next import Model as Qwen3NextModel
 from mlx_lm.models.qwen3_vl import Model as Qwen3VLModel
 
-from exo.engine.models.family import Architecture, EosRule, ModelClasses, ModelFamily
+from exo.engine.models.family import (
+    Architecture,
+    EosRule,
+    ModelClasses,
+    ModelFamily,
+    TokenizerLoader,
+)
+from exo.engine.models.qwen3 import tokenizer
 from exo.engine.models.qwen3.qwen4_exp import Model as Qwen4ExpModel
 from exo.engine.models.qwen3.qwen4_exp import (
     ModelArgs as Qwen4ExpModelArgs,
 )
+from exo.engine.models.qwen3.qwen4_moe import Model as Qwen4MoeModel
+from exo.engine.models.qwen3.qwen4_moe import ModelArgs as Qwen4MoeModelArgs
 from exo.engine.models.qwen3.reasoning import HOOK as REASONING_EFFORT_HOOK
 from exo.engine.models.qwen3.sharding import (
     Qwen4ExpShardingStrategy,
@@ -23,6 +32,7 @@ from exo.engine.models.qwen3.sharding import (
 
 
 def _attach_ngram_table(model: nn.Module, model_path: Path) -> None:
+    # Qwen4MoeModel is a Qwen4ExpModel
     assert isinstance(model, Qwen4ExpModel)
     model.attach_ngram_table(model_path)
 
@@ -38,12 +48,23 @@ FAMILY = ModelFamily(
             "qwen3_5",
             "qwen3_5_moe",
             "qwen4_exp",
+            "qwen4_moe",
         }
     ),
     eos_rules=(
-        # For Qwen3.5 / Qwen3.6 / Qwen3.8: 248046 (<|im_end|>), 248044 (<|endoftext|>)
+        # For Qwen3.5 / Qwen3.6 / Qwen3.8 / Qwen4: 248046 (<|im_end|>), 248044
+        # (<|endoftext|>). Qwen4-35B-A3B's tokenizer ends on <|im_end|> alone;
+        # generation_config.json lists both.
         EosRule(
-            ("qwen3.5", "qwen-3.5", "qwen3.6", "qwen-3.6", "qwen3.8", "qwen-3.8"),
+            (
+                "qwen3.5",
+                "qwen-3.5",
+                "qwen3.6",
+                "qwen-3.6",
+                "qwen3.8",
+                "qwen-3.8",
+                "qwen4",
+            ),
             (248046, 248044),
         ),
     ),
@@ -204,7 +225,8 @@ FAMILY = ModelFamily(
             # Three Gated DeltaNet layers, then one of full attention whose indexer keeps
             # fewer blocks of keys than a prompt has: split in two by pipeline, the first
             # half has no attention layer. No layer has the hashed n-gram embedding: its
-            # table is read from files a tiny checkpoint does not have.
+            # table is read from files a tiny checkpoint does not have. Threshold: the
+            # indexer's 16 keys, in blocks of 4, are a choice from the 20th token on.
             tiny_config={
                 "text_config": {
                     "hidden_size": 32,
@@ -236,15 +258,87 @@ FAMILY = ModelFamily(
             # The n-gram table is read from the checkpoint files while running
             post_load=_attach_ngram_table,
         ),
+        # Qwen4-35B-A3B: qwen4_exp's model (qwen4_moe.py), at other sizes
+        Architecture(
+            model_type="qwen4_moe",
+            model_class=Qwen4MoeModel,
+            tensor_parallel=Qwen4ExpShardingStrategy,
+            fix_pipeline_shard=fix_qwen4_exp_pipeline_shard,
+            # As qwen4_exp's, at Qwen4-35B-A3B's ratios: 8 query heads to 2 KV heads,
+            # twice the Gated DeltaNet value heads to key heads, equal routed and shared
+            # expert widths, an indexer head half the attention head, a quarter of each
+            # head rotated. The config carries the release's rope_parameters (with the
+            # mrope fields text never uses) and MTP fields (MTP is not loaded). No layer
+            # has the hashed n-gram embedding: its table is read from files a tiny
+            # checkpoint does not have. Threshold: as qwen4_exp's, the 20th token.
+            tiny_config={
+                "text_config": {
+                    "hidden_size": 32,
+                    "num_hidden_layers": 4,
+                    "layer_types": [
+                        "linear_attention",
+                        "linear_attention",
+                        "linear_attention",
+                        "full_attention",
+                    ],
+                    "full_attention_interval": 4,
+                    "num_attention_heads": 8,
+                    "num_key_value_heads": 2,
+                    "head_dim": 8,
+                    "linear_num_value_heads": 4,
+                    "linear_num_key_heads": 2,
+                    "linear_key_head_dim": 8,
+                    "linear_value_head_dim": 8,
+                    "linear_conv_kernel_dim": 4,
+                    "num_experts": 8,
+                    "num_experts_per_tok": 2,
+                    "moe_intermediate_size": 8,
+                    "shared_expert_intermediate_size": 8,
+                    "output_gate_type": "sigmoid",
+                    "hc_count": 4,
+                    "hc_lowrank": 4,
+                    "indexer_n_heads": 4,
+                    "indexer_kv_heads": 1,
+                    "indexer_head_dim": 4,
+                    "indexer_budget": 16,
+                    "indexer_compress_ratio": 4,
+                    "ple_layer_ids": [],
+                    "rope_parameters": {
+                        "mrope_interleaved": True,
+                        "mrope_section": [11, 11, 10],
+                        "partial_rotary_factor": 0.25,
+                        "rope_theta": 10000000,
+                        "rope_type": "default",
+                    },
+                    "mtp_num_hidden_layers": 1,
+                    "rms_norm_eps": 1e-6,
+                    "tie_word_embeddings": False,
+                    "max_position_embeddings": 512,
+                },
+                "tie_word_embeddings": False,
+            },
+            post_load=_attach_ngram_table,
+        ),
     ),
-    # mlx-lm has no qwen4_exp: the model is in this folder's qwen4_exp.py
+    # mlx-lm has no qwen4_exp or qwen4_moe: the model is in this folder's qwen4_exp.py
     model_classes=(
         ModelClasses(
             model_type="qwen4_exp",
             model_class=Qwen4ExpModel,
             model_args_class=Qwen4ExpModelArgs,
         ),
+        ModelClasses(
+            model_type="qwen4_moe",
+            model_class=Qwen4MoeModel,
+            model_args_class=Qwen4MoeModelArgs,
+        ),
     ),
-    # Qwen3.8's template rejects reasoning_effort values other than xhigh/medium/low
+    # Qwen3.8's template rejects reasoning_effort values other than xhigh/medium/low,
+    # Qwen4's other than xhigh/high/low/off
     reasoning_effort_hook=REASONING_EFFORT_HOOK,
+    # Qwen4's Hugging Face tokenizer, in tokenizer-compat/ in the official checkpoint,
+    # rather than its remote-code one
+    tokenizer_loader=TokenizerLoader(
+        applies_to=tokenizer.applies_to, load=tokenizer.load_tokenizer
+    ),
 )

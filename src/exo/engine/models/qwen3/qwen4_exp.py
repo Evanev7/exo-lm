@@ -32,10 +32,16 @@ Local changes against the fork's file:
   modules. The router takes its softmax and top-k in float32, as the reference.
 - Norm gains, the group norms and the indexer pooling are computed in float32 as the
   reference does, then cast back.
-- The n-gram table reader handles 2/4/8-bit affine tables (mlx-community layout,
-  ``ngram_embedding.shards.N``) and unquantised ones (the official layout,
-  ``ngram_embedding.shard_N``). The table is attached after loading
+- The n-gram table reader handles 2/4/8-bit affine tables and unquantised ones, in equal
+  row shards (the official layout, ``ngram_embedding.shard_N``, and mlx-vlm's / oMLX's,
+  ``ngram_embedding.shards.N``, with or without a scalar ``weight_scale``) or one table per
+  head (mlx-lm's, ``ngram_embedding.N``). The table is attached after loading
   (``Model.attach_ngram_table``) instead of through a model_path config field.
+- Some conversions store the zero-centred norm gains as ``1 + w`` (mlx-lm's own qwen4_exp
+  port, ml-explore/mlx-lm#2141, and others: see ``_gains_are_folded``), and mlx-lm's port
+  stores the hyper-connections' ``block_inject_weight`` as the last ``hc_count`` rows of
+  ``input_mix_weight_down``. The two are independent; ``sanitize`` takes each back to the
+  reference's layout.
 - The hash multipliers, prime table sizes and offsets are checked against the buffers the
   checkpoint stores.
 - No speculative (MTP) rows, no row cache: the page cache keeps the table warm.
@@ -54,7 +60,7 @@ import math
 import re
 import struct
 import threading
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal, Self, cast
@@ -62,6 +68,7 @@ from typing import Literal, Self, cast
 import mlx.core as mx
 import numpy as np
 import numpy.typing as npt
+from loguru import logger
 from mlx import nn
 from mlx_lm.models.base import (
     BaseModelArgs,
@@ -424,8 +431,10 @@ class NGramHasher:
         return np.concatenate(blocks, axis=-1)
 
 
+# Equal row shards (`shard_N` official, `shards.N` mlx-vlm / oMLX) or, with no marker, one
+# table per head (`N`, mlx-lm)
 _SHARD_KEY = re.compile(
-    r"^(?P<prefix>.*\.ple\.ple_embedding\.ngram_embedding)\.(?:shards\.|shard_)"
+    r"^(?P<prefix>.*\.ple\.ple_embedding\.ngram_embedding)\.(?P<marker>shards\.|shard_)?"
     r"(?P<shard>\d+)\.(?P<name>weight|scales|biases)$"
 )
 _FLOAT_DTYPES: dict[str, np.dtype[np.generic]] = {
@@ -454,7 +463,9 @@ class _TableShard:
 class NGramTable:
     """The n-gram table, left in the checkpoint's safetensors files and read row by row
     through memory maps. Takes 2/4/8-bit affine shards (with scales and biases) or
-    unquantised BF16/F16/F32 shards."""
+    unquantised BF16/F16/F32 shards, as equal row shards of the whole table or as one
+    table per head (``per_head``; together they are the whole table, less its padding).
+    A scalar ``weight_scale`` next to the shards scales every row."""
 
     def __init__(self, model_path: Path, prefix: str, width: int):
         self.width = width
@@ -464,16 +475,17 @@ class NGramTable:
         )
         weight_map = cast(dict[str, str], index["weight_map"])
         found: dict[int, dict[str, str]] = {}
+        markers: set[str | None] = set()
         for key in weight_map:
             match = _SHARD_KEY.match(key)
             if match is not None and match["prefix"] == prefix:
                 found.setdefault(int(match["shard"]), {})[match["name"]] = key
+                markers.add(match["marker"])
         if not found or sorted(found) != list(range(len(found))):
             raise ValueError(f"qwen4_exp: no complete n-gram table under {prefix}")
-        if f"{prefix}.weight_scale" in weight_map:
-            raise ValueError(
-                "qwen4_exp: this n-gram table layout (with a weight_scale) is not supported"
-            )
+        if len(markers) != 1:
+            raise ValueError(f"qwen4_exp: mixed n-gram table layouts under {prefix}")
+        self.per_head = markers == {None}
         headers: dict[str, tuple[int, dict[str, dict[str, object]]]] = {}
 
         def memmap(key: str) -> tuple[npt.NDArray[np.generic], str]:
@@ -543,6 +555,17 @@ class NGramTable:
             self.group_size = 0
             if np.size(first.weight, 1) != width:
                 raise ValueError("qwen4_exp: the n-gram table width does not match")
+        # oMLX writes one (of 1.0 in its Qwen4-35B-A3B conversions); the official FP8
+        # checkpoint scales its FP8 table by it, which this reader does not take.
+        self.scale = 1.0
+        scale_key = f"{prefix}.weight_scale"
+        if scale_key in weight_map:
+            raw_scale, scale_dtype_name = memmap(scale_key)
+            if np.size(raw_scale) != 1:
+                raise ValueError(f"qwen4_exp: {scale_key} is not a scalar")
+            self.scale = float(
+                _to_float32(np.asarray(raw_scale), scale_dtype_name).reshape(-1)[0]
+            )
         self.files = sorted(
             {
                 model_path / weight_map[key]
@@ -584,7 +607,14 @@ class NGramTable:
             selected = np.flatnonzero(np.equal(shard_of, shard))
             local: IntArray = np.take(unique, selected) - np.int64(starts[shard])
             out[selected] = self._dequantize(self.shards[shard], local)
+        if self.scale != 1.0:
+            out *= np.float32(self.scale)
         return out[inverse]
+
+    @property
+    def part_rows(self) -> list[int]:
+        """The rows of each shard (of each head's table, when ``per_head``)."""
+        return cast(list[int], np.diff(self.starts).tolist())
 
 
 class NGramEmbedding(nn.Module):
@@ -602,7 +632,15 @@ class NGramEmbedding(nn.Module):
         return self._table
 
     def attach(self, table: NGramTable) -> None:
-        if table.rows != self.hasher.rows or table.width != self.width:
+        sizes = cast(list[int], self.hasher.sizes.tolist())
+        if table.per_head:
+            # One table per head, in head order: the whole table without its padding
+            if table.part_rows != sizes or table.width != self.width:
+                raise ValueError(
+                    f"qwen4_exp: the n-gram tables per head have {table.part_rows} rows "
+                    f"of width {table.width}, the config gives {sizes} of {self.width}"
+                )
+        elif table.rows != self.hasher.rows or table.width != self.width:
             raise ValueError(
                 f"qwen4_exp: the n-gram table has {table.rows} rows of width "
                 f"{table.width}, the config gives {self.hasher.rows} of {self.width}"
@@ -1209,11 +1247,91 @@ def _rename(key: str) -> str:
     return "language_model.model." + key.removeprefix("model.")
 
 
-_DROPPED_PREFIXES = ("vision_tower.", "model.visual.", "visual.", "mtp.")
+_DROPPED_PREFIXES = (
+    "vision_tower.",
+    "model.vision_tower.",
+    "model.visual.",
+    "visual.",
+    "mtp.",
+    "model.mtp.",
+)
 _PER_EXPERT_KEY = re.compile(
     r"^(?P<mlp>.*\.mlp)\.experts\.(?P<expert>\d+)\.(?P<proj>gate_proj|up_proj|down_proj)\.weight$"
 )
 _HASH_BUFFERS = ("layer_multipliers", "ngram_heads_vocab_sizes", "ngram_heads_offsets")
+# The zero-centred norm gains (ZeroCenteredRMSNorm), which mlx-lm's port stores as 1 + w
+_ZERO_CENTERED_GAINS = (
+    "hc_norm.weight",
+    "q_norm.weight",
+    "k_norm.weight",
+    "q_layernorm.weight",
+    "k_layernorm.weight",
+    "norm_key.weight",
+    "norm_query.weight",
+    "norm_conv.weight",
+)
+# A hyper-connection's mix-down projection: with use_combine, mlx-lm's port stores the
+# block_inject_weight rows after the hc_lowrank rows of its own
+_FUSED_MIX_DOWN = re.compile(
+    r"^(?P<hc>.*_hyper_connection)\.input_mix_weight_down\.(?P<part>weight|scales|biases)$"
+)
+
+
+def _is_dropped(key: str) -> bool:
+    """Vision and MTP tensors, which the text model does not load."""
+    return key.startswith(_DROPPED_PREFIXES) or ".mtp." in key
+
+
+def _gains_are_folded(keys: Iterable[str]) -> bool:
+    """Whether the checkpoint stores its zero-centred norm gains as 1 + w rather than w,
+    decided from its raw key names (before `_rename`).
+
+    The rule is mlx-lm's (`fold` in mlx_lm/models/qwen4_exp/checkpoint.py): `w` under
+    `model.language_model.` (official, transformers) and under `language_model.` with
+    `shards.N` n-gram tables (mlx-vlm, oMLX); `1 + w` otherwise. Checked against the
+    bytes of q_norm and hc_norm next to the official checkpoints':
+    - `w`: Qwen/Qwen3.8-Flash-Next, Qwen/Qwen4-35B-A3B, mlx-community/Qwen4-35B-A3B-
+      affine8-mtp (`model.language_model.`); mlx-community's Qwen3.8-Flash-Next-4bit and
+      oQ*-mtp, Qwen4-35B-A3B-8bit and oQ*, Jundot's oQ*, unsloth's and lmstudio-community's
+      Qwen4-35B-A3B-MLX-4bit (`language_model.`, `shards.N`).
+    - `1 + w`: mlx-community/Qwen4-35B-A3B-{3,4,6}bit and -{3,4}bit-text (mlx-lm's port;
+      `model.`, tables per head) and Qwen3.8-Flash-Next-OptiQ-2bit (`model.`, `shards.N`);
+      TensorFold/Qwen3.8-Flash-Next-MLX-* (`language_model.`, `shard_N`).
+    One departure from mlx-lm: `language_model.` keys with no `shard_N` table at all are
+    taken as `w`, since that is how this model's own parameters are named and saved
+    (tiny checkpoints, `save_model`; mlx-lm would fold them). None is published.
+
+    The known gap: a text-only transformers `save_pretrained` checkpoint (`model.layers.`
+    keys, gains as `w`) would be read as folded. None is published either."""
+    keys = list(keys)
+    if any(key.startswith("model.language_model.") for key in keys):
+        return False
+    language_model = [key for key in keys if key.startswith("language_model.")]
+    if not language_model:
+        return True
+    return any(".ngram_embedding.shard_" in key for key in language_model)
+
+
+def _has_fused_injection(weights: dict[str, mx.array], args: TextArgs) -> bool:
+    """Whether the layers' mix-down projections carry the block injection rows, as
+    mlx-lm's own qwen4_exp port (ml-explore/mlx-lm#2141) saves them. Independent of how
+    the gains are stored: OptiQ keeps the injection separate and folds the gains."""
+    fused = unfused = False
+    for key, value in weights.items():
+        match = _FUSED_MIX_DOWN.match(key)
+        if match is None or match["part"] != "weight" or _is_dropped(key):
+            continue
+        rows = value.shape[0]
+        if rows == args.hc_lowrank + args.hc_count:
+            fused = True
+        elif rows == args.hc_lowrank:
+            unfused = True
+    if fused and (unfused or any("block_inject_weight" in key for key in weights)):
+        raise ValueError(
+            "qwen4_exp: the checkpoint mixes fused and separate hyper-connection "
+            "injection weights"
+        )
+    return fused
 
 
 class Model(nn.Module):
@@ -1271,8 +1389,8 @@ class Model(nn.Module):
                 continue
             embedding = layer.ple.ple_embedding
             layer_id = text_args.ple_layer_ids[embedding.ple_layer_index] - 1
-            # language_model.model.layers.N (mlx-community), model.language_model.layers.N
-            # (official) or model.layers.N (a text-only transformers checkpoint)
+            # language_model.model.layers.N (mlx-vlm, oMLX), model.language_model.layers.N
+            # (official) or model.layers.N (mlx-lm, or a text-only transformers checkpoint)
             suffix = f"layers.{layer_id}.ple.ple_embedding.ngram_embedding"
             matching = sorted(p for p in prefixes if p.endswith("." + suffix))
             if len(matching) != 1:
@@ -1285,23 +1403,43 @@ class Model(nn.Module):
             threading.Thread(target=table.prewarm, daemon=True).start()
 
     def sanitize(self, weights: dict[str, mx.array]) -> dict[str, mx.array]:
-        """Map the official (Hugging Face; fused or per-expert experts) or mlx-community keys
-        onto this model. Drops
-        vision, MTP and the n-gram tables (read from the files, see
-        attach_ngram_table) and checks the stored n-gram hash buffers."""
+        """Map the official (Hugging Face; fused or per-expert experts), mlx-vlm / oMLX or
+        mlx-lm keys onto this model. Drops vision, MTP and the n-gram tables (read from the
+        files, see attach_ngram_table) and checks the stored n-gram hash buffers. Unfolds
+        norm gains stored as 1 + w (`_gains_are_folded`) and splits injection rows fused
+        into the mix-down (`_has_fused_injection`)."""
         text_args = self.language_model.args
         n_layers = text_args.num_hidden_layers
+        if any(key.endswith(".weight_scale_inv") for key in weights):
+            # Read as they are, FP8 weights would run as integers
+            raise ValueError(
+                "qwen4_exp: FP8 checkpoints (block-scaled, weight_scale_inv) are not "
+                "supported; use the BF16 checkpoint or an MLX quantisation"
+            )
+        fused_injection = _has_fused_injection(weights, text_args)
+        folded_gains = _gains_are_folded(weights)
         out: dict[str, mx.array] = {}
         hash_buffers: dict[tuple[int, str], list[int]] = {}
         per_expert: dict[tuple[str, str], dict[int, mx.array]] = {}
         for key, tensor in weights.items():
             value = tensor
-            if key.startswith(_DROPPED_PREFIXES) or ".mtp." in key:
+            if _is_dropped(key):
                 continue
             name = _rename(key)
             layer_match = re.match(r"language_model\.model\.layers\.(\d+)\.", name)
             if layer_match is not None and int(layer_match[1]) >= n_layers:
                 continue
+            fused = _FUSED_MIX_DOWN.match(name) if fused_injection else None
+            if fused is not None:
+                # The hc_lowrank rows of the mix-down, then hc_count of injection
+                rows = text_args.hc_lowrank
+                out[name] = value[:rows]
+                out[f"{fused['hc']}.block_inject_weight.{fused['part']}"] = value[rows:]
+                continue
+            if folded_gains and name.endswith(_ZERO_CENTERED_GAINS):
+                # Stored as 1 + w. Kept in float32, where w is exact (the norm computes
+                # 1 + w in float32, which gives the stored value back)
+                value = value.astype(mx.float32) - 1.0
             if ".ple.ple_embedding." in name:
                 buffer = name.rsplit(".", 1)[-1]
                 if buffer in _HASH_BUFFERS and layer_match is not None:
@@ -1350,6 +1488,12 @@ class Model(nn.Module):
                 multipliers, vocab_sizes, offsets = cast(list[list[int]], stored)
                 layer.ple.ple_embedding.hasher.check_buffers(
                     multipliers, vocab_sizes, offsets
+                )
+            else:
+                # mlx-lm's port drops them on conversion
+                logger.debug(
+                    f"qwen4_exp: layer {index} has no stored n-gram hash buffers; "
+                    "skipping their check"
                 )
         return out
 

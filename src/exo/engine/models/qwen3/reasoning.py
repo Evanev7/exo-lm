@@ -1,20 +1,26 @@
-"""reasoning_effort for the Qwen3.8 chat template (Qwen3.8-27B and Qwen3.8-Flash-Next share
-it byte for byte).
+"""reasoning_effort for the Qwen3.8 and Qwen4 chat templates.
 
-With thinking on, the template accepts only "xhigh" (its default, which also adds an
+Qwen3.8 (Qwen3.8-27B and Qwen3.8-Flash-Next share its template byte for byte): with
+thinking on, the template accepts only "xhigh" (its default, which also adds an
 instruction to think carefully), "medium" and "low" (which adds an instruction to keep
 thinking brief), and raises on any other value, so "minimal" and "high" made requests fail.
 With thinking off it ignores the effort.
 
+Qwen4 (Qwen4-35B-A3B's tokenizer-compat template, which the mlx-community conversions
+ship): the template accepts only "xhigh", "high" (its default), "low" and "off", writes
+"Reasoning effort is set to <effort>." into its system turn, and raises when the effort
+contradicts enable_thinking (an effort other than "off" with thinking off, "off" with
+thinking on). With thinking off exo gives it no effort, and the template sets "off" itself.
+"medium" goes to "high", the template's default.
+
 "none" normally comes with thinking off. A request that sets it with enable_thinking=true
-still thinks (the template is told enable_thinking, and has no level below "low"), at
-"low", its least effort.
+still thinks (the template is told enable_thinking), at "low", the least effort of either.
 """
 
 from exo.engine.models.family import ReasoningEffortHook
 from exo.types.text_generation import ReasoningEffort, TextGenerationTaskParams
 
-_TEMPLATE_EFFORT: dict[ReasoningEffort, str] = {
+_QWEN3_8_EFFORT: dict[ReasoningEffort, str] = {
     "none": "low",
     "minimal": "low",
     "low": "low",
@@ -22,11 +28,27 @@ _TEMPLATE_EFFORT: dict[ReasoningEffort, str] = {
     "high": "xhigh",
     "xhigh": "xhigh",
 }
+_QWEN4_EFFORT: dict[ReasoningEffort, str] = {
+    "none": "low",
+    "minimal": "low",
+    "low": "low",
+    "medium": "high",
+    "high": "high",
+    "xhigh": "xhigh",
+}
+
+
+def _is_qwen3_8(model: str) -> bool:
+    return "qwen3.8" in model or "qwen-3.8" in model
+
+
+def _is_qwen4(model: str) -> bool:
+    return "qwen4" in model
 
 
 def applies_to(task_params: TextGenerationTaskParams) -> bool:
     model = task_params.model.lower()
-    return "qwen3.8" in model or "qwen-3.8" in model
+    return _is_qwen3_8(model) or _is_qwen4(model)
 
 
 def template_effort(task_params: TextGenerationTaskParams) -> str | None:
@@ -35,7 +57,9 @@ def template_effort(task_params: TextGenerationTaskParams) -> str | None:
     effort = task_params.reasoning_effort
     if effort is None or task_params.enable_thinking is False:
         return None
-    return _TEMPLATE_EFFORT[effort]
+    if _is_qwen3_8(task_params.model.lower()):
+        return _QWEN3_8_EFFORT[effort]
+    return _QWEN4_EFFORT[effort]
 
 
 def thinking_off_suffix(_task_params: TextGenerationTaskParams) -> str | None:
