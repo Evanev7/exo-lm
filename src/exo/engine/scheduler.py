@@ -60,9 +60,12 @@ class GeneratorQueue[T]:
 
 def _render_prompt(
     tokenizer: TokenizerWrapper, params: TextGenerationTaskParams, served: ServedModel
-) -> str:
-    """The request's prompt, from the model's chat template. A template that can't render the
-    request (roles out of order, say) refuses it: the request is at fault, not the model."""
+) -> str | list[int]:
+    """The request's prompt, from the model's chat template; a completion's, as it was given.
+    A template that can't render the request (roles out of order, say) refuses it: the
+    request is at fault, not the model."""
+    if params.prompt is not None:
+        return params.prompt
     try:
         return apply_chat_template(tokenizer, params, served)
     except TemplateError as error:
@@ -133,11 +136,17 @@ class BatchGenerator:
     def _parsed(
         self,
         task: TextGeneration,
-        prompt: str,
+        prompt: str | list[int],
         queue: GeneratorQueue[GenerationResponse],
     ) -> Iterator[GenerationChunk | None]:
-        """The request's chunks, from the model's responses pushed to `queue`"""
-        if task.task_params.bench:
+        """The request's chunks, from the model's responses pushed to `queue`. A
+        completion's text is the model's, as it is: it was prompted with no template, so
+        there is no telling what its thinking or tool calls would look like."""
+        if (
+            task.task_params.bench
+            or task.task_params.prompt is not None
+            or not isinstance(prompt, str)
+        ):
             return (map_responses_to_chunks(r, self.model_id) for r in queue.gen())
         return apply_all_parsers(
             queue.gen(),
@@ -242,7 +251,7 @@ class BatchGenerator:
         # What is left names requests that are already over
         self._cancelled.clear()
 
-    def _start_task(self, task: TextGeneration, prompt: str) -> int:
+    def _start_task(self, task: TextGeneration, prompt: str | list[int]) -> int:
         def sync_and_check_cancelled() -> None:
             self.sync()
             if task.command_id in self._cancelled:

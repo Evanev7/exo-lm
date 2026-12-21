@@ -137,6 +137,7 @@ def map_responses_to_chunks(
                 logprob=response.logprob,
                 top_logprobs=response.top_logprobs,
                 is_thinking=response.is_thinking,
+                prompt_logprobs=response.prompt_logprobs,
             )
         case ToolCallResponse():
             return ToolCallChunk(

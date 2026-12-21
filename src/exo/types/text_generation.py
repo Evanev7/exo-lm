@@ -105,6 +105,15 @@ class TextGenerationTaskParams(BaseModel, frozen=True):
     repetition_context_size: int | None = None
     presence_penalty: float | None = None
     frequency_penalty: float | None = None
+    # A prompt taken as it is, with no chat template (the completions API): text, which is
+    # tokenized as the tokenizer does by default, or the token ids themselves. With one,
+    # `input` and everything else that would go into a chat template is not read, the text
+    # the model generates is not parsed (no thinking, no tool calls), and a
+    # max_output_tokens of 0 asks for the prompt to be scored and nothing generated.
+    prompt: str | list[int] | None = None
+    # How many of the likeliest tokens to report at each position of the prompt, with the
+    # prompt's own token there (vLLM's prompt_logprobs)
+    prompt_logprobs: int | None = None
 
     def with_sampling_defaults(
         self, defaults: "SamplingDefaults"

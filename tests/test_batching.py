@@ -12,17 +12,24 @@ sizes) sit below THRESHOLDS_BELOW, so the rows here start on either side of them
 long ones run well past: the paths an architecture takes beyond one are in these tests. An
 architecture with a threshold that cannot sit there (Architecture.tiny_late_threshold) has
 one more row, which crosses it in the batch.
+
+A prompt scored as it is prefilled (a completion's prompt_logprobs) is scored as the model's
+own logits on the whole prompt at once say, in chunks that start on either side of the
+thresholds, and the request decodes from that prefill as it does from any other.
 """
 
 from collections.abc import Sequence
 from typing import Any, cast
 
 import mlx.core as mx
+import numpy as np
+import numpy.typing as npt
 import pytest
 
 from exo.engine.cache import make_kv_cache
 from exo.engine.generator.batch_generate import clamp_rotating_caches
 from exo.engine.generator.decode_batch import DecodeBatch
+from exo.engine.generator.generate import scored_prefill
 from exo.engine.models.family import Architecture
 from exo.engine.models.registry import FAMILIES
 from exo.engine.types import Model
@@ -59,6 +66,16 @@ ROWS_THAT_EMPTY_THE_BATCH = [(20, 13, 0), (60, 50, 10)]
 # Requests to exo's decode batch: (prompt length, tokens to generate, the step it joins
 # at). The third's prompt is past every threshold; the first crosses them as it decodes.
 REQUESTS = [(30, 40, 0), (9, 12, 0), (47, 25, 6), (3, 30, 15), (21, 8, 15)]
+
+# A scored prefill's chunks: none a multiple of another threshold, so that its chunks start on
+# either side of them
+SCORED_CHUNK = 7
+# The likeliest tokens a scored prefill reports at each position
+SCORED_TOP_K = 5
+# How far past the last threshold a scored prompt goes, and how many tokens its request
+# generates after it
+SCORED_MARGIN = 2 * LATE_THRESHOLD_MARGIN
+SCORED_MAX_TOKENS = 6
 
 # Architectures expected to get rows wrong when rows at different positions share a batch,
 # by model_type, and why. Strict: one that gets them right after all fails until taken out.
@@ -221,3 +238,86 @@ def test_requests_join_and_leave_exos_decode_batch(
     assert most_rows >= 3
     for i, tokens in enumerate(expected):
         assert generated[uids[i]] == tokens, f"request {i}"
+
+
+def _scored_prompt(architecture: Architecture) -> list[int]:
+    """Random tokens past the architecture's last threshold"""
+    length = (
+        max(THRESHOLDS_BELOW, architecture.tiny_late_threshold or 0) + SCORED_MARGIN
+    )
+    return random_rows(MODEL_VOCABULARY_SIZE, [(length, 0, 0)])[0].tokens
+
+
+def _log_softmax(logits: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
+    shifted = logits - logits.max(axis=-1, keepdims=True)
+    logprobs: npt.NDArray[np.float64] = shifted - np.log(
+        np.exp(shifted).sum(axis=-1, keepdims=True)
+    )
+    return logprobs
+
+
+def test_a_scored_prefill_reports_the_models_own_logits(
+    model: Model, architecture: Architecture
+) -> None:
+    """At every position of the prompt, the likeliest tokens and the next token's
+    log-probability and rank are those of the model's logits on the whole prompt in one
+    call, up to rounding: the prefill's chunks are a different sum of the same numbers.
+    Where rounding could reorder two tokens (their log-probabilities within the tolerance of
+    each other), either order is the model's."""
+    prompt = _scored_prompt(architecture)
+    logits = model(mx.array([prompt[:-1]]), cache=make_kv_cache(model))[0]
+    expected_logits = np.array(logits.astype(mx.float32), dtype=np.float64)
+    expected = _log_softmax(expected_logits)
+
+    _, scores = scored_prefill(
+        model,
+        mx.array(prompt),
+        make_kv_cache(model),
+        None,
+        SCORED_TOP_K,
+        SCORED_CHUNK,
+        None,
+        None,
+    )
+
+    ids = np.array(scores.ids)
+    logprobs = np.array(scores.logprobs)
+    assert ids.shape == logprobs.shape == (len(prompt) - 1, SCORED_TOP_K + 1)
+    for at, token in enumerate(prompt[1:]):
+        row = expected[at]
+        tolerance = 2e-4 * max(float(np.abs(expected_logits[at]).max()), 1.0)
+        top_ids, rank = ids[at, :SCORED_TOP_K], int(ids[at, SCORED_TOP_K])
+        # The likeliest, in order: each as likely as the token the model puts there
+        for got, want in zip(top_ids, np.argsort(-row)[:SCORED_TOP_K], strict=True):
+            assert abs(row[got] - row[want]) <= tolerance, (at, top_ids)
+        np.testing.assert_allclose(
+            logprobs[at, :SCORED_TOP_K], row[top_ids], atol=tolerance
+        )
+        # The next token: its log-probability, and its rank as vLLM counts it (the tokens
+        # at least as likely as it), give or take the tokens all but tied with it
+        assert logprobs[at, SCORED_TOP_K] == pytest.approx(row[token], abs=tolerance)
+        surely_ahead = int((row > row[token] + tolerance).sum())
+        perhaps_ahead = int((row >= row[token] - tolerance).sum())
+        assert surely_ahead + 1 <= rank <= perhaps_ahead, (at, token, rank)
+
+
+def test_a_request_decodes_from_a_scored_prefill_as_it_does_alone(
+    model: Model, architecture: Architecture
+) -> None:
+    """A scored prefill leaves the cache one token short of the prompt, not two as prefill
+    does: the request joins exo's decode batch with its last token, and greedily generates
+    what the model generates alone."""
+    prompt = _scored_prompt(architecture)
+    cache = make_kv_cache(model)
+    scored_prefill(
+        model, mx.array(prompt), cache, None, SCORED_TOP_K, SCORED_CHUNK, None, None
+    )
+    clamp_rotating_caches(cache)
+
+    batch = DecodeBatch(model, frozenset())
+    batch.add(prompt[-1:], cache, _greedy, [], SCORED_MAX_TOKENS, None)
+    generated: list[int] = []
+    while len(batch):
+        generated.extend(step.token for step in batch.step(want_top_k=False))
+
+    assert generated == _alone(model, prompt, SCORED_MAX_TOKENS)

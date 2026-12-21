@@ -12,7 +12,9 @@ curl --unix-socket /tmp/qwen.sock http://x/v1/chat/completions \
 The model is a directory, or a Hugging Face id already in the Hugging Face cache; nothing is
 downloaded. Without `--uds` it listens on `--host`/`--port` (127.0.0.1:8000). The socket
 appears once the model is ready. It speaks OpenAI (`/v1/chat/completions`, `/v1/responses`),
-Claude (`/v1/messages`) and Ollama (`/ollama/api/...`).
+Claude (`/v1/messages`) and Ollama (`/ollama/api/...`). `/v1/completions` takes a prompt as
+it is, with no chat template, and answers with vLLM's `prompt_logprobs`: the likeliest tokens
+at every position of the prompt, to compare the model with another server running it.
 
 With `EXO_LM_API_KEY` set, the API answers only requests that carry it, as
 `Authorization: Bearer KEY` or `x-api-key: KEY`; `/health` and the progress listener below stay

@@ -7,6 +7,7 @@ from exo import request_errors
 from exo.api.types import GenerationStats, ToolCallItem, TopLogprobItem, Usage
 from exo.request_errors import GenerationErrorCode, RequestError
 from exo.types.common import ModelId
+from exo.types.prompt_logprobs import PromptPositionLogprobs
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -20,6 +21,8 @@ class TokenChunk:
     logprob: float | None = None
     top_logprobs: list[TopLogprobItem] | None = None
     is_thinking: bool = False
+    # On the first chunk of a reply whose request asked for them (see GenerationResponse)
+    prompt_logprobs: list[PromptPositionLogprobs] | None = None
 
 
 @dataclass(frozen=True, kw_only=True)

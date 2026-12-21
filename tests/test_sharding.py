@@ -4,6 +4,11 @@ Each architecture is run as its tiny checkpoint (tests/tiny.py): random weights,
 to have on the machine, and every kind of layer its sharding handles. An architecture is in
 these tests by being registered.
 
+Each server is asked a chat completion, and a completion of token ids that reports the
+log-probabilities at every position of its prompt (prompt_logprobs). The prompt is long enough
+to cross every threshold of the tiny checkpoint (tests/test_batching.py), so every position on
+either side of one is held against one rank's.
+
 The models of the server tests (EXO_LM_TEST_MODELS) are run the same way under `-m server`:
 real weights, quantised as they are served.
 """
@@ -12,13 +17,15 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pytest
 
 from exo.engine.models.family import Architecture
 from exo.engine.models.registry import FAMILIES
-from tests.asking import chat_request, ok
+from tests.asking import COMPLETION_LOGPROBS, chat_request, completion_request, ok
 from tests.server import ExoServer, ServerStartError, models_under_test
-from tests.tiny import tiny_marks, write_tiny_checkpoint
+from tests.test_batching import LATE_THRESHOLD_MARGIN, THRESHOLDS_BELOW
+from tests.tiny import MODEL_VOCABULARY_SIZE, tiny_marks, write_tiny_checkpoint
 
 TOP_LOGPROBS = 5
 # How far a token's log-probability may be on two ranks of a tiny checkpoint from what it is
@@ -30,6 +37,10 @@ TINY_LOGPROB_TOLERANCE = 1e-3
 PIPELINE_XFAIL = {
     "gemma4": "Gemma 4 refuses a split across ranks (gemma/sharding.py pipeline_parallel)",
 }
+# How far past a tiny checkpoint's last threshold its scored prompt goes
+SCORED_PROMPT_MARGIN = 2 * LATE_THRESHOLD_MARGIN
+# A served model's scored prompt: past the sliding windows of most
+SERVED_SCORED_PROMPT_TOKENS = 1024
 
 
 @dataclass(frozen=True)
@@ -40,6 +51,15 @@ class Checkpoint:
     # served model computes in bfloat16, whose steps at a logit of 16 are an eighth: Qwen3-0.6B
     # and Trinity Nano move by a quarter, and that is rounding.
     logprob_tolerance: float | None
+    # The token ids of the completion every server is asked to score
+    scored_prompt: list[int]
+
+
+def _scored_prompt(length: int) -> list[int]:
+    """Random tokens, the same every time, of those every tiny checkpoint has"""
+    rng = np.random.default_rng(0)
+    tokens: list[int] = rng.integers(0, MODEL_VOCABULARY_SIZE, length).tolist()
+    return tokens
 
 
 def _checkpoints() -> list[Any]:
@@ -67,24 +87,69 @@ def checkpoint(
     tests' models."""
     under_test: Architecture | str = request.param
     if isinstance(under_test, str):
-        return Checkpoint(under_test, logprob_tolerance=None)
+        return Checkpoint(
+            under_test,
+            logprob_tolerance=None,
+            scored_prompt=_scored_prompt(SERVED_SCORED_PROMPT_TOKENS),
+        )
     # A directory whose name says nothing of the model: it is its config.json's model_type
     # that makes it its family's (tests/test_identification.py)
     directory = tmp_path_factory.mktemp(under_test.model_type) / "checkpoint"
     write_tiny_checkpoint(under_test, directory)
-    return Checkpoint(str(directory), logprob_tolerance=TINY_LOGPROB_TOLERANCE)
+    last_threshold = max(THRESHOLDS_BELOW, under_test.tiny_late_threshold or 0)
+    return Checkpoint(
+        str(directory),
+        logprob_tolerance=TINY_LOGPROB_TOLERANCE,
+        scored_prompt=_scored_prompt(last_threshold + SCORED_PROMPT_MARGIN),
+    )
 
 
-def _ask(server: ExoServer) -> dict[str, Any]:
-    request = chat_request(server.model, logprobs=True, top_logprobs=TOP_LOGPROBS)
-    return ok(server.client.post("/v1/chat/completions", json=request))
+@dataclass(frozen=True)
+class Answers:
+    """What a server answers the questions every server is asked"""
+
+    chat: dict[str, Any]
+    # The completion of the checkpoint's scored prompt
+    completion: dict[str, Any]
+
+
+def _ask(server: ExoServer, checkpoint: Checkpoint) -> Answers:
+    chat = chat_request(server.model, logprobs=True, top_logprobs=TOP_LOGPROBS)
+    completion = completion_request(server.model, checkpoint.scored_prompt)
+    return Answers(
+        chat=ok(server.client.post("/v1/chat/completions", json=chat)),
+        completion=ok(server.client.post("/v1/completions", json=completion)),
+    )
 
 
 @pytest.fixture(scope="session")
-def one_rank(checkpoint: Checkpoint) -> dict[str, Any]:
+def one_rank(checkpoint: Checkpoint) -> Answers:
     """What the whole model, in one process, answers."""
     with ExoServer(checkpoint.model) as server:
-        return _ask(server)
+        answers = _ask(server, checkpoint)
+    _assert_scores_the_prompt(answers.completion, checkpoint.scored_prompt)
+    return answers
+
+
+def _assert_scores_the_prompt(completion: dict[str, Any], prompt: list[int]) -> None:
+    """The completion reports every position of the prompt: nothing at the first, then the
+    prompt's own token and the likeliest, each likeliest ranked by its place."""
+    [choice] = completion["choices"]
+    positions: list[dict[str, Any] | None] = choice["prompt_logprobs"]
+    assert len(positions) == len(prompt)
+    assert positions[0] is None
+    for token, position in zip(prompt[1:], positions[1:], strict=True):
+        assert position is not None
+        assert str(token) in position
+        likeliest = [
+            entry for entry in position.values() if entry["rank"] <= COMPLETION_LOGPROBS
+        ]
+        assert len(likeliest) == COMPLETION_LOGPROBS
+        assert sorted(entry["rank"] for entry in likeliest) == list(
+            range(1, COMPLETION_LOGPROBS + 1)
+        )
+        assert all(entry["logprob"] <= 0 for entry in position.values())
+    assert completion["usage"]["prompt_tokens"] == len(prompt)
 
 
 def _tokens(completion: dict[str, Any]) -> list[dict[str, Any]]:
@@ -95,6 +160,57 @@ def _tokens(completion: dict[str, Any]) -> list[dict[str, Any]]:
 
 def _likeliest(token: dict[str, Any]) -> dict[str, float]:
     return {top["token"]: top["logprob"] for top in token["top_logprobs"]}
+
+
+def _scores(position: dict[str, Any]) -> dict[str, float]:
+    """A prompt position's tokens, by id, and their log-probabilities"""
+    return {token: entry["logprob"] for token, entry in position.items()}
+
+
+def _likeliest_scores(position: dict[str, Any]) -> dict[str, float]:
+    """A prompt position's likeliest tokens (not the prompt's own token, unless it is one)"""
+    return {
+        token: entry["logprob"]
+        for token, entry in position.items()
+        if entry["rank"] <= COMPLETION_LOGPROBS
+    }
+
+
+def _assert_prompt_scored_alike(
+    one: dict[str, Any], other: dict[str, Any], prompt: list[int], tolerance: float
+) -> None:
+    """Two completions' prompt log-probabilities, the same up to rounding: within the
+    tolerance of each other, and the likeliest tokens and the prompt token's rank the same
+    unless two tokens were all but tied (as _assert_same_up_to_a_near_tie). A token among
+    one's likeliest and not the other's fell off the other's list in a near tie at its end."""
+    positions_one = one["choices"][0]["prompt_logprobs"]
+    positions_other = other["choices"][0]["prompt_logprobs"]
+    assert len(positions_one) == len(positions_other) == len(prompt)
+    for at, (token, a, b) in enumerate(
+        zip(prompt[1:], positions_one[1:], positions_other[1:], strict=True), start=1
+    ):
+        scores_a, scores_b = _scores(a), _scores(b)
+        for shared in scores_a.keys() & scores_b.keys():
+            assert scores_a[shared] == pytest.approx(scores_b[shared], abs=tolerance), (
+                at,
+                shared,
+                a,
+                b,
+            )
+        for these, others in ((a, b), (b, a)):
+            likeliest = _likeliest_scores(others)
+            for only_here in _likeliest_scores(these).keys() - likeliest.keys():
+                assert these[only_here]["logprob"] <= min(likeliest.values()) + (
+                    tolerance
+                ), (at, only_here, a, b)
+        own = str(token)
+        if a[own]["rank"] != b[own]["rank"]:
+            near = [
+                other
+                for other, logprob in (scores_a | scores_b).items()
+                if other != own and abs(logprob - scores_a[own]) <= tolerance
+            ]
+            assert near, (at, own, a, b)
 
 
 def _assert_same_up_to_a_near_tie(
@@ -133,11 +249,13 @@ def _assert_same_up_to_a_near_tie(
 
 
 def test_two_ranks_by_pipeline_give_the_answer_one_does(
-    one_rank: dict[str, Any], checkpoint: Checkpoint, request: pytest.FixtureRequest
+    one_rank: Answers, checkpoint: Checkpoint, request: pytest.FixtureRequest
 ) -> None:
     """The model's layers split across two processes on this machine, over the TCP ring: the
-    same arithmetic in the same order, so the same answer, token for token. The ring and the
-    broadcast of a request from rank 0 are between the question and it."""
+    same arithmetic in the same order, so the same answer, token for token, and the same
+    prompt log-probabilities to the last bit. The ring and the broadcast of a request from
+    rank 0 are between the question and it, and the last stage's prompt scores reach rank 0
+    over it."""
     # The checkpoint is a parameter of a fixture, not of this test, so one test of one
     # architecture cannot be marked where the parameters are listed: it is marked here
     under_test: Architecture | str = request.node.callspec.params["checkpoint"]
@@ -150,17 +268,24 @@ def test_two_ranks_by_pipeline_give_the_answer_one_does(
             )
         )
     with ExoServer(checkpoint.model, ranks=2, sharding="pipeline") as group:
-        split = _ask(group)
+        split = _ask(group, checkpoint)
 
-    assert [token["token"] for token in _tokens(split)] == [
-        token["token"] for token in _tokens(one_rank)
+    assert [token["token"] for token in _tokens(split.chat)] == [
+        token["token"] for token in _tokens(one_rank.chat)
     ]
-    assert split["choices"][0]["message"] == one_rank["choices"][0]["message"]
-    assert split["usage"] == one_rank["usage"]
+    assert split.chat["choices"][0]["message"] == one_rank.chat["choices"][0]["message"]
+    assert split.chat["usage"] == one_rank.chat["usage"]
+    [scored], [scored_alone] = (
+        split.completion["choices"],
+        one_rank.completion["choices"],
+    )
+    assert scored["prompt_logprobs"] == scored_alone["prompt_logprobs"]
+    assert scored["text"] == scored_alone["text"]
+    assert split.completion["usage"] == one_rank.completion["usage"]
 
 
 def test_two_ranks_by_tensor_give_the_answer_one_does_up_to_a_near_tie(
-    one_rank: dict[str, Any], checkpoint: Checkpoint
+    one_rank: Answers, checkpoint: Checkpoint
 ) -> None:
     """Every layer split across two processes and its halves summed: the family's tensor
     sharding and, on a model with a mixture of experts, the wrappers put around those
@@ -168,12 +293,25 @@ def test_two_ranks_by_tensor_give_the_answer_one_does_up_to_a_near_tie(
     move in their last places and two tokens that were all but tied may swap; anything more
     is a fault in the sharding."""
     with ExoServer(checkpoint.model, ranks=2, sharding="tensor") as group:
-        split = _ask(group)
+        split = _ask(group, checkpoint)
 
     _assert_same_up_to_a_near_tie(
-        _tokens(one_rank), _tokens(split), checkpoint.logprob_tolerance
+        _tokens(one_rank.chat), _tokens(split.chat), checkpoint.logprob_tolerance
     )
-    assert split["usage"]["prompt_tokens"] == one_rank["usage"]["prompt_tokens"]
+    assert (
+        split.chat["usage"]["prompt_tokens"] == one_rank.chat["usage"]["prompt_tokens"]
+    )
+    if checkpoint.logprob_tolerance is not None:
+        _assert_prompt_scored_alike(
+            one_rank.completion,
+            split.completion,
+            checkpoint.scored_prompt,
+            checkpoint.logprob_tolerance,
+        )
+    assert (
+        split.completion["usage"]["prompt_tokens"]
+        == one_rank.completion["usage"]["prompt_tokens"]
+    )
 
 
 def test_a_tiny_checkpoint_is_the_same_every_time(tmp_path: Path) -> None:

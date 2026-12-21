@@ -107,7 +107,7 @@ class DecodeBatch:
 
         `history` is how many of its last tokens its logits processors read (None: all)."""
         row = _Row(
-            self._next_uid,
+            self.new_uid(),
             sampler,
             logits_processors,
             max_tokens,
@@ -115,7 +115,6 @@ class DecodeBatch:
             prompt_steps=len(last_tokens),
             tokens=deque(maxlen=history),
         )
-        self._next_uid += 1
         merged: list[Any] = []
         for entry in cast(list[Any], cache):
             if not hasattr(entry, "merge"):
@@ -134,6 +133,13 @@ class DecodeBatch:
             )
         self._rows.append(row)
         return row.uid
+
+    def new_uid(self) -> int:
+        """A uid no sequence of this batch has or will have: for a request that ends without
+        joining it, whose reply goes out with the batch's"""
+        uid = self._next_uid
+        self._next_uid += 1
+        return uid
 
     def cancel(self, uid: int) -> None:
         """The sequence ends at the next step, as one that reached its token limit does, and

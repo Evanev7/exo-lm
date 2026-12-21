@@ -1,5 +1,6 @@
-"""The HTTP API of one served model: OpenAI Chat Completions and Responses, Claude Messages
-and Ollama, each an adapter (exo.api.adapters) over the same stream of chunks from the model.
+"""The HTTP API of one served model: OpenAI Chat Completions, Completions and Responses,
+Claude Messages and Ollama, each an adapter (exo.api.adapters) over the same stream of chunks
+from the model.
 """
 
 import secrets
@@ -24,6 +25,11 @@ from exo.api.adapters.claude import (
     claude_request_to_text_generation,
     collect_claude_response,
     generate_claude_stream,
+)
+from exo.api.adapters.completions import (
+    collect_completion_response,
+    completion_request_to_text_generation,
+    generate_completion_stream,
 )
 from exo.api.adapters.ollama import (
     collect_ollama_chat_response,
@@ -57,6 +63,7 @@ from exo.api.types import (
     ToolCall,
 )
 from exo.api.types.claude_api import ClaudeMessagesRequest
+from exo.api.types.completions import CompletionRequest
 from exo.api.types.ollama_api import (
     OllamaCapability,
     OllamaChatRequest,
@@ -247,7 +254,7 @@ def create_app(
 
     # --- OpenAI -------------------------------------------------------------------------------
 
-    def include_usage(payload: ChatCompletionRequest) -> bool:
+    def include_usage(payload: ChatCompletionRequest | CompletionRequest) -> bool:
         return (
             payload.stream_options is not None and payload.stream_options.include_usage
         )
@@ -269,6 +276,32 @@ def create_app(
             )
         return collected(
             collect_chat_response(stream.command_id, payload.model, chunks)
+        )
+
+    @app.post("/v1/completions", response_model=None)
+    async def completions(
+        payload: CompletionRequest,
+    ) -> StreamingResponse | CollectedResponse:
+        """A prompt completed as it is, with no chat template, and with prompt_logprobs
+        scored at every position of the prompt (see exo.api.adapters.completions)"""
+        stream = start(completion_request_to_text_generation(payload))
+        chunks = streams.chunks(stream)
+        if payload.stream:
+            return sse(
+                generate_completion_stream(
+                    stream.command_id,
+                    payload.model,
+                    chunks,
+                    include_usage=include_usage(payload),
+                )
+            )
+        return collected(
+            collect_completion_response(
+                stream.command_id,
+                payload.model,
+                chunks,
+                wants_logprobs=payload.logprobs is not None,
+            )
         )
 
     @app.post("/bench/chat/completions", response_model=None)

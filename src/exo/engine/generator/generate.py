@@ -2,6 +2,7 @@ import functools
 import math
 import time
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from typing import cast
 
 import mlx.core as mx
@@ -39,6 +40,7 @@ from exo.engine.types import KVCacheType, Model, SnapshotCache
 from exo.engine.utils_mlx import (
     mx_barrier,
 )
+from exo.types.prompt_logprobs import PromptPositionLogprobs, TokenLogprob
 
 
 class PrefillCancelled(BaseException):
@@ -290,6 +292,215 @@ def prefill(
     )
     # Exclude the last snapshot
     return tokens_per_sec, num_tokens, snapshots[:-1] if snapshots else []
+
+
+# The most logits a chunk of a scored prefill makes at once (positions times vocabulary): the
+# log-softmax, the comparisons and the top-k each hold an array of that size in float32, so a
+# chunk takes about a gigabyte at most, whatever the vocabulary
+_SCORED_PREFILL_LOGITS = 1 << 26
+# The most tokens a chunk of a scored prefill takes, as many as prefill's own chunks
+_SCORED_PREFILL_STEP = 4096
+
+
+def scored_prefill_step(vocabulary_size: int) -> int:
+    """How many tokens each chunk of a scored prefill takes: about 335 for a vocabulary of
+    200,000. A chunk's logits are as many as its tokens times the vocabulary, and only one
+    chunk's are held at a time: all of a long prompt's, at 8,192 tokens and a vocabulary of
+    200,000 in float32, would be 6.5 GB."""
+    return max(16, min(_SCORED_PREFILL_STEP, _SCORED_PREFILL_LOGITS // vocabulary_size))
+
+
+@dataclass(frozen=True)
+class PromptScores:
+    """What a scored prefill kept of the logits at each position of a prompt but its last,
+    which predicts the token after it: the likeliest tokens and that token's own score.
+
+    Row i is the prediction of token i + 1. `ids` is int32 [rows, top_k + 1]: the top-k token
+    ids, the likeliest first, then the next token's rank; `logprobs` is float32 [rows,
+    top_k + 1]: their log-probabilities, then the next token's."""
+
+    ids: mx.array
+    logprobs: mx.array
+
+    @property
+    def top_k(self) -> int:
+        return self.ids.shape[1] - 1
+
+
+def score_logits(logits: mx.array, targets: mx.array, top_k: int) -> PromptScores:
+    """The scores of a chunk's logits ([positions, vocabulary]) given the token that follows
+    each position (`targets`), computed as vLLM computes prompt_logprobs: the log-softmax of
+    the raw logits in float32, and a token's rank as the number of logits at least as large
+    as its own (so 1 for the likeliest, and a token tied with others ranks after them).
+    Not evaluated."""
+    logits = logits.astype(mx.float32)
+    logprobs = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
+    columns = targets.astype(mx.int32)[:, None]
+    ranks = mx.sum(
+        logits >= mx.take_along_axis(logits, columns, axis=-1), axis=-1, keepdims=True
+    ).astype(mx.int32)
+    target_logprobs = mx.take_along_axis(logprobs, columns, axis=-1)
+    k = min(top_k, logits.shape[-1])
+    if k == 0:
+        return PromptScores(ranks, target_logprobs)
+    top_ids = mx.argpartition(-logprobs, k - 1, axis=-1)[:, :k]
+    top_logprobs = mx.take_along_axis(logprobs, top_ids, axis=-1)
+    order = mx.argsort(-top_logprobs, axis=-1)
+    top_ids = mx.take_along_axis(top_ids, order, axis=-1).astype(mx.int32)
+    top_logprobs = mx.take_along_axis(top_logprobs, order, axis=-1)
+    return PromptScores(
+        mx.concatenate([top_ids, ranks], axis=-1),
+        mx.concatenate([top_logprobs, target_logprobs], axis=-1),
+    )
+
+
+def _last_pipeline_stage(model: Model) -> PipelineLastLayer | None:
+    """The layer that ends this rank's stage, where the model is split by the generic
+    pipeline split. Only the last stage's logits are the model's: during prefill, no stage
+    hands its output back to the others (PipelineLastLayer.is_prefill)."""
+    for layer in model.layers:
+        if isinstance(layer, PipelineLastLayer):
+            return layer
+    return None
+
+
+def _from_last_stage(
+    scores: PromptScores, group: mx.distributed.Group, last_rank: int
+) -> PromptScores:
+    """The last stage's scores, on every rank. As a generated token's log-probabilities are
+    every rank's once PipelineLastLayer has gathered the last stage's output, the scores
+    are gathered from all ranks and the last stage's kept: a prompt's scores are a few
+    numbers a position, where its output is a hidden state a position."""
+    rows = scores.ids.shape[0]
+    gathered = [
+        mx.distributed.all_gather(part, group=group)
+        for part in (scores.ids, scores.logprobs)
+    ]
+    # Waited for here, as PipelineLastLayer waits for its gather, not in a GPU command
+    # buffer, which the GPU watchdog fails if the other ranks are slow to arrive
+    mx.eval(*gathered)
+    ids, logprobs = (
+        part[last_rank * rows : (last_rank + 1) * rows] for part in gathered
+    )
+    return PromptScores(ids, logprobs)
+
+
+def scored_prefill(
+    model: Model,
+    prompt_tokens: mx.array,
+    cache: KVCacheType,
+    group: mx.distributed.Group | None,
+    top_k: int,
+    step: int,
+    on_prefill_progress: Callable[[int, int], None] | None,
+    distributed_prompt_progress_callback: Callable[[], None] | None,
+) -> tuple[float, PromptScores]:
+    """Put every token of the prompt but its last in the cache, scoring the logits of each
+    chunk of `step` tokens before the next is run: (tokens per second, the scores).
+
+    Unlike prefill, which leaves the cache two tokens short of the prompt, this leaves it one
+    short: the last token's logits are the first generated token's. Every rank runs the same
+    chunks, so the ranks' collectives (inside the model, and the progress callbacks) match.
+    Where the model is split by the generic pipeline split, the last stage scores and the
+    other ranks get its scores at the end; elsewhere every rank has the model's logits."""
+    inputs, targets = prompt_tokens[:-1], prompt_tokens[1:]
+    total = len(inputs)
+    if total == 0:
+        empty = mx.zeros((0, top_k + 1))
+        return 0.0, PromptScores(empty.astype(mx.int32), empty)
+
+    start_time = time.perf_counter()
+    last_stage = _last_pipeline_stage(model)
+    scores_here = last_stage is None or last_stage.r == last_stage.s - 1
+
+    def report(processed: int) -> None:
+        if distributed_prompt_progress_callback is not None:
+            distributed_prompt_progress_callback()
+        if on_prefill_progress is not None:
+            on_prefill_progress(processed, total)
+
+    quantize_cache: Callable[..., None] = functools.partial(
+        maybe_quantize_kv_cache,
+        quantized_kv_start=0,
+        kv_group_size=KV_GROUP_SIZE,
+        kv_bits=KV_BITS,
+    )
+
+    set_pipeline_prefill(model, is_prefill=True)
+    # As in prefill: the decode batch's step may still be running
+    mx.synchronize(generation_stream)
+    mx_barrier(group)
+    logger.info(f"Starting a scored prefill of {total} tokens, {step} a chunk")
+
+    ids: list[mx.array] = []
+    logprobs: list[mx.array] = []
+    try:
+        report(0)
+        for start in range(0, total, step):
+            end = min(start + step, total)
+            with mx.stream(generation_stream):
+                logits = model(inputs[start:end][None], cache=cache)[0]
+                quantize_cache(cache)
+                if scores_here:
+                    chunk = score_logits(logits, targets[start:end], top_k)
+                else:
+                    zeros = mx.zeros((end - start, top_k + 1))
+                    chunk = PromptScores(zeros.astype(mx.int32), zeros)
+                # The chunk's logits are let go once its scores are evaluated. Every mlx-lm
+                # cache has a state, a tree of arrays; the checker knows neither.
+                mx.eval(chunk.ids, chunk.logprobs, [c.state for c in cache])  # type: ignore[union-attr, misc]
+            ids.append(chunk.ids)
+            logprobs.append(chunk.logprobs)
+            report(end)
+    finally:
+        set_pipeline_prefill(model, is_prefill=False)
+
+    scores = PromptScores(mx.concatenate(ids), mx.concatenate(logprobs))
+    if last_stage is not None:
+        assert group is not None, "a pipeline split has a group"
+        scores = _from_last_stage(scores, group, last_stage.s - 1)
+
+    elapsed = time.perf_counter() - start_time
+    tokens_per_sec = total / elapsed if elapsed > 0 else 0.0
+    logger.debug(
+        f"Scored prefill complete: {total} tokens in {elapsed:.2f}s "
+        f"({tokens_per_sec:.1f} tok/s)"
+    )
+    return tokens_per_sec, scores
+
+
+def prompt_logprobs_rows(
+    scores: PromptScores, prompt_tokens: list[int], tokenizer: TokenizerWrapper
+) -> list[PromptPositionLogprobs]:
+    """The scores as the API reports them: a row for each position of the prompt after the
+    first, its tokens decoded. A token is decoded once, however often it appears."""
+    decoded: dict[int, str] = {}
+
+    def text(token_id: int) -> str:
+        if token_id not in decoded:
+            decoded[token_id] = tokenizer.decode([token_id])
+        return decoded[token_id]
+
+    k = scores.top_k
+    rows: list[PromptPositionLogprobs] = []
+    for token_id, ids, logprobs in zip(
+        prompt_tokens[1:],
+        cast(list[list[int]], scores.ids.tolist()),
+        cast(list[list[float]], scores.logprobs.tolist()),
+        strict=True,
+    ):
+        rows.append(
+            PromptPositionLogprobs(
+                token=TokenLogprob(token_id, logprobs[k], ids[k], text(token_id)),
+                top=[
+                    TokenLogprob(top_id, top_logprob, place, text(top_id))
+                    for place, (top_id, top_logprob) in enumerate(
+                        zip(ids[:k], logprobs[:k], strict=True), start=1
+                    )
+                ],
+            )
+        )
+    return rows
 
 
 def split_at_stop(

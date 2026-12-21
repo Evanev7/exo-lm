@@ -2,7 +2,8 @@
 
 Every request is greedy (temperature 0) and short, so that what one request was answered is
 what the next must be: the APIs are four faces of one engine, and a stream is the same answer
-in pieces.
+in pieces. The completions API, which takes a prompt as it is, is held to vLLM's shape and
+to the model's tokenizer.
 """
 
 import json
@@ -11,8 +12,17 @@ from typing import Any
 
 import httpx
 import pytest
+from transformers import AutoTokenizer
 
-from tests.asking import MAX_TOKENS, MESSAGES, chat_request, ok, said
+from tests.asking import (
+    COMPLETION_LOGPROBS,
+    MAX_TOKENS,
+    MESSAGES,
+    chat_request,
+    completion_request,
+    ok,
+    said,
+)
 from tests.server import ExoServer
 
 pytestmark = pytest.mark.server
@@ -192,3 +202,170 @@ def test_the_key_is_taken_as_a_bearer_token_or_as_x_api_key(
     assert locked_server.client.get("/v1/models", headers=headers).status_code == (
         httpx.codes.OK
     )
+
+
+# --- the completions API -------------------------------------------------------------------
+
+PROMPT = "The colours of the rainbow are red, orange,"
+
+
+def _complete(server: ExoServer, request: dict[str, object]) -> dict[str, Any]:
+    return ok(server.client.post("/v1/completions", json=request))
+
+
+@pytest.fixture(scope="session")
+def scored(server: ExoServer, model: str) -> dict[str, Any]:
+    """The completion of PROMPT, as text, with the log-probabilities of its prompt and of
+    the tokens it generates."""
+    return _complete(server, completion_request(model, PROMPT))
+
+
+def test_a_completion_of_text_is_the_completion_of_its_tokens(
+    server: ExoServer, model: str, scored: dict[str, Any]
+) -> None:
+    """Text is tokenized as vLLM tokenizes a completion's prompt: as the tokenizer does by
+    default, with its own special tokens (a BOS, for a tokenizer that adds one) and no chat
+    template. The scored positions are those tokens', and the token ids themselves are
+    answered the same."""
+    tokens: list[int] = AutoTokenizer.from_pretrained(model).encode(PROMPT)
+    [choice] = scored["choices"]
+
+    assert scored["usage"]["prompt_tokens"] == len(tokens)
+    for token, position in zip(tokens[1:], choice["prompt_logprobs"][1:], strict=True):
+        assert str(token) in position
+    of_tokens = _complete(server, completion_request(model, tokens))
+    assert of_tokens["choices"] == scored["choices"]
+    assert of_tokens["usage"] == scored["usage"]
+
+
+def test_a_completion_reports_every_position_of_its_prompt(
+    scored: dict[str, Any],
+) -> None:
+    """vLLM's prompt_logprobs: None at the first position, then by token id the prompt's own
+    token and the likeliest, each likeliest ranked by its place among them."""
+    [choice] = scored["choices"]
+    positions = choice["prompt_logprobs"]
+
+    assert scored["object"] == "text_completion"
+    assert len(positions) == scored["usage"]["prompt_tokens"]
+    assert positions[0] is None
+    for position in positions[1:]:
+        ranks = sorted(entry["rank"] for entry in position.values())
+        assert ranks[:COMPLETION_LOGPROBS] == list(range(1, COMPLETION_LOGPROBS + 1))
+        assert len(position) in (COMPLETION_LOGPROBS, COMPLETION_LOGPROBS + 1)
+        for entry in position.values():
+            assert entry["logprob"] <= 0
+            assert isinstance(entry["decoded_token"], str)
+
+
+def test_a_completions_generated_logprobs_are_in_the_legacy_shape(
+    scored: dict[str, Any],
+) -> None:
+    """OpenAI's legacy logprobs, as vLLM gives them: a token's text, where it starts in the
+    text, its log-probability, and the likeliest texts with it among them."""
+    [choice] = scored["choices"]
+    logprobs = choice["logprobs"]
+    tokens = logprobs["tokens"]
+
+    assert len(tokens) == scored["usage"]["completion_tokens"]
+    assert "".join(tokens) == choice["text"]
+    assert logprobs["text_offset"] == [
+        sum(len(token) for token in tokens[:at]) for at in range(len(tokens))
+    ]
+    for token, logprob, top in zip(
+        tokens, logprobs["token_logprobs"], logprobs["top_logprobs"], strict=True
+    ):
+        assert top[token] >= logprob
+        assert len(top) <= COMPLETION_LOGPROBS + 1
+
+
+def test_max_tokens_0_scores_the_prompt_and_generates_nothing(
+    server: ExoServer, model: str, scored: dict[str, Any]
+) -> None:
+    """The prompt's scores are the same whether or not anything is generated after it."""
+    alone = _complete(server, completion_request(model, PROMPT, max_tokens=0))
+    [choice] = alone["choices"]
+
+    assert choice["text"] == ""
+    assert choice["finish_reason"] == "length"
+    assert alone["usage"]["completion_tokens"] == 0
+    assert alone["usage"]["prompt_tokens"] == scored["usage"]["prompt_tokens"]
+    assert choice["prompt_logprobs"] == scored["choices"][0]["prompt_logprobs"]
+
+
+def test_a_scored_prompt_is_never_read_from_the_prefix_cache(
+    server: ExoServer, model: str, scored: dict[str, Any]
+) -> None:
+    """A position the prefix cache held would have no logits: the whole prompt is run, the
+    same way, every time."""
+    again = _complete(server, completion_request(model, PROMPT))
+
+    assert again["usage"]["prompt_tokens_details"]["cached_tokens"] == 0
+    assert again["choices"] == scored["choices"]
+
+
+def test_a_streamed_completion_is_the_whole_completion_in_pieces(
+    server: ExoServer, model: str
+) -> None:
+    whole = _complete(server, {"model": model, "prompt": PROMPT, "temperature": 0})
+    request = {
+        "model": model,
+        "prompt": PROMPT,
+        "temperature": 0,
+        "stream": True,
+        "stream_options": {"include_usage": True},
+    }
+    with server.client.stream("POST", "/v1/completions", json=request) as response:
+        assert response.status_code == httpx.codes.OK
+        chunks = list(_events(response))
+
+    choices = [chunk["choices"][0] for chunk in chunks if chunk["choices"]]
+    assert "".join(choice["text"] for choice in choices) == whole["choices"][0]["text"]
+    assert [c["finish_reason"] for c in choices if c.get("finish_reason")] == [
+        whole["choices"][0]["finish_reason"]
+    ]
+    assert chunks[-1]["choices"] == []
+    for count in ("prompt_tokens", "completion_tokens"):
+        assert chunks[-1]["usage"][count] == whole["usage"][count]
+
+
+@pytest.mark.parametrize(
+    ("changes", "status"),
+    [
+        ({"prompt_logprobs": 21}, httpx.codes.BAD_REQUEST),
+        # vLLM's whole vocabulary
+        ({"prompt_logprobs": -1}, httpx.codes.BAD_REQUEST),
+        ({"logprobs": -2}, httpx.codes.BAD_REQUEST),
+        # As vLLM: the prompt's scores are only reported once the reply is done
+        ({"stream": True, "prompt_logprobs": 1}, httpx.codes.BAD_REQUEST),
+        ({"n": 2}, httpx.codes.BAD_REQUEST),
+        ({"echo": True}, httpx.codes.BAD_REQUEST),
+        ({"max_tokens": -1}, httpx.codes.BAD_REQUEST),
+        ({"prompt": []}, httpx.codes.BAD_REQUEST),
+        # Not one of the tokenizer's: refused as the engine reads the prompt
+        ({"prompt": [10**9]}, httpx.codes.BAD_REQUEST),
+        # A list of prompts, which vLLM takes and this server doesn't
+        ({"prompt": ["red", "orange"]}, httpx.codes.UNPROCESSABLE_ENTITY),
+        ({"prompt": [-1]}, httpx.codes.UNPROCESSABLE_ENTITY),
+    ],
+    ids=[
+        "prompt_logprobs-too-many",
+        "prompt_logprobs-whole-vocabulary",
+        "logprobs-negative",
+        "stream-with-prompt_logprobs",
+        "n",
+        "echo",
+        "max_tokens-negative",
+        "no-tokens",
+        "unknown-token",
+        "several-prompts",
+        "negative-token",
+    ],
+)
+def test_a_completion_the_server_cant_run_is_refused(
+    server: ExoServer, model: str, changes: dict[str, object], status: int
+) -> None:
+    request = {"model": model, "prompt": PROMPT, "max_tokens": 1, **changes}
+    response = server.client.post("/v1/completions", json=request)
+
+    assert response.status_code == status, response.text

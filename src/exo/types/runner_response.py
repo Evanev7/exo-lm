@@ -11,6 +11,7 @@ from exo.api.types import (
     TopLogprobItem,
     Usage,
 )
+from exo.types.prompt_logprobs import PromptPositionLogprobs
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -21,9 +22,14 @@ class _Response:
         return replace(self, **update)
 
 
+# The token of a reply that ends without generating one (a completion of max_tokens 0)
+NO_TOKEN = -1
+
+
 @dataclass(frozen=True, kw_only=True)
 class GenerationResponse(_Response):
     text: str
+    # The token generated; NO_TOKEN for none
     token: int
     logprob: float | None = None
     top_logprobs: list[TopLogprobItem] | None = None
@@ -31,6 +37,9 @@ class GenerationResponse(_Response):
     stats: GenerationStats | None = None
     usage: Usage | None
     is_thinking: bool = False
+    # On a request's first response, if it asked for them: one per position of its prompt
+    # after the first
+    prompt_logprobs: list[PromptPositionLogprobs] | None = None
 
 
 @dataclass(frozen=True, kw_only=True)

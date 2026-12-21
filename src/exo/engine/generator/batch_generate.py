@@ -1,3 +1,4 @@
+import functools
 import math
 import time
 from collections.abc import Callable
@@ -26,13 +27,16 @@ from exo.engine.cache import (
     make_kv_cache,
 )
 from exo.engine.constants import DEFAULT_TOP_LOGPROBS, MAX_TOKENS
-from exo.engine.context_length import check_context_length
+from exo.engine.context_length import RequestRefusedError, check_context_length
 from exo.engine.generator.decode_batch import DecodeBatch
 from exo.engine.generator.generate import (
     ban_token_ids,
     eos_ids_from_tokenizer,
     extract_top_logprobs,
     prefill,
+    prompt_logprobs_rows,
+    scored_prefill,
+    scored_prefill_step,
     split_at_stop,
 )
 from exo.engine.models.registry import ServedModel
@@ -44,7 +48,9 @@ from exo.engine.utils_mlx import (
     mx_barrier,
     system_prompt_token_count,
 )
-from exo.types.runner_response import GenerationResponse
+from exo.request_errors import InvalidRequest
+from exo.types.prompt_logprobs import PromptPositionLogprobs
+from exo.types.runner_response import NO_TOKEN, GenerationResponse
 from exo.types.text_generation import (
     InputMessage,
     InputMessageContent,
@@ -73,6 +79,27 @@ def clamp_rotating_caches(cache: KVCacheType) -> None:
             c._idx = c.max_size
 
 
+def _generates_nothing(task_params: TextGenerationTaskParams) -> bool:
+    """A completion of max_tokens 0: its prompt is scored, if it asks for that, and nothing
+    is generated. A chat's 0 is not: Ollama's clients, for one, send it for no limit."""
+    return task_params.prompt is not None and task_params.max_output_tokens == 0
+
+
+def _seeded_sampler(
+    task_params: TextGenerationTaskParams,
+) -> Callable[[mx.array], mx.array]:
+    """The request's sampler, with MLX's random state seeded as the request says"""
+    seed = task_params.seed if task_params.seed is not None else 42
+    mx.random.seed(seed)
+
+    return make_sampler(
+        temp=task_params.temperature if task_params.temperature is not None else 0.7,
+        top_p=task_params.top_p if task_params.top_p is not None else 1.0,
+        min_p=task_params.min_p if task_params.min_p is not None else 0.05,
+        top_k=task_params.top_k if task_params.top_k is not None else 0,
+    )
+
+
 def _stop_sequences(task_params: TextGenerationTaskParams) -> list[str]:
     if task_params.stop is None:
         return []
@@ -95,6 +122,8 @@ class _EngineTask:
     prefix_cache_hit: Literal["none", "partial", "exact"] = "none"
     first_gen_token_time: float | None = None
     last_gen_token_time: float | None = None
+    # Its prompt's log-probabilities, if it asked for them, until its first response
+    prompt_logprobs: list[PromptPositionLogprobs] | None = None
 
 
 @dataclass(eq=False)
@@ -106,9 +135,17 @@ class ExoBatchGenerator:
     kv_prefix_cache: KVPrefixCache | None
     # The longest context the model takes; 0 if unknown
     context_length: int = 0
+    # How many tokens each chunk of a scored prefill takes; None for as many as fit
+    # (scored_prefill_step)
+    scored_prefill_chunk: int | None = None
 
     _batch: DecodeBatch = field(init=False)
     _active_tasks: dict[int, _EngineTask] = field(default_factory=dict, init=False)
+    # Replies of requests that ended as they started (a completion that generates
+    # nothing), which the next step reports
+    _finished: list[tuple[int, GenerationResponse]] = field(
+        default_factory=list, init=False
+    )
 
     def __post_init__(self) -> None:
         self._batch = DecodeBatch(
@@ -117,28 +154,42 @@ class ExoBatchGenerator:
 
     @property
     def has_work(self) -> bool:
-        return bool(self._active_tasks) or len(self._batch) > 0
+        return bool(self._active_tasks) or len(self._batch) > 0 or bool(self._finished)
 
     def submit(
         self,
         task_params: TextGenerationTaskParams,
-        prompt: str,
+        # The chat template's text, or a completion's prompt as it was given
+        prompt: str | list[int],
         # Called with (processed, total, cached): of the `total` tokens to prefill,
         # `processed` are done; `cached` more came from the prefix cache
         on_prefill_progress: Callable[[int, int, int], None] | None = None,
         distributed_prompt_progress_callback: Callable[[], None] | None = None,
         on_generation_token: Callable[[], None] | None = None,
     ) -> int:
-        all_prompt_tokens = encode_prompt(self.tokenizer, prompt)
-        if not self.served.keeps_think_tags:
-            all_prompt_tokens = fix_unmatched_think_end_tokens(
-                all_prompt_tokens, self.tokenizer
-            )
+        if task_params.prompt is not None:
+            all_prompt_tokens = self._completion_prompt_tokens(prompt)
+        else:
+            assert isinstance(prompt, str), "a chat's prompt is its template's text"
+            all_prompt_tokens = encode_prompt(self.tokenizer, prompt)
+            if not self.served.keeps_think_tags:
+                all_prompt_tokens = fix_unmatched_think_end_tokens(
+                    all_prompt_tokens, self.tokenizer
+                )
 
         # Before any work on a request the model can't take (and any collective)
         check_context_length(
             len(all_prompt_tokens), task_params.max_output_tokens, self.context_length
         )
+
+        if task_params.prompt_logprobs is not None or _generates_nothing(task_params):
+            return self._submit_scored(
+                task_params,
+                all_prompt_tokens,
+                on_prefill_progress,
+                distributed_prompt_progress_callback,
+                on_generation_token,
+            )
 
         is_bench = task_params.bench
 
@@ -163,17 +214,7 @@ class ExoBatchGenerator:
         else:
             cache = make_kv_cache(self.model)
 
-        seed = task_params.seed if task_params.seed is not None else 42
-        mx.random.seed(seed)
-
-        sampler = make_sampler(
-            temp=task_params.temperature
-            if task_params.temperature is not None
-            else 0.7,
-            top_p=task_params.top_p if task_params.top_p is not None else 1.0,
-            min_p=task_params.min_p if task_params.min_p is not None else 0.05,
-            top_k=task_params.top_k if task_params.top_k is not None else 0,
-        )
+        sampler = _seeded_sampler(task_params)
 
         # The request's progress counts the tokens the prefix cache already held
         def report_prefill(processed: int, total: int) -> None:
@@ -216,8 +257,142 @@ class ExoBatchGenerator:
                 prefill_tps=_prefill_tps,
             )
 
-        last_tokens = prompt_tokens[-2:]
+        uid = self._join_batch(task_params, sampler, prompt_tokens[-2:], cache)
 
+        self._active_tasks[uid] = _EngineTask(
+            task_params=task_params,
+            all_prompt_tokens=all_prompt_tokens,
+            prefix_hit_length=prefix_hit_length,
+            detokenizer=self.tokenizer.detokenizer,
+            on_generation_token=on_generation_token,
+            prefill_tps=_prefill_tps,
+            prefix_cache_hit=prefix_cache_hit,
+        )
+
+        return uid
+
+    def _submit_scored(
+        self,
+        task_params: TextGenerationTaskParams,
+        all_prompt_tokens: mx.array,
+        on_prefill_progress: Callable[[int, int, int], None] | None,
+        distributed_prompt_progress_callback: Callable[[], None] | None,
+        on_generation_token: Callable[[], None] | None,
+    ) -> int:
+        """Start a request that asked for its prompt's log-probabilities, or a completion
+        that generates nothing (which needs no prefill unless it asked for them).
+
+        The prefix cache is neither read nor added to. Positions it held would have no logits
+        to score, and a cache that this prefill leaves one token short of the prompt is not
+        what it keeps. A request that asks for its prompt's log-probabilities is a check of
+        the model, so it runs the whole prompt every time."""
+        sampler = _seeded_sampler(task_params)
+        cache = make_kv_cache(self.model)
+        prefill_tps = 0.0
+        prompt_logprobs: list[PromptPositionLogprobs] | None = None
+        if task_params.prompt_logprobs is not None:
+
+            def report_prefill(processed: int, total: int) -> None:
+                if on_prefill_progress is not None:
+                    on_prefill_progress(processed, total, 0)
+
+            prefill_tps, scores = scored_prefill(
+                self.model,
+                all_prompt_tokens,
+                cache,
+                self.group,
+                task_params.prompt_logprobs,
+                self.scored_prefill_chunk or scored_prefill_step(self._vocabulary_size),
+                report_prefill,
+                distributed_prompt_progress_callback,
+            )
+            # Only rank 0 answers the API: the other ranks' replies go nowhere
+            if self.group is None or self.group.rank() == 0:
+                prompt_logprobs = prompt_logprobs_rows(
+                    scores,
+                    cast(list[int], all_prompt_tokens.tolist()),
+                    self.tokenizer,
+                )
+
+        if _generates_nothing(task_params):
+            uid = self._batch.new_uid()
+            prompt_token_count = len(all_prompt_tokens)
+            self._finished.append(
+                (
+                    uid,
+                    GenerationResponse(
+                        text="",
+                        token=NO_TOKEN,
+                        finish_reason="length",
+                        stats=GenerationStats(
+                            prompt_tps=prefill_tps,
+                            generation_tps=0.0,
+                            prompt_tokens=prompt_token_count,
+                            generation_tokens=0,
+                            peak_memory_usage=mx.get_peak_memory(),
+                        ),
+                        usage=Usage(
+                            prompt_tokens=prompt_token_count,
+                            completion_tokens=0,
+                            total_tokens=prompt_token_count,
+                            prompt_tokens_details=PromptTokensDetails(),
+                            completion_tokens_details=CompletionTokensDetails(),
+                        ),
+                        prompt_logprobs=prompt_logprobs,
+                    ),
+                )
+            )
+            return uid
+
+        clamp_rotating_caches(cache)
+        # The cache holds all of the prompt but its last token, which the batch feeds it
+        uid = self._join_batch(task_params, sampler, all_prompt_tokens[-1:], cache)
+        self._active_tasks[uid] = _EngineTask(
+            task_params=task_params,
+            all_prompt_tokens=all_prompt_tokens,
+            prefix_hit_length=0,
+            detokenizer=self.tokenizer.detokenizer,
+            on_generation_token=on_generation_token,
+            prefill_tps=prefill_tps,
+            prompt_logprobs=prompt_logprobs,
+        )
+        return uid
+
+    def _completion_prompt_tokens(self, prompt: str | list[int]) -> mx.array:
+        """A completion's prompt as the model reads it. Text is tokenized as vLLM tokenizes a
+        completion's: with the tokenizer's own special tokens (a BOS, for a tokenizer that
+        adds one), and nothing more. Token ids are taken as they are, once they are known to
+        be the tokenizer's."""
+        if isinstance(prompt, str):
+            tokens = self.tokenizer.encode(prompt, add_special_tokens=True)
+        else:
+            tokens = prompt
+        if not tokens:
+            raise RequestRefusedError(InvalidRequest("the prompt has no tokens"))
+        unknown = [token for token in tokens if not 0 <= token < self._vocabulary_size]
+        if unknown:
+            raise RequestRefusedError(
+                InvalidRequest(
+                    f"token {unknown[0]} of the prompt is not one of the tokenizer's "
+                    f"{self._vocabulary_size}"
+                )
+            )
+        return mx.array(tokens)
+
+    @functools.cached_property
+    def _vocabulary_size(self) -> int:
+        """One more than the tokenizer's largest token id"""
+        return max(self.tokenizer.get_vocab().values()) + 1
+
+    def _join_batch(
+        self,
+        task_params: TextGenerationTaskParams,
+        sampler: Callable[[mx.array], mx.array],
+        last_tokens: mx.array,
+        cache: KVCacheType,
+    ) -> int:
+        """The request joins the decode batch: its cache holds its prompt but for
+        `last_tokens`. Returns its uid."""
         repetition_context_size = (
             task_params.repetition_context_size
             if task_params.repetition_context_size is not None
@@ -240,14 +415,14 @@ class ExoBatchGenerator:
             if repetition_context_size > 0
             else None
         )
-        if is_bench:
+        if task_params.bench:
             # Only sample length eos tokens
             eos_ids = eos_ids_from_tokenizer(self.tokenizer)
             logits_processors = [ban_token_ids(eos_ids), *logits_processors]
 
         max_tokens = task_params.max_output_tokens or MAX_TOKENS
 
-        uid = self._batch.add(
+        return self._batch.add(
             cast(list[int], last_tokens.tolist()),
             list(cache),
             sampler,
@@ -255,18 +430,6 @@ class ExoBatchGenerator:
             max_tokens,
             penalty_history,
         )
-
-        self._active_tasks[uid] = _EngineTask(
-            task_params=task_params,
-            all_prompt_tokens=all_prompt_tokens,
-            prefix_hit_length=prefix_hit_length,
-            detokenizer=self.tokenizer.detokenizer,
-            on_generation_token=on_generation_token,
-            prefill_tps=_prefill_tps,
-            prefix_cache_hit=prefix_cache_hit,
-        )
-
-        return uid
 
     def step(self) -> list[tuple[int, GenerationResponse]]:
         if not self.has_work:
@@ -276,7 +439,7 @@ class ExoBatchGenerator:
             want_top_k=any(t.task_params.logprobs for t in self._active_tasks.values())
         )
 
-        results: list[tuple[int, GenerationResponse]] = []
+        results, self._finished = self._finished, []
 
         for response in responses:
             state = self._active_tasks[response.uid]
@@ -379,9 +542,11 @@ class ExoBatchGenerator:
                         finish_reason=finish_reason,
                         stats=stats,
                         usage=usage,
+                        prompt_logprobs=state.prompt_logprobs,
                     ),
                 )
             )
+            state.prompt_logprobs = None
 
             if is_done:
                 del self._active_tasks[response.uid]
@@ -392,6 +557,7 @@ class ExoBatchGenerator:
         for uid in uids:
             self._batch.cancel(uid)
             self._active_tasks.pop(uid, None)
+        self._finished = [(uid, r) for uid, r in self._finished if uid not in uids]
 
     def close(self) -> None:
         mx.clear_cache()
