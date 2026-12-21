@@ -5,10 +5,14 @@ All of it runs on one thread, the one that loaded the model (MLX's streams belon
 Requests reach it through the Mailbox; replies leave through the engine's `emit`.
 """
 
+import fcntl
+import os
+import sys
 import threading
 import time
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
+from pathlib import Path
 from typing import NoReturn
 
 import mlx.core as mx
@@ -24,10 +28,84 @@ from exo.engine.tool_parsers import make_mlx_parser
 from exo.engine.utils_mlx import load_mlx_items, use_generation_stream_by_default
 from exo.types.model import ModelSpec
 
+# _CS_DARWIN_USER_CACHE_DIR of <unistd.h>, which os.confstr has no name for: the directory
+# Metal keeps a user's shader caches under, com.apple.metal for a process that is in no bundle
+_DARWIN_USER_CACHE_DIR = 65538
+_METAL_OPEN_LOCK_NAME = "net.exolabs.exo-lm.metal-open.lock"
+# Opening the caches takes a process about 50ms. One that has not let go of the lock by now
+# is stuck, and waiting longer for it would be every exo-lm on the machine stuck behind it.
+METAL_OPEN_LOCK_TIMEOUT = 10.0
+
+
+def metal_open_lock_path() -> Path | None:
+    """The file a process locks while it opens Metal's shader caches: one for all of a user's
+    processes, beside the caches. None where there are no such caches."""
+    if sys.platform != "darwin":
+        return None
+    try:
+        directory = os.confstr(_DARWIN_USER_CACHE_DIR)
+    except (OSError, ValueError):
+        return None
+    return Path(directory) / _METAL_OPEN_LOCK_NAME if directory else None
+
+
+def _open_metal_caches() -> None:
+    # A kernel that MLX compiles from source (the gather) and one it ships compiled: the
+    # first opens the cache of libraries, either the cache of functions
+    mx.eval(mx.arange(4)[mx.array([1, 2])] * 2.0)
+
+
+def open_metal_caches_one_process_at_a_time() -> None:
+    """Open Metal's shader caches now, while no other exo-lm of this user is opening them.
+
+    Two processes that open the same cache at the same moment can deadlock, and two ranks on
+    one machine, which the ring keeps in step, do. Metal's cache (libCoreFSCache) opens the
+    cache's index, takes a lock on it without waiting, then waits for a lock on the cache's
+    data that the owner holds for as long as it lives; an owner also replaces the index with
+    a new file as it opens. A process that opened the index just before another replaced it
+    locks a file that is no longer the index, takes itself for the owner, and waits on the
+    data until the real owner exits. Seen on macOS 26.2.
+
+    Once open, a process's caches stay open, so this is needed once. A process that is not
+    exo-lm takes no lock of ours: one of those can still catch us in the race, and whoever
+    is caught holds our lock. So the lock is waited on for METAL_OPEN_LOCK_TIMEOUT and then
+    gone without, which is what there was before it."""
+    path = metal_open_lock_path()
+    if path is None:
+        return
+    try:
+        lock = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    except OSError as error:
+        logger.warning(
+            f"Opening Metal's shader caches without the lock {path}: {error}"
+        )
+        _open_metal_caches()
+        return
+    try:
+        deadline = time.monotonic() + METAL_OPEN_LOCK_TIMEOUT
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() > deadline:
+                    logger.warning(
+                        f"Another process has held {path} for "
+                        f"{METAL_OPEN_LOCK_TIMEOUT:.0f}s; opening Metal's shader caches "
+                        "without it"
+                    )
+                    break
+                time.sleep(0.01)
+        _open_metal_caches()
+    finally:
+        # Closing it lets go of the lock, as the process dying would
+        os.close(lock)
+
 
 def prepare_mlx() -> None:
     """What must be done on the model's thread before anything else touches MLX"""
     use_generation_stream_by_default()
+    open_metal_caches_one_process_at_a_time()
 
 
 def load_engine(
