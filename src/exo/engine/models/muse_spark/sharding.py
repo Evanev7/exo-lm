@@ -1,4 +1,5 @@
-"""Tensor and pipeline parallelism for mlx-lm's Muse Spark (``muse_spark``)."""
+"""Tensor and pipeline parallelism for mlx-lm's Muse Spark (``muse_spark``) and Muse
+Glimmer (``muse_glimmer``)."""
 
 from collections.abc import Generator
 from typing import cast
@@ -8,6 +9,7 @@ from mlx import nn
 from mlx_lm.kernels import pre_norm
 from mlx_lm.models.muse_spark import Model, TransformerBlock, shard_experts_inplace
 
+from exo.engine.models.muse_spark.glimmer import Model as MuseGlimmerModel
 from exo.engine.sharding.blocks import CustomMlxLayer
 from exo.engine.sharding.pipeline import (
     PipelineFirstLayer,
@@ -117,3 +119,47 @@ def pipeline_parallel(
     layers[-1] = PipelineLastLayer(layers[-1], rank, size, group=group)
     text_model.layers = cast(list[TransformerBlock], cast(object, layers))
     return patch_pipeline_model(model)
+
+
+class MuseGlimmerShardingStrategy(TensorParallelShardingStrategy):
+    """Muse Glimmer is dense, so Llama's split with the attention's output gate:
+
+    - Attention: each rank keeps a contiguous block of query heads and the KV heads they
+      read. The QK norms are per head and have no weights, so they need nothing. The output
+      is gated per dimension before o_proj (``sigmoid(gate_proj(x))``), so the gate's rows
+      go with the heads whose output they scale.
+    - The MLP along its intermediate dimension.
+    - The LM head stays whole on every rank: the logits are scaled and softcapped
+      elementwise after it, with no gather in mlx-lm's model to put after a split head.
+
+    The 30B checkpoints have 2 KV heads, so at most two ranks."""
+
+    def shard_model(
+        self,
+        model: nn.Module,
+    ) -> Generator[ModelLoadingResponse, None, nn.Module]:
+        assert isinstance(model, MuseGlimmerModel)
+        # Check before the first change, so that a failure leaves the model whole.
+        self.require_divides(model.args.num_attention_heads, "attention heads")
+        self.require_divides(model.args.num_key_value_heads, "KV heads")
+
+        layers = model.layers
+        for i, layer in enumerate(layers):
+            mx.eval(layer.parameters())
+            attention = layer.self_attn
+            attention.q_proj = self.all_to_sharded_linear(attention.q_proj)
+            attention.k_proj = self.all_to_sharded_linear(attention.k_proj)
+            attention.v_proj = self.all_to_sharded_linear(attention.v_proj)
+            attention.gate_proj = self.all_to_sharded_linear(attention.gate_proj)
+            attention.o_proj = self.sharded_to_all_linear(attention.o_proj)
+            attention.n_heads //= self.N
+            attention.n_kv_heads //= self.N
+
+            layer.mlp.gate_proj = self.all_to_sharded_linear(layer.mlp.gate_proj)
+            layer.mlp.down_proj = self.sharded_to_all_linear(layer.mlp.down_proj)
+            layer.mlp.up_proj = self.all_to_sharded_linear(layer.mlp.up_proj)
+
+            mx.eval(layer)
+            mx.clear_cache()
+            yield ModelLoadingResponse(layers_loaded=i, total=len(layers))
+        return model
