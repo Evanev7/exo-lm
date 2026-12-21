@@ -44,6 +44,9 @@ class CompletionRequest(BaseModel):
     frequency_penalty: float | None = None
     presence_penalty: float | None = None
     repetition_penalty: float | None = None
+    # vLLM's: the generated tokens' logprobs name each token "token_id:N", not by its text,
+    # which two tokens can share
+    return_tokens_as_token_ids: bool = False
     # Taken so that they can be refused for what they ask, not dropped
     n: int = 1
     echo: bool | None = False

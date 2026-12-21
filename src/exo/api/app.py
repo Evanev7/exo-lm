@@ -293,6 +293,7 @@ def create_app(
                     payload.model,
                     chunks,
                     include_usage=include_usage(payload),
+                    tokens_as_ids=payload.return_tokens_as_token_ids,
                 )
             )
         return collected(
@@ -301,6 +302,7 @@ def create_app(
                 payload.model,
                 chunks,
                 wants_logprobs=payload.logprobs is not None,
+                tokens_as_ids=payload.return_tokens_as_token_ids,
             )
         )
 

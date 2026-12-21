@@ -121,27 +121,36 @@ def prompt_logprobs_response(
 
 class _GeneratedLogprobs:
     """The generated tokens' log-probabilities, gathered into OpenAI's legacy shape as vLLM
-    does: a token's text is the text it added to the reply."""
+    does: a token's text is the text it added to the reply, or with `tokens_as_ids` its id,
+    as "token_id:N". The offsets are into the text either way."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, tokens_as_ids: bool = False) -> None:
         self.logprobs = CompletionLogprobs(
             text_offset=[], token_logprobs=[], tokens=[], top_logprobs=[]
         )
         self._offset = 0
+        self._tokens_as_ids = tokens_as_ids
+
+    def _name(self, text: str, token_id: int | None) -> str:
+        if self._tokens_as_ids and token_id is not None:
+            return f"token_id:{token_id}"
+        return text
 
     def add(self, chunk: TokenChunk) -> None:
         if chunk.logprob is None:
             return
         logprob = max(chunk.logprob, _LOWEST_LOGPROB)
-        # The token itself first, then the likeliest; one entry per text, the highest kept
-        top = {chunk.text: logprob}
+        token = self._name(chunk.text, chunk.token_id)
+        # The token itself first, then the likeliest; one entry per name, the highest kept
+        top = {token: logprob}
         for item in chunk.top_logprobs or []:
+            name = self._name(item.token, item.token_id)
             item_logprob = max(item.logprob, _LOWEST_LOGPROB)
-            if item.token not in top or item_logprob > top[item.token]:
-                top[item.token] = item_logprob
+            if name not in top or item_logprob > top[name]:
+                top[name] = item_logprob
         self.logprobs.text_offset.append(self._offset)
         self.logprobs.token_logprobs.append(logprob)
-        self.logprobs.tokens.append(chunk.text)
+        self.logprobs.tokens.append(token)
         self.logprobs.top_logprobs.append(top)
         self._offset += len(chunk.text)
 
@@ -164,6 +173,7 @@ async def generate_completion_stream(
     ],
     *,
     include_usage: bool = False,
+    tokens_as_ids: bool = False,
 ) -> AsyncGenerator[str]:
     """The reply as server-sent events, a text_completion chunk a token, for the model as
     the request named it. As the chat completions stream: the usage is on the chunk with the
@@ -180,7 +190,7 @@ async def generate_completion_stream(
             case TokenChunk():
                 logprobs: CompletionLogprobs | None = None
                 if chunk.logprob is not None:
-                    generated = _GeneratedLogprobs()
+                    generated = _GeneratedLogprobs(tokens_as_ids=tokens_as_ids)
                     generated.add(chunk)
                     logprobs = generated.logprobs
                 finished = chunk.finish_reason is not None
@@ -221,11 +231,12 @@ async def collect_completion_response(
     ],
     *,
     wants_logprobs: bool,
+    tokens_as_ids: bool = False,
 ) -> AsyncGenerator[str]:
     """The whole reply as one CompletionResponse, for a CollectedResponse: raises
     GenerationFailedError if the generation fails."""
     text_parts: list[str] = []
-    generated = _GeneratedLogprobs()
+    generated = _GeneratedLogprobs(tokens_as_ids=tokens_as_ids)
     prompt_logprobs: list[PromptPositionLogprobs] | None = None
     finish_reason: FinishReason | None = None
     usage: Usage | None = None

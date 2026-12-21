@@ -208,8 +208,8 @@ def test_a_reference_with_prompt_logprobs_is_asked_every_position_and_agrees(
 
 
 def test_a_reference_asked_a_position_at_a_time_agrees(servers: Servers) -> None:
-    """Forced, against a reference that has prompt_logprobs. exo-lm names a generated token's
-    likeliest by their text, so they are compared by text."""
+    """Forced, against a reference that has prompt_logprobs. Asked as vLLM is
+    (return_tokens_as_token_ids), exo-lm names a generated token's likeliest by id."""
     report = compare(
         servers.exo,
         servers.reference,
@@ -220,7 +220,7 @@ def test_a_reference_asked_a_position_at_a_time_agrees(servers: Servers) -> None
 
     assert report.mode == "per_position"
     for result in report.prompts:
-        assert result.keys == "text"
+        assert result.keys == "token_id"
         assert [r.position for r in result.positions] == sample_positions(
             len(result.prompt.tokens), MAX_POSITIONS
         )

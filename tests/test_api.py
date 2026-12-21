@@ -279,6 +279,34 @@ def test_a_completions_generated_logprobs_are_in_the_legacy_shape(
         assert len(top) <= COMPLETION_LOGPROBS + 1
 
 
+def test_a_completions_text_is_what_its_tokens_add_to_the_prompt(
+    server: ExoServer, model: str
+) -> None:
+    """A completion continues its prompt: its text is what its tokens add to the prompt's,
+    the space its first token starts with too (" yellow" after "orange,"), as vLLM's. With
+    vLLM's return_tokens_as_token_ids its logprobs name each token by its id."""
+    tokenizer = AutoTokenizer.from_pretrained(model)
+    prompt: list[int] = tokenizer.encode(PROMPT)
+    answer = _complete(
+        server,
+        completion_request(model, prompt, return_tokens_as_token_ids=True),
+    )
+    [choice] = answer["choices"]
+    logprobs = choice["logprobs"]
+    for top in logprobs["top_logprobs"]:
+        assert all(name.startswith("token_id:") for name in top)
+    generated = [int(name.removeprefix("token_id:")) for name in logprobs["tokens"]]
+
+    def decode(tokens: list[int]) -> str:
+        # An end of sequence adds no text to the completion
+        return str(tokenizer.decode(tokens, skip_special_tokens=True))
+
+    before = decode(prompt)
+    after = decode(prompt + generated)
+    assert after.startswith(before)
+    assert choice["text"] == after[len(before) :]
+
+
 def test_max_tokens_0_scores_the_prompt_and_generates_nothing(
     server: ExoServer, model: str, scored: dict[str, Any]
 ) -> None:

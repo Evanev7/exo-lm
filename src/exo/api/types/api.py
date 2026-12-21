@@ -94,6 +94,8 @@ class TopLogprobItem(BaseModel):
     token: str
     logprob: float
     bytes: list[int] | None = None
+    # Not in the chat API's answer: for the completions API's return_tokens_as_token_ids
+    token_id: int | None = Field(default=None, exclude=True)
 
 
 class LogprobsContentItem(BaseModel):

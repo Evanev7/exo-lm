@@ -10,7 +10,12 @@ from loguru import logger
 from mlx_lm.generate import generation_stream
 from mlx_lm.models.cache import RotatingKVCache
 from mlx_lm.sample_utils import make_logits_processors, make_sampler
-from mlx_lm.tokenizer_utils import StreamingDetokenizer, TokenizerWrapper
+from mlx_lm.tokenizer_utils import (
+    BPEStreamingDetokenizer,
+    SPMStreamingDetokenizer,
+    StreamingDetokenizer,
+    TokenizerWrapper,
+)
 
 from exo.api.types import (
     CompletionTokensDetails,
@@ -106,6 +111,34 @@ def _stop_sequences(task_params: TextGenerationTaskParams) -> list[str]:
     if isinstance(task_params.stop, str):
         return [task_params.stop]
     return task_params.stop
+
+
+class _ContinuingBPEStreamingDetokenizer(BPEStreamingDetokenizer):
+    """mlx-lm's BPE detokenizer, keeping the space its first text starts with"""
+
+    def _maybe_trim_space(self, current_text: str) -> str:
+        return current_text
+
+
+def reply_detokenizer(
+    tokenizer: TokenizerWrapper, task_params: TextGenerationTaskParams
+) -> StreamingDetokenizer:
+    """A reply's detokenizer. mlx-lm's drop the space a reply's first token starts with, as a
+    chat reply wants; a completion's text continues its prompt, and keeps it, as vLLM's
+    does (" woman", not "woman", after "she is always the"). A tokenizer with neither of
+    mlx-lm's SPM and BPE detokenizers decodes as it decodes."""
+    detokenizer: StreamingDetokenizer = tokenizer.detokenizer
+    if task_params.prompt is None:
+        return detokenizer
+    if type(detokenizer) is SPMStreamingDetokenizer:
+        detokenizer.trim_space = False
+    elif type(detokenizer) is BPEStreamingDetokenizer:
+        continuing = _ContinuingBPEStreamingDetokenizer.__new__(
+            _ContinuingBPEStreamingDetokenizer
+        )
+        continuing.__dict__.update(detokenizer.__dict__)
+        return continuing
+    return detokenizer
 
 
 @dataclass
@@ -263,7 +296,7 @@ class ExoBatchGenerator:
             task_params=task_params,
             all_prompt_tokens=all_prompt_tokens,
             prefix_hit_length=prefix_hit_length,
-            detokenizer=self.tokenizer.detokenizer,
+            detokenizer=reply_detokenizer(self.tokenizer, task_params),
             on_generation_token=on_generation_token,
             prefill_tps=_prefill_tps,
             prefix_cache_hit=prefix_cache_hit,
@@ -351,7 +384,7 @@ class ExoBatchGenerator:
             task_params=task_params,
             all_prompt_tokens=all_prompt_tokens,
             prefix_hit_length=0,
-            detokenizer=self.tokenizer.detokenizer,
+            detokenizer=reply_detokenizer(self.tokenizer, task_params),
             on_generation_token=on_generation_token,
             prefill_tps=prefill_tps,
             prompt_logprobs=prompt_logprobs,

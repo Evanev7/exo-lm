@@ -588,6 +588,7 @@ def extract_top_logprobs(
                 token=token_str,
                 logprob=token_logprob,
                 bytes=list(token_str.encode("utf-8")),
+                token_id=token_id,
             )
         )
 
