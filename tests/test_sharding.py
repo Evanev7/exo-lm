@@ -25,8 +25,11 @@ import pytest
 
 from exo.engine.models.family import Architecture
 from exo.engine.models.registry import FAMILIES
+from exo.engine.utils_mlx import load_checkpoint_tokenizer
+from exo.types.model import resolve_model
 from tests.asking import COMPLETION_LOGPROBS, chat_request, completion_request, ok
 from tests.batching import device_tolerance
+from tests.reference import natural_text
 from tests.server import ExoServer, ServerStartError, models_under_test
 from tests.test_batching import LATE_THRESHOLD_MARGIN, THRESHOLDS_BELOW
 from tests.tiny import MODEL_VOCABULARY_SIZE, tiny_marks, write_tiny_checkpoint
@@ -43,7 +46,11 @@ PIPELINE_XFAIL = {
 }
 # How far past a tiny checkpoint's last threshold its scored prompt goes
 SCORED_PROMPT_MARGIN = 2 * LATE_THRESHOLD_MARGIN
-# A served model's scored prompt: past the sliding windows of most
+# A served model's scored prompt: past the sliding windows of most. Its own text
+# (tests/reference.py's), as its tokenizer encodes it with its BOS, not random tokens: on
+# those a real model's first places are all but undetermined, and one rounding at the first
+# grows to another distribution by the last layer (NemoChonk Nano: its generated token
+# outside the prefill's five likeliest), where on text its two paths agree.
 SERVED_SCORED_PROMPT_TOKENS = 1024
 # How far a generated token's log-probability may be from what the prompt's prefill scored at
 # its place, in a tiny checkpoint. The prefill and the decode step that generates it run
@@ -77,6 +84,15 @@ def _scored_prompt(length: int) -> list[int]:
     return tokens
 
 
+def _served_scored_prompt(model: str) -> list[int]:
+    """The start of the natural text, as the served model's tokenizer encodes it"""
+    _, path = resolve_model(model)
+    tokens: list[int] = load_checkpoint_tokenizer(path).encode(
+        natural_text(), add_special_tokens=True
+    )
+    return tokens[:SERVED_SCORED_PROMPT_TOKENS]
+
+
 def _checkpoints() -> list[Any]:
     tiny = [
         pytest.param(
@@ -105,7 +121,7 @@ def checkpoint(
         return Checkpoint(
             under_test,
             logprob_tolerance=None,
-            scored_prompt=_scored_prompt(SERVED_SCORED_PROMPT_TOKENS),
+            scored_prompt=_served_scored_prompt(under_test),
         )
     # A directory whose name says nothing of the model: it is its config.json's model_type
     # that makes it its family's (tests/test_identification.py)
