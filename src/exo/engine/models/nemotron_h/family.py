@@ -37,7 +37,11 @@ FAMILY = ModelFamily(
                 "mamba_num_heads": 4,
                 "mamba_head_dim": 16,
                 "mamba_proj_bias": False,
-                "ssm_state_size": 8,
+                # A multiple of 32, not 8: mlx-lm's Metal SSM kernel, which takes every
+                # one-token step on a carried state on a GPU, gives each of its 32 threads
+                # ssm_state_size // 32 states, so with 8 it updated none of them (and
+                # the checkpoints have 128)
+                "ssm_state_size": 32,
                 "conv_kernel": 4,
                 "n_groups": 2,
                 "use_bias": False,
