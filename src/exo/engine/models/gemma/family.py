@@ -5,8 +5,11 @@ from exo.engine.models.gemma.sharding import Gemma4ShardingStrategy, pipeline_pa
 
 FAMILY = ModelFamily(
     name="gemma",
-    model_types=frozenset({"gemma4"}),
-    eos_rules=(EosRule(("gemma-4", "gemma-3"), (1, 106, 50)),),
+    # Gemma 3 (gemma3, its text-only gemma3_text, and gemma3n) is here for its EOS tokens
+    # alone: mlx-lm's classes run it, with no sharding of exo's.
+    model_types=frozenset({"gemma4", "gemma3", "gemma3_text", "gemma3n"}),
+    # 1 <eos>, 106 <end_of_turn>, and 50: generation_config.json's eos_token_id
+    eos_rules=(EosRule((1, 106, 50)),),
     architectures=(
         Architecture(
             model_type="gemma4",

@@ -35,15 +35,16 @@ from exo.engine.auto_parallel import (
 from exo.engine.constants import TRUST_REMOTE_CODE
 from exo.engine.models.registry import (
     ServedModel,
-    added_eos_tokens_for_model_id,
+    added_eos_tokens,
     architecture_for_model,
-    eos_token_ids_for_model_id,
+    checkpoint_model_type,
+    eos_rule_token_ids,
+    family_for_model_type,
     get_model_classes,
     tokenizer_loader_for,
 )
 from exo.engine.sharding.pipeline import get_inner_model, get_layers
 from exo.engine.types import Model
-from exo.types.common import ModelId
 from exo.types.model import ModelSpec
 from exo.types.runner_response import ModelLoadingResponse
 from exo.types.text_generation import ChatTemplateValue, TextGenerationTaskParams
@@ -177,64 +178,52 @@ def shard_and_load(
 
 
 def get_tokenizer(spec: ModelSpec) -> TokenizerWrapper:
-    return load_tokenizer_for_model_id(
-        spec.model_id, spec.model_path, trust_remote_code=spec.trust_remote_code
+    return load_checkpoint_tokenizer(
+        spec.model_path, trust_remote_code=spec.trust_remote_code
     )
 
 
-def get_eos_token_ids_for_model(model_id: ModelId) -> list[int] | None:
-    """
-    Get the EOS token IDs for a model based on its ID.
-
-    Some models require explicit EOS token configuration that isn't in their
-    tokenizer config. This function returns the known EOS token IDs for such models.
-
-    Args:
-        model_id: The HuggingFace model ID
-
-    Returns:
-        List of EOS token IDs, or None if the model uses standard tokenizer config
-    """
-    return eos_token_ids_for_model_id(model_id)
-
-
-def load_tokenizer_for_model_id(
-    model_id: ModelId, model_path: Path, *, trust_remote_code: bool = TRUST_REMOTE_CODE
+def load_checkpoint_tokenizer(
+    model_path: Path, *, trust_remote_code: bool = TRUST_REMOTE_CODE
 ) -> TokenizerWrapper:
-    """
-    Load tokenizer for a model given its ID and local path.
-
-    This is the core tokenizer loading logic, handling special cases for different
-    model families (Kimi, GLM, etc.) and transformers 5.x compatibility.
-
-    Args:
-        model_id: The HuggingFace model ID (e.g., "moonshotai/Kimi-K2-Instruct")
-        model_path: Local path where the model/tokenizer files are stored
-
-    Returns:
-        TokenizerWrapper instance configured for the model
-    """
-    eos_token_ids = get_eos_token_ids_for_model(model_id)
-
-    # e.g. Kimi uses a custom TikTokenTokenizer that transformers 5.x can't load via AutoTokenizer
-    tokenizer_loader = tokenizer_loader_for(model_id)
+    """The checkpoint's tokenizer, with the EOS tokens its family adds: loaded by the
+    family's tokenizer loader where it has one for the checkpoint (e.g. Kimi's remote-code
+    TikToken tokenizer, which transformers 5.x can't load through AutoTokenizer), by
+    mlx-lm's otherwise. The family is the one of the checkpoint's config.json model_type."""
+    model_type = checkpoint_model_type(model_path)
+    family = family_for_model_type(model_type)
+    tokenizer_loader = tokenizer_loader_for(family, model_type, model_path)
     if tokenizer_loader is not None:
-        tokenizer = tokenizer_loader.load(model_path, eos_token_ids)
+        tokenizer = tokenizer_loader.load(model_path)
     else:
-        # We should really consider going back to mlx lm load to get tokenizer
         tokenizer = load_tokenizer(
             model_path,
             tokenizer_config_extra={"trust_remote_code": trust_remote_code},
-            eos_token_ids=eos_token_ids,
         )
-    add_eos_tokens(tokenizer, added_eos_tokens_for_model_id(model_id))
-
+    add_eos_token_ids(tokenizer, eos_rule_token_ids(family, model_type))
+    add_eos_tokens(tokenizer, added_eos_tokens(family, model_type))
     return tokenizer
 
 
 class _AddedToken(Protocol):
     content: str
     special: bool
+
+
+def _added_tokens(tokenizer: TokenizerWrapper) -> Mapping[int, _AddedToken]:
+    return cast(Mapping[int, _AddedToken], tokenizer.added_tokens_decoder)
+
+
+def add_eos_token_ids(tokenizer: TokenizerWrapper, token_ids: tuple[int, ...]) -> None:
+    """Adds each id to the tokenizer's EOS tokens where the tokenizer has an added token at
+    it. Every control token a family's rule names is one; a tokenizer without them (a tiny
+    test checkpoint's, whose low ids are characters) keeps its own EOS tokens alone."""
+    if not token_ids:
+        return
+    added_tokens = _added_tokens(tokenizer)
+    for token_id in token_ids:
+        if token_id in added_tokens:
+            tokenizer.add_eos_token(str(token_id))
 
 
 def add_eos_tokens(
@@ -244,7 +233,7 @@ def add_eos_tokens(
     that special token at that id."""
     if not tokens:
         return
-    added_tokens = cast(Mapping[int, _AddedToken], tokenizer.added_tokens_decoder)
+    added_tokens = _added_tokens(tokenizer)
     for token_id, content in tokens:
         token = added_tokens.get(token_id)
         if token is not None and token.special and token.content == content:

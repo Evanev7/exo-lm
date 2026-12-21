@@ -11,7 +11,7 @@ from exo.engine.models.glm.glm_moe_dsa import Model as GlmMoeDsaModel
 from exo.engine.models.glm.glm_moe_dsa import (
     ModelArgs as GlmMoeDsaModelArgs,
 )
-from exo.engine.models.glm.reasoning import HOOK as REASONING_EFFORT_HOOK
+from exo.engine.models.glm.reasoning import GLM_5_2_HOOK, GLM_5_3_HOOK
 from exo.engine.models.glm.sharding import (
     GLM4MoeLiteShardingStrategy,
     Glm4MoeShardingStrategy,
@@ -23,10 +23,10 @@ FAMILY = ModelFamily(
     name="glm",
     model_types=frozenset({"glm4_moe", "glm4_moe_lite", "glm_moe_dsa", "glm5_next"}),
     eos_rules=(
-        # 154820: <|endoftext|>, 154827: <|user|>, 154829: <|observation|>
-        EosRule(("glm-5",), (154820, 154827, 154829)),
-        # For GLM-4.7 and older
-        EosRule(("glm",), (151336, 151329, 151338)),
+        # GLM-5.x: 154820: <|endoftext|>, 154827: <|user|>, 154829: <|observation|>
+        EosRule((154820, 154827, 154829), frozenset({"glm_moe_dsa", "glm5_next"})),
+        # GLM-4.7 and older
+        EosRule((151336, 151329, 151338), frozenset({"glm4_moe", "glm4_moe_lite"})),
     ),
     architectures=(
         # Also solar_open, whose mlx-lm module reuses this class.
@@ -196,5 +196,5 @@ FAMILY = ModelFamily(
             model_args_class=Glm5NextModelArgs,
         ),
     ),
-    reasoning_effort_hook=REASONING_EFFORT_HOOK,
+    reasoning_effort_hooks=(GLM_5_2_HOOK, GLM_5_3_HOOK),
 )

@@ -17,18 +17,12 @@ no switch), so a request that turns thinking off gets "low" and still reasons br
 Unset leaves the template's default.
 """
 
-from exo.engine.models.family import ReasoningEffortHook
+from exo.engine.models.family import ReasoningEffortHook, template_contains
 from exo.types.text_generation import (
     ReasoningEffort,
     TextGenerationTaskParams,
     resolve_reasoning_params,
 )
-
-# Substrings of the (lowercased) ids of the family's checkpoints, quantisations and
-# fine-tunes: mistralai/NemoChonk-Nano-95B-A7B-Preview, NemoChonk-Flash-422B-A24B-Preview,
-# mlx-community/NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp, .../Mistral-5-Nano-95B-MLX-64GB,
-# ... Not a bare "mistral-5", which other models' ids contain (Mistral-5-from-Mixtral-...).
-MODEL_ID_SUBSTRINGS = ("nemochonk", "mistral-5-nano", "mistral-5-flash")
 
 _EFFORT: dict[ReasoningEffort, str] = {
     "none": "low",
@@ -38,11 +32,6 @@ _EFFORT: dict[ReasoningEffort, str] = {
     "high": "high",
     "xhigh": "max",
 }
-
-
-def applies_to(task_params: TextGenerationTaskParams) -> bool:
-    model_id = task_params.model.lower()
-    return any(substring in model_id for substring in MODEL_ID_SUBSTRINGS)
 
 
 def template_effort(task_params: TextGenerationTaskParams) -> str | None:
@@ -60,7 +49,8 @@ def thinking_off_suffix(_task_params: TextGenerationTaskParams) -> str | None:
 
 
 HOOK = ReasoningEffortHook(
-    applies_to=applies_to,
+    # The template raises on nothing: it is told by the variable it reads
+    applies_to=template_contains("reasoning_effort"),
     template_effort=template_effort,
     thinking_off_suffix=thinking_off_suffix,
 )

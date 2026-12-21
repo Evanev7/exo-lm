@@ -1,10 +1,10 @@
 from typing import Any
 
-from exo.types.text_generation import TextGenerationTaskParams
+from exo.engine.models.family import template_contains
 
-
-def applies_to(task_params: TextGenerationTaskParams) -> bool:
-    return "gpt-oss" in task_params.model.lower()
+# For the Harmony templates, which render an assistant message's reasoning from its
+# `thinking`
+applies_to = template_contains("message.thinking")
 
 
 def prepare_template_messages(formatted_messages: list[dict[str, Any]]) -> None:

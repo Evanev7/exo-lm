@@ -11,17 +11,12 @@ from exo.engine.models.family import (
     PromptEncoder,
 )
 
-
-def _is_deepseek(normalized_model_id: str) -> bool:
-    return "deepseek" in normalized_model_id
-
-
-# DSML tool calls after the thinking block. Only for DeepSeek ids: GLM-5's mlx-lm class
-# subclasses V3.2's, but GLM-5 writes its tool calls in its own format.
+# DSML tool calls after the thinking block. Only for DeepSeek V3.2's own model_type: GLM-5's
+# mlx-lm class subclasses V3.2's, but GLM-5 writes its tool calls in its own format.
 DEEPSEEK_V32_OUTPUT_PARSER = OutputParser(
     parse=parse_deepseek_v32,
     after_thinking_parser=True,
-    applies_to_model_id=_is_deepseek,
+    model_types=frozenset({"deepseek_v32"}),
 )
 
 FAMILY = ModelFamily(
@@ -95,8 +90,9 @@ FAMILY = ModelFamily(
             },
         ),
     ),
+    # DeepSeek V3.2 ships no Jinja template; V3 and V3.1 render through theirs.
     prompt_encoder=PromptEncoder(
-        applies_to=prompt.applies_to,
+        model_types=frozenset({"deepseek_v32"}),
         encode=prompt.encode_prompt,
         # Chat mode and earlier turns open the assistant turn with a bare `</think>`.
         exact_think_tags=True,

@@ -68,8 +68,8 @@ def checkpoint(
     under_test: Architecture | str = request.param
     if isinstance(under_test, str):
         return Checkpoint(under_test, logprob_tolerance=None)
-    # A directory whose name says nothing of the model: families know their models by
-    # substrings of the id, which for a directory is its name
+    # A directory whose name says nothing of the model: it is its config.json's model_type
+    # that makes it its family's (tests/test_identification.py)
     directory = tmp_path_factory.mktemp(under_test.model_type) / "checkpoint"
     write_tiny_checkpoint(under_test, directory)
     return Checkpoint(str(directory), logprob_tolerance=TINY_LOGPROB_TOLERANCE)

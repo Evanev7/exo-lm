@@ -29,7 +29,6 @@ from mlx_lm.tokenizer_utils import TokenizerWrapper
 from mlx_lm.tokenizer_utils import load as load_mlx_lm_tokenizer
 
 from exo.engine.constants import TRUST_REMOTE_CODE
-from exo.types.common import ModelId
 
 # Modules tokenization_kimi.py imports relatively from its own folder: K2's tool
 # declarations, K3's XTML chat encoding.
@@ -38,11 +37,10 @@ _HELPER_MODULES = ("tool_declaration_ts", "encoding_k3")
 _XTML_TOKENS = ("<|open|>", "<|close|>", "<|sep|>", "<|end_of_msg|>")
 
 
-def applies_to(model_id: ModelId) -> bool:
-    # By id alone, which also catches models that merely name Kimi (e.g. a Qwen distill of
-    # K3): load_tokenizer hands those, which ship no tokenization_kimi.py, to mlx-lm.
-    lowered = model_id.lower()
-    return "kimi-k2" in lowered or "kimi-k3" in lowered
+def applies_to(model_path: Path) -> bool:
+    """For checkpoints that ship Kimi's remote-code tokenizer: a conversion with a Hugging
+    Face tokenizer.json in its place loads as any other."""
+    return (model_path / "tokenization_kimi.py").exists()
 
 
 def _load_helper_module(model_path: Path, name: str) -> None:
@@ -58,16 +56,13 @@ def _load_helper_module(model_path: Path, name: str) -> None:
     spec.loader.exec_module(module)
 
 
-def load_tokenizer(
-    model_path: Path, eos_token_ids: list[int] | None
-) -> TokenizerWrapper:
+def load_tokenizer(model_path: Path) -> TokenizerWrapper:
     tok_path = model_path / "tokenization_kimi.py"
     if not tok_path.exists():
         # Not Kimi's tokenizer: load it as exo loads any other
         return load_mlx_lm_tokenizer(
             model_path,
             tokenizer_config_extra={"trust_remote_code": TRUST_REMOTE_CODE},
-            eos_token_ids=eos_token_ids,
         )
 
     for name in _HELPER_MODULES:
@@ -96,7 +91,6 @@ def load_tokenizer(
     parser = importlib.import_module(f"mlx_lm.tool_parsers.{parser_name}")
     return TokenizerWrapper(
         hf_tokenizer,
-        eos_token_ids=eos_token_ids,
         tool_call_start=cast(str, parser.tool_call_start),
         tool_call_end=cast(str, parser.tool_call_end),
         tool_parser=cast(Callable[..., Any], parser.parse_tool_call),

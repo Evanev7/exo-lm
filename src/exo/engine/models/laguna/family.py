@@ -19,7 +19,7 @@ FAMILY = ModelFamily(
     eos_rules=(
         # 2 〈|EOS|〉, 24 </assistant>: config.json's eos_token_id. Laguna ends a turn with
         # </assistant>, and its tokenizer config names only 〈|EOS|〉.
-        EosRule(("/laguna-",), (2, 24)),
+        EosRule((2, 24)),
     ),
     architectures=(
         Architecture(

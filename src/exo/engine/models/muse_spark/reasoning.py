@@ -12,20 +12,18 @@ no documented prompt without a reasoning message), so the model can't reason les
 ``low``: exo's ``none`` (also what a request that turns thinking off resolves to) and
 ``minimal`` give ``low``, and such a request still gets a short reasoning message. Unset
 leaves the template's default.
+
+Glimmer 1.0 and 1.5 share a model_type: the hooks tell their templates apart, the effort
+hook by the message the Spark and 1.5 templates raise on another value, the kwargs hook by
+the variable 1.0's reads.
 """
 
-from exo.engine.models.family import ReasoningEffortHook, TemplateKwargsHook
+from exo.engine.models.family import (
+    ReasoningEffortHook,
+    TemplateKwargsHook,
+    template_contains,
+)
 from exo.types.text_generation import TextGenerationTaskParams
-
-# Substrings of the (lowercased) ids of the family's checkpoints, quantisations and
-# fine-tunes: meta-models/Muse-Spark-Open-816B-A42B, meta-models/Muse-Glimmer-30B,
-# meta-models/Muse-Glimmer-1.5-30B, mlx-community/Muse-Glimmer-1.5-30B-MLX-4bit, ...
-MODEL_ID_SUBSTRINGS = ("muse-spark", "muse-glimmer")
-
-
-def applies_to(task_params: TextGenerationTaskParams) -> bool:
-    model_id = task_params.model.lower()
-    return any(substring in model_id for substring in MODEL_ID_SUBSTRINGS)
 
 
 def template_effort(task_params: TextGenerationTaskParams) -> str | None:
@@ -49,8 +47,10 @@ def template_kwargs(task_params: TextGenerationTaskParams) -> dict[str, str]:
 
 
 HOOK = ReasoningEffortHook(
-    applies_to=applies_to,
+    applies_to=template_contains("Expected one of: low, medium, high, xhigh."),
     template_effort=template_effort,
     thinking_off_suffix=thinking_off_suffix,
 )
-KWARGS_HOOK = TemplateKwargsHook(applies_to=applies_to, kwargs=template_kwargs)
+KWARGS_HOOK = TemplateKwargsHook(
+    applies_to=template_contains("reasoning_strength"), kwargs=template_kwargs
+)

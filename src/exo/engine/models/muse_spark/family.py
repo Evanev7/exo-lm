@@ -16,7 +16,6 @@ from exo.engine.models.muse_spark.reasoning import (
 from exo.engine.models.muse_spark.reasoning import (
     KWARGS_HOOK as TEMPLATE_KWARGS_HOOK,
 )
-from exo.engine.models.muse_spark.reasoning import MODEL_ID_SUBSTRINGS
 from exo.engine.models.muse_spark.sharding import (
     MuseGlimmerShardingStrategy,
     MuseSparkShardingStrategy,
@@ -44,7 +43,7 @@ FAMILY = ModelFamily(
         # in Muse Spark and in Muse Glimmer 1.0 and 1.5. The tokenizer config names only
         # <|end_of_text|>, and a turn ends with <|eot|> (<|eom|> ends a message within the
         # turn: reasoning, a preamble, one tool call).
-        EosRule(MODEL_ID_SUBSTRINGS, (200001, 200008)),
+        EosRule((200001, 200008)),
     ),
     architectures=(
         # mlx-lm's muse_spark is the text model, with the checkpoint's vision tower (exo
@@ -137,6 +136,6 @@ FAMILY = ModelFamily(
             model_args_class=MuseGlimmerModelArgs,
         ),
     ),
-    reasoning_effort_hook=REASONING_EFFORT_HOOK,
-    template_kwargs_hook=TEMPLATE_KWARGS_HOOK,
+    reasoning_effort_hooks=(REASONING_EFFORT_HOOK,),
+    template_kwargs_hooks=(TEMPLATE_KWARGS_HOOK,),
 )

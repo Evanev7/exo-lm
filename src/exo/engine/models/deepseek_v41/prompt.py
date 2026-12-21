@@ -16,12 +16,6 @@ _EFFORT: dict[str, str | int] = {
 }
 
 
-def applies_to(task_params: TextGenerationTaskParams) -> bool:
-    """For a loaded model with no model_type: this family's model has one, so its encoder
-    is picked by model_types and this is not asked."""
-    return "deepseek-v4.1" in task_params.model.lower()
-
-
 def reasoning_effort(task_params: TextGenerationTaskParams) -> str | int | None:
     effort = task_params.reasoning_effort
     if effort is None or effort == "none":

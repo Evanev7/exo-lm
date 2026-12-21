@@ -17,7 +17,8 @@ from exo.engine.models.gpt_oss.sharding import (
 FAMILY = ModelFamily(
     name="gpt_oss",
     model_types=frozenset({"gpt_oss"}),
-    eos_rules=(EosRule(("gpt-oss",), (200002, 200012)),),
+    # 200002 <|return|>, 200012 <|call|>
+    eos_rules=(EosRule((200002, 200012)),),
     architectures=(
         Architecture(
             model_type="gpt_oss",
@@ -49,7 +50,9 @@ FAMILY = ModelFamily(
             ),
         ),
     ),
-    template_messages_hook=TemplateMessagesHook(
-        applies_to=prompt.applies_to, prepare=prompt.prepare_template_messages
+    template_messages_hooks=(
+        TemplateMessagesHook(
+            applies_to=prompt.applies_to, prepare=prompt.prepare_template_messages
+        ),
     ),
 )

@@ -3,11 +3,6 @@ from typing import Any
 
 from exo.types.text_generation import TextGenerationTaskParams
 
-
-def applies_to(task_params: TextGenerationTaskParams) -> bool:
-    return "deepseek-v4" in task_params.model.lower()
-
-
 # The release builds (DeepSeek-V4-Flash-0731, DeepSeek-V4-Pro-0813) were trained with
 # three reasoning-effort prompts: "low" (the default, no prompt), "high" and "max". The
 # preview builds (2026-04) know one, the text the release encoder renders for "high".

@@ -12,16 +12,11 @@ refuses, and leaves an unset level to a default that does not think, where Hy4-f
 does.
 """
 
-from exo.engine.models.family import ReasoningEffortHook
-from exo.engine.models.hy_v4.model_ids import is_hy4_flash_model_id
+from exo.engine.models.family import ReasoningEffortHook, template_contains
 from exo.types.text_generation import (
     TextGenerationTaskParams,
     resolve_reasoning_params,
 )
-
-
-def applies_to(task_params: TextGenerationTaskParams) -> bool:
-    return is_hy4_flash_model_id(task_params.model)
 
 
 def template_effort(task_params: TextGenerationTaskParams) -> str | None:
@@ -45,7 +40,8 @@ def thinking_off_suffix(_task_params: TextGenerationTaskParams) -> str | None:
 
 
 HOOK = ReasoningEffortHook(
-    applies_to=applies_to,
+    # The message the template raises on any other value
+    applies_to=template_contains("should be no_think/high"),
     template_effort=template_effort,
     thinking_off_suffix=thinking_off_suffix,
 )

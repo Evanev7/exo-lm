@@ -1,12 +1,20 @@
 """The model families: their checkpoints' model_types and EOS tokens, sharding, prompt
-encoders, output parsers, tokenizer loaders and family-provided model classes. `identify`
-asks them all what a loaded model is, once.
+encoders, output parsers, tokenizer loaders and family-provided model classes.
+
+A checkpoint's family is the one whose model_types has its config.json's top-level
+model_type, read before anything loads (`family_for_checkpoint`); its tokenizer loader and
+EOS tokens are the family's, and `identify` asks the family, once, which of its prompt
+encoder and template hooks apply, by that model_type and the tokenizer's chat template. The
+architecture (sharding, output parser) is the one registered for the loaded model's class.
+The model's id is never asked: it is only shown.
 """
 
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, cast, final
 
 from mlx import nn
+from mlx_lm.tokenizer_utils import TokenizerWrapper
 from mlx_lm.utils import (
     _get_classes as mlx_lm_get_classes,
 )
@@ -18,6 +26,7 @@ from exo.engine.models.family import (
     Architecture,
     ModelClasses,
     ModelFamily,
+    OutputParser,
     PromptEncoder,
     ReasoningEffortHook,
     TemplateKwargsHook,
@@ -44,10 +53,10 @@ from exo.engine.models.qwen3.family import FAMILY as QWEN3
 from exo.engine.models.step.family import FAMILY as STEP
 from exo.engine.models.trinity.family import FAMILY as TRINITY
 from exo.types.common import ModelId
-from exo.types.text_generation import TextGenerationTaskParams
+from exo.types.model import read_config
 
-# Rules that match on the model id (EOS ids, prompt encoders, tokenizer loaders) are tried
-# family by family in this order, first match wins.
+# Every family exo knows. A checkpoint's is found by its model_type, which no two share, so
+# their order is only the order the tests run them in.
 FAMILIES: tuple[ModelFamily, ...] = (
     KIMI,
     GLM,
@@ -74,9 +83,30 @@ FAMILIES: tuple[ModelFamily, ...] = (
 )
 
 
+def _rule_model_types(family: ModelFamily) -> list[frozenset[str]]:
+    """The model_types the family's rules name, each of which must be the family's own."""
+    rules: list[frozenset[str]] = [rule.model_types for rule in family.eos_rules]
+    rules += [rule.model_types for rule in family.added_eos_tokens]
+    if family.tokenizer_loader is not None:
+        rules.append(family.tokenizer_loader.model_types)
+    if family.prompt_encoder is not None:
+        rules.append(family.prompt_encoder.model_types)
+    rules += [
+        architecture.output_parser.model_types
+        for architecture in family.architectures
+        if architecture.output_parser is not None
+    ]
+    return rules
+
+
 def _families_by_model_type() -> dict[str, ModelFamily]:
     by_model_type: dict[str, ModelFamily] = {}
     for family in FAMILIES:
+        for model_types in _rule_model_types(family):
+            assert model_types <= family.model_types, (
+                f"{sorted(model_types - family.model_types)} are not among "
+                f"{family.name}'s model_types"
+            )
         for model_type in family.model_types:
             assert model_type not in by_model_type, (
                 f"model_type {model_type} is in two families"
@@ -88,34 +118,76 @@ def _families_by_model_type() -> dict[str, ModelFamily]:
 _FAMILIES_BY_MODEL_TYPE = _families_by_model_type()
 
 
+def family_for_model_type(model_type: str | None) -> ModelFamily | None:
+    """The family whose model_types has this config.json model_type, if one has."""
+    return None if model_type is None else _FAMILIES_BY_MODEL_TYPE.get(model_type)
+
+
+def checkpoint_model_type(model_path: Path) -> str | None:
+    """The top-level model_type of the checkpoint's config.json. Not the loaded model's:
+    mlx-lm merges a text_config over the top level, so that e.g. Muse Glimmer
+    (muse_glimmer) loads as muse_glimmer_text, and remaps others (Kimi K2's kimi_k2 loads as
+    deepseek_v3)."""
+    model_type = read_config(model_path).get("model_type")
+    return model_type if isinstance(model_type, str) else None
+
+
+def family_for_checkpoint(model_path: Path) -> ModelFamily | None:
+    """The checkpoint's family, by its config.json's top-level model_type; None for a
+    model_type no family has, which is served by the generic path."""
+    return family_for_model_type(checkpoint_model_type(model_path))
+
+
 def fast_synch_allowed(model_type: str | None) -> bool:
     """Whether a checkpoint of this config.json model_type may run with MLX's fast synch."""
-    family = _FAMILIES_BY_MODEL_TYPE.get(model_type) if model_type is not None else None
+    family = family_for_model_type(model_type)
     return family is None or family.fast_synch
 
 
-def eos_token_ids_for_model_id(model_id: str) -> list[int] | None:
-    model_id_lower = model_id.lower()
-    for family in FAMILIES:
-        for rule in family.eos_rules:
-            if any(
-                substring in model_id_lower for substring in rule.model_id_substrings
-            ):
-                return list(rule.eos_token_ids)
-    return None
+def _admits(model_types: frozenset[str], model_type: str | None) -> bool:
+    """Whether a family's rule for these model_types (empty: all of them) is for the
+    checkpoint."""
+    return not model_types or model_type in model_types
 
 
-def added_eos_tokens_for_model_id(model_id: str) -> tuple[tuple[int, str], ...]:
-    """(token id, token) of the EOS tokens to add to the tokenizer's own where the
-    tokenizer has them."""
-    model_id_lower = model_id.lower()
-    for family in FAMILIES:
-        for rule in family.added_eos_tokens:
-            if any(
-                substring in model_id_lower for substring in rule.model_id_substrings
-            ):
-                return rule.tokens
+def eos_rule_token_ids(
+    family: ModelFamily | None, model_type: str | None
+) -> tuple[int, ...]:
+    """The EOS token ids of the family's first rule for the checkpoint's model_type, to add
+    to the tokenizer's own where the tokenizer has them."""
+    if family is None:
+        return ()
+    for rule in family.eos_rules:
+        if _admits(rule.model_types, model_type):
+            return rule.eos_token_ids
     return ()
+
+
+def added_eos_tokens(
+    family: ModelFamily | None, model_type: str | None
+) -> tuple[tuple[int, str], ...]:
+    """(token id, token) of the EOS tokens to add to the tokenizer's own where the
+    tokenizer has them, from the family's first rule for the checkpoint's model_type."""
+    if family is None:
+        return ()
+    for rule in family.added_eos_tokens:
+        if _admits(rule.model_types, model_type):
+            return rule.tokens
+    return ()
+
+
+def tokenizer_loader_for(
+    family: ModelFamily | None, model_type: str | None, model_path: Path
+) -> TokenizerLoader | None:
+    """The family's tokenizer loader, if it has one for this checkpoint."""
+    loader = None if family is None else family.tokenizer_loader
+    if (
+        loader is not None
+        and _admits(loader.model_types, model_type)
+        and loader.applies_to(model_path)
+    ):
+        return loader
+    return None
 
 
 def _architectures_by_class() -> dict[type[nn.Module], Architecture]:
@@ -167,10 +239,14 @@ def get_model_classes(config: dict[str, Any]) -> tuple[type[nn.Module], type]:
 @dataclass(frozen=True)
 class ServedModel:
     """What the loaded model is, as far as running requests on it goes: decided once, when it
-    is loaded, from its id, its config.json model_type and the class it loaded as."""
+    is loaded, from its family, its config.json model_type, the class it loaded as and its
+    tokenizer's chat template."""
 
+    # Only shown (in responses and logs): nothing is decided by it.
     model_id: ModelId
     architecture: Architecture | None
+    # The architecture's output parser, where it is for the checkpoint's model_type
+    output_parser: OutputParser | None
     # Renders the prompt in place of the tokenizer's chat template
     prompt_encoder: PromptEncoder | None
     template_messages_hooks: tuple[TemplateMessagesHook, ...]
@@ -182,64 +258,70 @@ class ServedModel:
     keeps_think_tags: bool
 
 
-# model_types whose architecture renders exact think tags through its Jinja chat template.
-_EXACT_THINK_TAG_MODEL_TYPES = frozenset(
-    architecture.model_type
-    for family in FAMILIES
-    for architecture in family.architectures
-    if architecture.exact_think_tags
-)
+def chat_template_of(tokenizer: TokenizerWrapper) -> str | None:
+    """The tokenizer's Jinja chat template, the one it renders with by default; None for a
+    tokenizer that renders without one (in Python, or not at all)."""
+    template = cast(object, getattr(tokenizer, "chat_template", None))
+    if isinstance(template, dict):
+        # Named templates: transformers renders the one named default unless asked
+        template = cast(dict[str, object], template).get("default")
+    return template if isinstance(template, str) else None
 
 
-def identify(model_id: ModelId, model: nn.Module) -> ServedModel:
-    """Find what the families say of the model. Their rules are tried family by family, in
-    FAMILIES' order. Most ask a request for its model's id; every request here is for this
-    model, so they are asked once."""
-    model_type: object = getattr(model, "model_type", None)  # mlx-lm models keep it
-    request = TextGenerationTaskParams(model=model_id, input=[])
-
-    def encodes(encoder: PromptEncoder | None) -> bool:
-        if encoder is None:
-            return False
-        # An encoder that lists model_types is picked by the loaded model's type alone
-        if encoder.model_types and isinstance(model_type, str):
-            return model_type in encoder.model_types
-        return encoder.applies_to(request)
-
-    encoder = next(
-        (f.prompt_encoder for f in FAMILIES if encodes(f.prompt_encoder)), None
-    )
+def identify(
+    family: ModelFamily | None,
+    model: nn.Module,
+    tokenizer: TokenizerWrapper,
+    *,
+    model_type: str | None,
+    model_id: ModelId,
+) -> ServedModel:
+    """What the family says of the loaded model: its prompt encoder and template hooks,
+    chosen by the checkpoint's config.json model_type (top level, as family_for_checkpoint
+    read it) and the tokenizer's chat template. The architecture is the one registered for
+    the model's class. A checkpoint of no family gets none of a family's rules."""
+    architecture = architecture_for_model(model)
+    output_parser = None if architecture is None else architecture.output_parser
+    if output_parser is not None and not _admits(output_parser.model_types, model_type):
+        output_parser = None
+    if family is None or model_type is None:
+        return ServedModel(
+            model_id=model_id,
+            architecture=architecture,
+            output_parser=output_parser,
+            prompt_encoder=None,
+            template_messages_hooks=(),
+            reasoning_effort_hook=None,
+            template_kwargs_hooks=(),
+            keeps_think_tags=architecture is not None and architecture.exact_think_tags,
+        )
+    template = chat_template_of(tokenizer)
+    encoder = family.prompt_encoder
+    if encoder is not None and model_type not in encoder.model_types:
+        encoder = None
     return ServedModel(
         model_id=model_id,
-        architecture=architecture_for_model(model),
+        architecture=architecture,
+        output_parser=output_parser,
         prompt_encoder=encoder,
         keeps_think_tags=(encoder is not None and encoder.exact_think_tags)
-        or model_type in _EXACT_THINK_TAG_MODEL_TYPES,
+        or (architecture is not None and architecture.exact_think_tags),
         template_messages_hooks=tuple(
-            f.template_messages_hook
-            for f in FAMILIES
-            if f.template_messages_hook and f.template_messages_hook.applies_to(request)
+            hook
+            for hook in family.template_messages_hooks
+            if hook.applies_to(model_type, template)
         ),
         reasoning_effort_hook=next(
             (
-                f.reasoning_effort_hook
-                for f in FAMILIES
-                if f.reasoning_effort_hook
-                and f.reasoning_effort_hook.applies_to(request)
+                hook
+                for hook in family.reasoning_effort_hooks
+                if hook.applies_to(model_type, template)
             ),
             None,
         ),
         template_kwargs_hooks=tuple(
-            f.template_kwargs_hook
-            for f in FAMILIES
-            if f.template_kwargs_hook and f.template_kwargs_hook.applies_to(request)
+            hook
+            for hook in family.template_kwargs_hooks
+            if hook.applies_to(model_type, template)
         ),
     )
-
-
-def tokenizer_loader_for(model_id: ModelId) -> TokenizerLoader | None:
-    for family in FAMILIES:
-        loader = family.tokenizer_loader
-        if loader is not None and loader.applies_to(model_id):
-            return loader
-    return None

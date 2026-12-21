@@ -47,8 +47,8 @@ class SamplingDefaults(FrozenModel):
 class ModelSpec(FrozenModel):
     """The model, and the part of it this rank runs."""
 
-    # The model's Hugging Face id. Model families are recognised by it (a tokenizer, extra
-    # end-of-sequence tokens), so it must be the model's own even when it is served by another name.
+    # The model's Hugging Face id, or its directory's name: shown, never asked what the model
+    # is (its family is its config.json model_type's).
     model_id: ModelId
     model_path: Path
     n_layers: int

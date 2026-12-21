@@ -12,18 +12,12 @@ from exo.engine.models.family import (
 from exo.engine.models.hy_v3.tokenizer import load_tokenizer as load_hy_tokenizer
 from exo.engine.models.hy_v4.model import Model as HyV4FlashModel
 from exo.engine.models.hy_v4.model import ModelArgs as HyV4FlashModelArgs
-from exo.engine.models.hy_v4.model_ids import is_hy4_flash_model_id
 from exo.engine.models.hy_v4.reasoning import HOOK as REASONING_EFFORT_HOOK
 from exo.engine.models.hy_v4.sharding import HyV4FlashShardingStrategy
-from exo.types.common import ModelId
 
 
 def _attach_engram_tables(model: nn.Module, model_path: Path) -> None:
     cast(HyV4FlashModel, model).attach_engram_tables(model_path)
-
-
-def _is_hy4_flash(model_id: ModelId) -> bool:
-    return is_hy4_flash_model_id(model_id)
 
 
 # exo's mlx-lm has no hy_v4_flash: model.py is a port of transformers' (an unmerged pull
@@ -133,6 +127,6 @@ FAMILY = ModelFamily(
             model_args_class=HyV4FlashModelArgs,
         ),
     ),
-    reasoning_effort_hook=REASONING_EFFORT_HOOK,
-    tokenizer_loader=TokenizerLoader(applies_to=_is_hy4_flash, load=load_hy_tokenizer),
+    reasoning_effort_hooks=(REASONING_EFFORT_HOOK,),
+    tokenizer_loader=TokenizerLoader(load=load_hy_tokenizer),
 )

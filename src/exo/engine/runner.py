@@ -20,7 +20,11 @@ from loguru import logger
 
 from exo.engine.cache import KVPrefixCache
 from exo.engine.context_length import read_model_context_length
-from exo.engine.models.registry import identify
+from exo.engine.models.registry import (
+    checkpoint_model_type,
+    family_for_model_type,
+    identify,
+)
 from exo.engine.progress import progress
 from exo.engine.ranks import Mailbox
 from exo.engine.scheduler import BatchGenerator, Emit
@@ -119,6 +123,13 @@ def load_engine(
     """Load this rank's shard of the model and warm it up. With a group, every rank must be
     here at once: loading and warming up are collective. Reports its stages, and the weights
     as they load, to exo.engine.progress."""
+    # What the checkpoint is, from its config.json, before anything of it loads
+    model_type = checkpoint_model_type(spec.model_path)
+    family = family_for_model_type(model_type)
+    logger.info(
+        f"{spec.model_id}: model_type {model_type}, "
+        + (f"family {family.name}" if family is not None else "no family")
+    )
     progress.stage("weights")
     progress.load(0, spec.weights_bytes)
     loading = load_mlx_items(spec, group)
@@ -147,7 +158,9 @@ def load_engine(
         )
     logger.info(f"Tool calling: {tool_parser is not None}")
 
-    served = identify(spec.model_id, model)
+    served = identify(
+        family, model, tokenizer, model_type=model_type, model_id=spec.model_id
+    )
     engine = BatchGenerator(
         model=model,
         tokenizer=tokenizer,

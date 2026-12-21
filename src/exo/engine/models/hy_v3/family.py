@@ -48,8 +48,6 @@ FAMILY = ModelFamily(
             model_args_class=HyV3ModelArgs,
         ),
     ),
-    reasoning_effort_hook=REASONING_EFFORT_HOOK,
-    tokenizer_loader=TokenizerLoader(
-        applies_to=tokenizer.applies_to, load=tokenizer.load_tokenizer
-    ),
+    reasoning_effort_hooks=(REASONING_EFFORT_HOOK,),
+    tokenizer_loader=TokenizerLoader(load=tokenizer.load_tokenizer),
 )

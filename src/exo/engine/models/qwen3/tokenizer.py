@@ -20,13 +20,7 @@ from pathlib import Path
 from mlx_lm.tokenizer_utils import TokenizerWrapper
 from mlx_lm.tokenizer_utils import load as load_hf_tokenizer
 
-from exo.types.common import ModelId
-
 COMPAT_DIRECTORY = "tokenizer-compat"
-
-
-def applies_to(model_id: ModelId) -> bool:
-    return "qwen4" in model_id.lower()
 
 
 def tokenizer_directory(model_path: Path) -> Path:
@@ -41,11 +35,7 @@ def tokenizer_directory(model_path: Path) -> Path:
     )
 
 
-def load_tokenizer(
-    model_path: Path, eos_token_ids: list[int] | None
-) -> TokenizerWrapper:
+def load_tokenizer(model_path: Path) -> TokenizerWrapper:
     return load_hf_tokenizer(
-        tokenizer_directory(model_path),
-        {"trust_remote_code": False},
-        eos_token_ids=eos_token_ids,
+        tokenizer_directory(model_path), {"trust_remote_code": False}
     )

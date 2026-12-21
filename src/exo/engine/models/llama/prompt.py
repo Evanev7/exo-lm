@@ -9,24 +9,12 @@ right after it, as the model writes them: a call, then its ipython result.
 
 from typing import Any, cast
 
-from exo.types.text_generation import TextGenerationTaskParams
+from exo.engine.models.family import template_contains
 
-# Llama 3.x checkpoints by (lowercased) model id: Meta's 3.0-3.3 and conversions or
-# fine-tunes that keep the name, e.g. mlx-community/Llama-3.2-3B-Instruct-4bit and
-# mlx-community/Meta-Llama-3.1-8B-Instruct-4bit. ("llama-3." rather than "llama-3", which
-# would also match a "...llama-3b" id.)
-LLAMA_3_MODEL_ID_SUBSTRINGS = ("llama-3.", "llama-3-")
-
-# Llama 3.x checkpoints with a chat template of their own that renders several calls in
-# one message (<TOOLCALL>[...]).
-_OWN_TOOL_FORMAT = ("nemotron-nano",)
-
-
-def applies_to(task_params: TextGenerationTaskParams) -> bool:
-    model_id = task_params.model.lower()
-    return any(
-        substring in model_id for substring in LLAMA_3_MODEL_ID_SUBSTRINGS
-    ) and not any(substring in model_id for substring in _OWN_TOOL_FORMAT)
+# For the templates that raise on more than one call, whatever the checkpoint is called: a
+# Llama 3.x fine-tune with a template of its own that renders several calls in one message
+# (Nemotron Nano's <TOOLCALL>[...]) keeps its history as it is.
+applies_to = template_contains("This model only supports single tool-calls at once!")
 
 
 def _tool_calls(message: dict[str, Any]) -> list[dict[str, Any]]:

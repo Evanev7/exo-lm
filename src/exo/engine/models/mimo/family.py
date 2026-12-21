@@ -22,10 +22,7 @@ FAMILY = ModelFamily(
     name="mimo",
     model_types=frozenset({"mimo_v2", "mimo_v2_flash"}),
     added_eos_tokens=(
-        AddedEosTokens(
-            ("mimo-v2",),
-            ((151643, "<|endoftext|>"), (151672, "<|mimo_audio_eod|>")),
-        ),
+        AddedEosTokens(((151643, "<|endoftext|>"), (151672, "<|mimo_audio_eod|>"))),
     ),
     architectures=(
         Architecture(
@@ -94,7 +91,5 @@ FAMILY = ModelFamily(
             model_args_class=MiMoV2ModelArgs,
         ),
     ),
-    tokenizer_loader=TokenizerLoader(
-        applies_to=tokenizer.applies_to, load=tokenizer.load_tokenizer
-    ),
+    tokenizer_loader=TokenizerLoader(load=tokenizer.load_tokenizer),
 )

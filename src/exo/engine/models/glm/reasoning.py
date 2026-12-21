@@ -8,35 +8,22 @@ value as "Reasoning Effort: Max":
 - GLM-5.3 and GLM-5.3-Flash: "low" / "high" -> Low / High; anything else -> Max. There is
   no ``enable_thinking`` switch: the generation prompt always opens ``<think>``.
 
+Each hook is for the template whose effort line it was written for, told apart by the test
+that line makes of ``reasoning_effort``. GLM-4.x templates have no effort line, and get no
+hook.
+
 A request that only turns thinking on (``enable_thinking=True`` without a level) runs at
 High, as "medium" does; without the mapping it would run at the templates' default, Max.
 """
 
-from typing import Literal
-
-from exo.engine.models.family import ReasoningEffortHook
+from exo.engine.models.family import ReasoningEffortHook, template_contains
 from exo.types.text_generation import TextGenerationTaskParams
 
-GlmReasoningTemplate = Literal["glm-5.2", "glm-5.3"]
 
-
-def _template(task_params: TextGenerationTaskParams) -> GlmReasoningTemplate | None:
-    model = task_params.model.lower()
-    if "glm-5.3" in model:
-        return "glm-5.3"
-    if "glm-5.2" in model:
-        return "glm-5.2"
-    return None
-
-
-def applies_to(task_params: TextGenerationTaskParams) -> bool:
-    return _template(task_params) is not None
-
-
-def template_effort(task_params: TextGenerationTaskParams) -> str | None:
+def _effort(task_params: TextGenerationTaskParams, has_low: bool) -> str | None:
     """None or xhigh -> the template's default (Max); medium/high -> High; none,
-    minimal, low -> Low on GLM-5.3 (GLM-5.2 has no Low, so High). A request that only
-    turns thinking on counts as medium (High)."""
+    minimal, low -> Low where the template has it (GLM-5.2's has not: High). A request that
+    only turns thinking on counts as medium (High)."""
     effort = task_params.reasoning_effort
     if effort is None and task_params.enable_thinking is True:
         effort = "medium"
@@ -46,17 +33,35 @@ def template_effort(task_params: TextGenerationTaskParams) -> str | None:
         case "medium" | "high":
             return "high"
         case "none" | "minimal" | "low":
-            return "low" if _template(task_params) == "glm-5.3" else "high"
+            return "low" if has_low else "high"
 
 
-def thinking_off_suffix(task_params: TextGenerationTaskParams) -> str | None:
+def _glm_5_2_effort(task_params: TextGenerationTaskParams) -> str | None:
+    return _effort(task_params, has_low=False)
+
+
+def _glm_5_3_effort(task_params: TextGenerationTaskParams) -> str | None:
+    return _effort(task_params, has_low=True)
+
+
+def _no_suffix(_task_params: TextGenerationTaskParams) -> str | None:
+    # GLM-5.2's template turns thinking off itself (enable_thinking=false)
+    return None
+
+
+def _close_thinking(_task_params: TextGenerationTaskParams) -> str | None:
     """GLM-5.3 has no non-thinking mode in its template: close the reasoning block the
     way GLM-5.2's template does for enable_thinking=false (``<think></think>``)."""
-    return "</think>" if _template(task_params) == "glm-5.3" else None
+    return "</think>"
 
 
-HOOK = ReasoningEffortHook(
-    applies_to=applies_to,
-    template_effort=template_effort,
-    thinking_off_suffix=thinking_off_suffix,
+GLM_5_2_HOOK = ReasoningEffortHook(
+    applies_to=template_contains("reasoning_effort == 'high'"),
+    template_effort=_glm_5_2_effort,
+    thinking_off_suffix=_no_suffix,
+)
+GLM_5_3_HOOK = ReasoningEffortHook(
+    applies_to=template_contains("reasoning_effort in ['low', 'high']"),
+    template_effort=_glm_5_3_effort,
+    thinking_off_suffix=_close_thinking,
 )

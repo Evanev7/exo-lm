@@ -87,6 +87,6 @@ FAMILY = ModelFamily(
             ),
         ),
     ),
-    reasoning_effort_hook=REASONING_EFFORT_HOOK,
-    template_kwargs_hook=TEMPLATE_KWARGS_HOOK,
+    reasoning_effort_hooks=(REASONING_EFFORT_HOOK,),
+    template_kwargs_hooks=(TEMPLATE_KWARGS_HOOK,),
 )

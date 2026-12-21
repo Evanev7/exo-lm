@@ -11,21 +11,19 @@
     instead; exo leaves thinking on at the adaptive default.)
   - M3.1's template has no switch: exo ends the generation prompt with ``</mm:think>``,
     the prefix its system prompt names for thinking disabled.
+
+So the effort hook is for templates that read ``reasoning_effort`` (M3.1's), and the
+kwargs hook for those that read ``thinking_mode`` (M3's).
 """
 
-from exo.engine.models.family import ReasoningEffortHook, TemplateKwargsHook
+from exo.engine.models.family import (
+    ReasoningEffortHook,
+    TemplateKwargsHook,
+    template_contains,
+)
 from exo.types.text_generation import TextGenerationTaskParams
 
 THINKING_OFF_SUFFIX = "</mm:think>"
-
-
-def applies_to(task_params: TextGenerationTaskParams) -> bool:
-    return "minimax-m3" in task_params.model.lower()
-
-
-def _has_thinking_mode(task_params: TextGenerationTaskParams) -> bool:
-    """M3's template has a thinking_mode switch; M3.1's doesn't."""
-    return "minimax-m3.1" not in task_params.model.lower()
 
 
 def template_effort(task_params: TextGenerationTaskParams) -> str | None:
@@ -42,19 +40,22 @@ def template_effort(task_params: TextGenerationTaskParams) -> str | None:
             return task_params.reasoning_effort
 
 
-def thinking_off_suffix(task_params: TextGenerationTaskParams) -> str | None:
-    return None if _has_thinking_mode(task_params) else THINKING_OFF_SUFFIX
+def thinking_off_suffix(_task_params: TextGenerationTaskParams) -> str | None:
+    # M3.1's template has no thinking switch
+    return THINKING_OFF_SUFFIX
 
 
 def template_kwargs(task_params: TextGenerationTaskParams) -> dict[str, str]:
-    if task_params.enable_thinking is False and _has_thinking_mode(task_params):
+    if task_params.enable_thinking is False:
         return {"thinking_mode": "disabled"}
     return {}
 
 
 HOOK = ReasoningEffortHook(
-    applies_to=applies_to,
+    applies_to=template_contains("reasoning_effort"),
     template_effort=template_effort,
     thinking_off_suffix=thinking_off_suffix,
 )
-KWARGS_HOOK = TemplateKwargsHook(applies_to=applies_to, kwargs=template_kwargs)
+KWARGS_HOOK = TemplateKwargsHook(
+    applies_to=template_contains("thinking_mode"), kwargs=template_kwargs
+)

@@ -71,7 +71,7 @@ FAMILY = ModelFamily(
             },
         ),
     ),
-    reasoning_effort_hook=reasoning.HOOK,
+    reasoning_effort_hooks=(reasoning.HOOK,),
     model_classes=(
         ModelClasses(
             model_type="mistral_large4", model_class=Model, model_args_class=ModelArgs

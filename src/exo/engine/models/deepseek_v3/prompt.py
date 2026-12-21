@@ -3,10 +3,6 @@ from typing import Any
 from exo.types.text_generation import TextGenerationTaskParams
 
 
-def applies_to(task_params: TextGenerationTaskParams) -> bool:
-    return "deepseek-v3.2" in task_params.model.lower()
-
-
 def encode_prompt(
     formatted_messages: list[dict[str, Any]], task_params: TextGenerationTaskParams
 ) -> str:

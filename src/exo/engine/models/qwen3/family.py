@@ -22,7 +22,7 @@ from exo.engine.models.qwen3.qwen4_exp import (
 )
 from exo.engine.models.qwen3.qwen4_moe import Model as Qwen4MoeModel
 from exo.engine.models.qwen3.qwen4_moe import ModelArgs as Qwen4MoeModelArgs
-from exo.engine.models.qwen3.reasoning import HOOK as REASONING_EFFORT_HOOK
+from exo.engine.models.qwen3.reasoning import QWEN3_8_HOOK, QWEN4_HOOK
 from exo.engine.models.qwen3.sharding import (
     Qwen4ExpShardingStrategy,
     QwenShardingStrategy,
@@ -56,16 +56,8 @@ FAMILY = ModelFamily(
         # (<|endoftext|>). Qwen4-35B-A3B's tokenizer ends on <|im_end|> alone;
         # generation_config.json lists both.
         EosRule(
-            (
-                "qwen3.5",
-                "qwen-3.5",
-                "qwen3.6",
-                "qwen-3.6",
-                "qwen3.8",
-                "qwen-3.8",
-                "qwen4",
-            ),
             (248046, 248044),
+            frozenset({"qwen3_5", "qwen3_5_moe", "qwen4_exp", "qwen4_moe"}),
         ),
     ),
     architectures=(
@@ -346,10 +338,10 @@ FAMILY = ModelFamily(
     ),
     # Qwen3.8's template rejects reasoning_effort values other than xhigh/medium/low,
     # Qwen4's other than xhigh/high/low/off
-    reasoning_effort_hook=REASONING_EFFORT_HOOK,
+    reasoning_effort_hooks=(QWEN3_8_HOOK, QWEN4_HOOK),
     # Qwen4's Hugging Face tokenizer, in tokenizer-compat/ in the official checkpoint,
     # rather than its remote-code one
     tokenizer_loader=TokenizerLoader(
-        applies_to=tokenizer.applies_to, load=tokenizer.load_tokenizer
+        load=tokenizer.load_tokenizer, model_types=frozenset({"qwen4_moe"})
     ),
 )

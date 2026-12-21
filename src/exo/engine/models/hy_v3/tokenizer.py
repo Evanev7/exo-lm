@@ -35,9 +35,6 @@ from typing import Any, cast
 from mlx_lm.tokenizer_utils import BPEStreamingDetokenizer, TokenizerWrapper
 from transformers import AutoTokenizer, PreTrainedTokenizerFast
 
-from exo.engine.models.hy_v3.model_ids import is_hy3_model_id
-from exo.types.common import ModelId
-
 _SUFFIX = ":opensource"
 # Optional tag suffix, so Hy3-preview's unsuffixed tags parse too.
 _TAG_SUFFIX = r"(?::[\w-]+)?"
@@ -54,10 +51,6 @@ _ARGUMENT = re.compile(
     rf"<arg_value{_TAG_SUFFIX}>(.*?)</arg_value{_TAG_SUFFIX}>",
     re.DOTALL,
 )
-
-
-def applies_to(model_id: ModelId) -> bool:
-    return is_hy3_model_id(model_id)
 
 
 def _string_arguments(
@@ -112,16 +105,13 @@ def parse_tool_calls(
 class HyV3TokenizerWrapper(TokenizerWrapper):
     """mlx-lm's TokenizerWrapper with Hy3's reasoning tags and tool-call parser."""
 
-    def __init__(
-        self, tokenizer: PreTrainedTokenizerFast, eos_token_ids: list[int] | None
-    ) -> None:
+    def __init__(self, tokenizer: PreTrainedTokenizerFast) -> None:
         vocab = tokenizer.get_vocab()
         suffix = _SUFFIX if f"<tool_calls{_SUFFIX}>" in vocab else ""
         super().__init__(
             tokenizer,
             # tokenizer.json's decoder is ByteLevel, for which mlx-lm picks this one.
             BPEStreamingDetokenizer,
-            eos_token_ids=eos_token_ids,
             tool_parser=parse_tool_calls,
             tool_call_start=f"<tool_calls{suffix}>",
             tool_call_end=f"</tool_calls{suffix}>",
@@ -134,11 +124,9 @@ class HyV3TokenizerWrapper(TokenizerWrapper):
             self._think_end_tokens: tuple[int, ...] | None = (vocab[think_end],)
 
 
-def load_tokenizer(
-    model_path: Path, eos_token_ids: list[int] | None
-) -> TokenizerWrapper:
+def load_tokenizer(model_path: Path) -> TokenizerWrapper:
     tokenizer = cast(
         PreTrainedTokenizerFast,
         AutoTokenizer.from_pretrained(model_path),
     )
-    return HyV3TokenizerWrapper(tokenizer, eos_token_ids)
+    return HyV3TokenizerWrapper(tokenizer)

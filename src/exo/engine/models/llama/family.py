@@ -18,14 +18,14 @@ from exo.engine.models.llama.sharding import (
     Ministral3ShardingStrategy,
 )
 
-# The eos_token_id of the checkpoints' config.json and generation_config.json.
+# Llama 3's: the eos_token_id of the checkpoints' config.json and generation_config.json.
 # tokenizer_config.json names only <|eot_id|>. <|eom_id|> ends a message that hands over to
 # a tool (an ipython call, or a JSON tool call in a prompt with tools); without it the model
 # went on past its tool call into a new assistant turn of its own. Each is added to the
-# tokenizer's own EOS token only where the tokenizer has it at that id: fine-tunes named
-# after Llama 3 can end their turns with another token (ChatML ones with <|im_end|>) or
-# give the id to another token (128008 is <tools> in one, and an unused reserved token in
-# Llama 3.0).
+# tokenizer's own EOS token only where the tokenizer has it at that id: other checkpoints of
+# the llama model_type (Llama 2, fine-tunes) have another vocabulary, or end their turns
+# with another token (ChatML ones with <|im_end|>), or give the id to another token
+# (128008 is <tools> in one, and an unused reserved token in Llama 3.0).
 LLAMA_3_EOS_TOKENS = (
     (128001, "<|end_of_text|>"),
     (128008, "<|eom_id|>"),
@@ -35,9 +35,7 @@ LLAMA_3_EOS_TOKENS = (
 FAMILY = ModelFamily(
     name="llama",
     model_types=frozenset({"llama", "ministral3"}),
-    added_eos_tokens=(
-        AddedEosTokens(prompt.LLAMA_3_MODEL_ID_SUBSTRINGS, LLAMA_3_EOS_TOKENS),
-    ),
+    added_eos_tokens=(AddedEosTokens(LLAMA_3_EOS_TOKENS, frozenset({"llama"})),),
     architectures=(
         # Also mistral and iquestcoder, which mlx-lm loads as llama.
         Architecture(
@@ -91,7 +89,9 @@ FAMILY = ModelFamily(
             },
         ),
     ),
-    template_messages_hook=TemplateMessagesHook(
-        applies_to=prompt.applies_to, prepare=prompt.split_parallel_tool_calls
+    template_messages_hooks=(
+        TemplateMessagesHook(
+            applies_to=prompt.applies_to, prepare=prompt.split_parallel_tool_calls
+        ),
     ),
 )

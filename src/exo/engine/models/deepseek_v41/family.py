@@ -80,9 +80,8 @@ FAMILY = ModelFamily(
         ),
     ),
     prompt_encoder=PromptEncoder(
-        applies_to=prompt.applies_to,
-        encode=prompt.encode_prompt,
         model_types=frozenset({"deepseek_v41"}),
+        encode=prompt.encode_prompt,
         # chat mode is `<｜Assistant｜></think>`: thinking closed without an opener
         exact_think_tags=True,
     ),

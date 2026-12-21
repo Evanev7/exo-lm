@@ -4,7 +4,7 @@ classes. Each family folder's ``family.py`` defines one ``ModelFamily``; ``regis
 collects them."""
 
 from collections.abc import Callable, Generator, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, final
 
@@ -16,40 +16,69 @@ from exo.engine.sharding.pipeline import (
     PipelineShardFixup,
 )
 from exo.engine.sharding.tensor import TensorParallelShardingStrategy
-from exo.types.common import ModelId
 from exo.types.runner_response import GenerationResponse, ToolCallResponse
 from exo.types.text_generation import TextGenerationTaskParams
 
-
-def _any_model_id(_normalized_model_id: str) -> bool:
-    return True
+# What a hook is chosen by: the checkpoint's config.json model_type (top level) and its
+# tokenizer's Jinja chat template, None for a checkpoint that renders without one.
+HookPredicate = Callable[[str, str | None], bool]
 
 
 def _any_prompt(_prompt: str) -> bool:
     return True
 
 
+def _any_checkpoint(_model_path: Path) -> bool:
+    return True
+
+
+def template_contains(*markers: str) -> HookPredicate:
+    """A hook's applies_to for the templates that contain every marker: a variable the
+    template reads, or the message it raises on a value it refuses. Within a family that is
+    what tells its templates apart (and a template that has neither is not the one the hook
+    was written for, so it renders unchanged)."""
+
+    def applies_to(_model_type: str, template: str | None) -> bool:
+        return template is not None and all(marker in template for marker in markers)
+
+    return applies_to
+
+
+def of_model_types(*model_types: str) -> HookPredicate:
+    """A hook's applies_to for checkpoints of these config.json model_types, whatever their
+    template: for renderers that are not Jinja (Kimi K3's Python encoder)."""
+    chosen = frozenset(model_types)
+
+    def applies_to(model_type: str, _template: str | None) -> bool:
+        return model_type in chosen
+
+    return applies_to
+
+
 @final
 @dataclass(frozen=True)
 class EosRule:
-    """Explicit EOS token ids for models whose (lowercased) id contains any of the
-    substrings, for checkpoints whose tokenizer config doesn't list them all."""
+    """EOS token ids added to the tokenizer's own, for checkpoints whose tokenizer config
+    doesn't list every token that ends a turn. Each is added only when the tokenizer has
+    it as an added token (every control token is one), so that a tokenizer without it (a
+    tiny test checkpoint's, whose ids are characters) keeps its own EOS tokens alone."""
 
-    model_id_substrings: tuple[str, ...]
     eos_token_ids: tuple[int, ...]
+    # The family's config.json model_types it is for; empty for all of them.
+    model_types: frozenset[str] = frozenset()
 
 
 @final
 @dataclass(frozen=True)
 class AddedEosTokens:
-    """EOS tokens added to the tokenizer's own for models whose (lowercased) id contains
-    any of the substrings: each one only when the tokenizer has it, as a special token, at
-    that id, since a fine-tune that keeps the name can give the id to another token or end
-    its turns with a token of its own."""
+    """EOS tokens added to the tokenizer's own: each one only when the tokenizer has it, as
+    a special token, at that id, since a fine-tune of the family's architecture can give
+    the id to another token or end its turns with a token of its own."""
 
-    model_id_substrings: tuple[str, ...]
     # (token id, token)
     tokens: tuple[tuple[int, str], ...]
+    # The family's config.json model_types it is for; empty for all of them.
+    model_types: frozenset[str] = frozenset()
 
 
 @final
@@ -65,8 +94,11 @@ class OutputParser:
     # Whether the generic thinking-tag parser runs on the stream first (when the tokenizer
     # has thinking tags).
     after_thinking_parser: bool
-    # The (normalized, lowercased) model ids it applies to; others get the generic parsers.
-    applies_to_model_id: Callable[[str], bool] = _any_model_id
+    # The config.json model_types it applies to, empty for every checkpoint that loads as
+    # its architecture's class: for an architecture whose class another family's subclasses
+    # (GLM-5's DeepSeek V3.2), whose checkpoints write another format. Others get the
+    # generic parsers.
+    model_types: frozenset[str] = frozenset()
     # The rendered prompts it applies to; others get the generic parsers. For formats the
     # model writes only when its prompt sets them up, and that read as plain text otherwise
     # (e.g. Llama 3's tool calls, bare JSON, after `Environment: ipython`).
@@ -148,11 +180,9 @@ class ModelClasses:
 class PromptEncoder:
     """Renders the prompt for models that ship no Jinja chat template."""
 
-    applies_to: Callable[[TextGenerationTaskParams], bool]
+    # The config.json model_types it renders for.
+    model_types: frozenset[str]
     encode: Callable[[list[dict[str, Any]], TextGenerationTaskParams], str]
-    # The config.json model_types it renders for. When the loaded model's type is known,
-    # an encoder that lists its model_types is picked by them alone, not by applies_to.
-    model_types: frozenset[str] = frozenset()
     # True when its think tags are exactly the model's format (e.g. a bare `</think>` that
     # closes thinking in chat mode): exo then leaves an unmatched `</think>` as it is
     # instead of putting a `<think>` before it.
@@ -164,7 +194,7 @@ class PromptEncoder:
 class TemplateMessagesHook:
     """Adjusts the messages before they go through the model's Jinja chat template."""
 
-    applies_to: Callable[[TextGenerationTaskParams], bool]
+    applies_to: HookPredicate
     prepare: Callable[[list[dict[str, Any]]], None]
     # Written between the generation prompt and an assistant prefill (a request whose last
     # message is a partial assistant turn), for templates that open an assistant message's
@@ -178,7 +208,7 @@ class ReasoningEffortHook:
     """Maps exo's reasoning settings onto a chat template that understands only some
     ``reasoning_effort`` values (and renders every other one as its maximum)."""
 
-    applies_to: Callable[[TextGenerationTaskParams], bool]
+    applies_to: HookPredicate
     # The reasoning_effort to give the template; None gives none (its default).
     template_effort: Callable[[TextGenerationTaskParams], str | None]
     # Appended after the generation prompt when the request turns thinking off and the
@@ -192,22 +222,33 @@ class TemplateKwargsHook:
     """Extra variables for a family's Jinja chat template, derived from the request (e.g.
     a template's own name for its thinking switch)."""
 
-    applies_to: Callable[[TextGenerationTaskParams], bool]
+    applies_to: HookPredicate
     kwargs: Callable[[TextGenerationTaskParams], dict[str, str]]
+    # For a renderer that is not a Jinja template (Kimi K3's Python encoder), which the
+    # hook tests cannot render: the values it accepts for each variable `kwargs` gives, which
+    # they check every request's against. Empty when the template is the check.
+    renderer_accepts: Mapping[str, frozenset[str]] = field(default_factory=dict)
 
 
 @final
 @dataclass(frozen=True)
 class TokenizerLoader:
-    """Loads tokenizers that mlx-lm's loader can't."""
+    """Loads tokenizers that mlx-lm's loader can't. The EOS tokens of the family's rules
+    are added to the tokenizer it returns."""
 
-    applies_to: Callable[[ModelId], bool]
-    load: Callable[[Path, list[int] | None], TokenizerWrapper]
+    load: Callable[[Path], TokenizerWrapper]
+    # The family's config.json model_types it is for; empty for all of them.
+    model_types: frozenset[str] = frozenset()
+    # Whether it loads the checkpoint at this path, for quirks its files show.
+    applies_to: Callable[[Path], bool] = _any_checkpoint
 
 
 @final
 @dataclass(frozen=True)
 class ModelFamily:
+    """A checkpoint is of the family whose model_types has its config.json's top-level
+    model_type; everything below is chosen within that family, never by the model's id."""
+
     # The family's folder under exo/engine/models/.
     name: str
     # config.json `model_type` values of the family's checkpoints.
@@ -221,7 +262,11 @@ class ModelFamily:
     architectures: tuple[Architecture, ...] = ()
     model_classes: tuple[ModelClasses, ...] = ()
     prompt_encoder: PromptEncoder | None = None
-    template_messages_hook: TemplateMessagesHook | None = None
-    reasoning_effort_hook: ReasoningEffortHook | None = None
-    template_kwargs_hook: TemplateKwargsHook | None = None
+    # Every one that applies to the checkpoint is used, in this order.
+    template_messages_hooks: tuple[TemplateMessagesHook, ...] = ()
+    # The first that applies to the checkpoint is used: one for each of the family's
+    # templates that needs one.
+    reasoning_effort_hooks: tuple[ReasoningEffortHook, ...] = ()
+    # Every one that applies to the checkpoint is used, in this order.
+    template_kwargs_hooks: tuple[TemplateKwargsHook, ...] = ()
     tokenizer_loader: TokenizerLoader | None = None

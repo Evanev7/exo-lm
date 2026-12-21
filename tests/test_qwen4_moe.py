@@ -1,5 +1,5 @@
-"""Qwen4-35B-A3B (qwen4_moe): the checkpoint layouts of its conversions, its reasoning
-efforts and where its tokenizer is read from.
+"""Qwen4-35B-A3B (qwen4_moe): the checkpoint layouts of its conversions and where its
+tokenizer is read from. Its reasoning efforts are tests/test_hooks.py's.
 
 The layouts are those of the Hugging Face release (Qwen/Qwen4-35B-A3B), of mlx-vlm / oMLX
 (mlx-community/Qwen4-35B-A3B-oQ*e-mtp) and of mlx-lm's own port (ml-explore/mlx-lm#2141,
@@ -17,16 +17,9 @@ import pytest
 from mlx import nn
 from mlx.utils import tree_flatten, tree_map
 
-from exo.engine.models.qwen3 import reasoning, tokenizer
+from exo.engine.models.qwen3 import tokenizer
 from exo.engine.models.qwen3.qwen4_exp import NGramEmbedding
 from exo.engine.models.qwen3.qwen4_moe import Model, ModelArgs
-from exo.types.common import ModelId
-from exo.types.text_generation import (
-    InputMessage,
-    InputMessageContent,
-    ReasoningEffort,
-    TextGenerationTaskParams,
-)
 from tests.tiny import _write_tokenizer
 
 # 4 n-gram heads (2 per n-gram, bigrams and trigrams) of 32 columns, at the second layer
@@ -288,48 +281,7 @@ def test_tables_per_head_of_other_sizes_are_refused(
         other.attach_ngram_table(path)
 
 
-# ------------------------------------------------------------- reasoning, tokenizer
-
-
-def _task(
-    model: str, effort: ReasoningEffort | None, thinking: bool | None
-) -> TextGenerationTaskParams:
-    return TextGenerationTaskParams(
-        model=ModelId(model),
-        input=[InputMessage(role="user", content=InputMessageContent("hi"))],
-        reasoning_effort=effort,
-        enable_thinking=thinking,
-    )
-
-
-@pytest.mark.parametrize(
-    ("effort", "thinking", "template_effort"),
-    [
-        (None, None, None),
-        (None, True, None),
-        # The template turns thinking off itself, and refuses an effort with it
-        ("none", False, None),
-        ("none", True, "low"),
-        ("minimal", True, "low"),
-        ("low", True, "low"),
-        ("medium", True, "high"),
-        ("high", True, "high"),
-        ("xhigh", True, "xhigh"),
-    ],
-)
-def test_qwen4_reasoning_efforts(
-    effort: ReasoningEffort | None, thinking: bool | None, template_effort: str | None
-) -> None:
-    task = _task("mlx-community/Qwen4-35B-A3B-4bit", effort, thinking)
-    assert reasoning.applies_to(task)
-    assert reasoning.template_effort(task) == template_effort
-    assert reasoning.thinking_off_suffix(task) is None
-
-
-def test_qwen3_8_reasoning_efforts_are_unchanged() -> None:
-    task = _task("Qwen/Qwen3.8-Flash-Next", "medium", True)
-    assert reasoning.template_effort(task) == "medium"
-    assert reasoning.template_effort(_task("Qwen/Qwen3.8-27B", "high", True)) == "xhigh"
+# --------------------------------------------------------------------- tokenizer
 
 
 def test_tokenizer_from_the_checkpoint_or_tokenizer_compat(tmp_path: Path) -> None:
@@ -341,7 +293,7 @@ def test_tokenizer_from_the_checkpoint_or_tokenizer_compat(tmp_path: Path) -> No
     assert tokenizer.tokenizer_directory(official) == (
         official / tokenizer.COMPAT_DIRECTORY
     )
-    wrapper = tokenizer.load_tokenizer(official, None)
+    wrapper = tokenizer.load_tokenizer(official)
     assert wrapper.decode(wrapper.encode("hi", add_special_tokens=False)) == "hi"
 
     converted = tmp_path / "converted"
@@ -353,5 +305,3 @@ def test_tokenizer_from_the_checkpoint_or_tokenizer_compat(tmp_path: Path) -> No
     remote_only.mkdir()
     with pytest.raises(ValueError, match="tokenizer-compat"):
         tokenizer.tokenizer_directory(remote_only)
-    assert tokenizer.applies_to(ModelId("Qwen/Qwen4-35B-A3B"))
-    assert not tokenizer.applies_to(ModelId("Qwen/Qwen3.8-Flash-Next"))

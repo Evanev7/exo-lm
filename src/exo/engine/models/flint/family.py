@@ -15,7 +15,7 @@ FAMILY = ModelFamily(
         # 150001 <|end_of_text|>, 150003 <|user|>, 150005 <|observation|>,
         # 150018 <|developer|>: config.json's eos_token_id. Flint ends a turn by starting
         # the next one, and its tokenizer config names only <|end_of_text|>.
-        EosRule(("recursivesi/flint", "/flint-"), (150001, 150003, 150005, 150018)),
+        EosRule((150001, 150003, 150005, 150018)),
     ),
     architectures=(
         Architecture(

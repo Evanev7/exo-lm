@@ -13,16 +13,12 @@ with thinking off; a request that sets it with enable_thinking=true still thinks
 Thinking itself is switched by the renderer's ``thinking`` argument, which exo already
 passes (as for DeepSeek), so only the effort needs this hook. It is a template-kwargs hook
 rather than a reasoning-effort hook: the encoding ignores ``reasoning_effort``, which exo
-still passes as it is, and a fine-tune whose id names Kimi K3 but ships another family's
-Jinja template ignores ``thinking_effort`` in turn, and keeps that family's effort hook.
+still passes as it is. With no Jinja template to tell K3's renderer by, the hook is for
+K3's and K3.1's model_types, and says which values the renderer accepts.
 """
 
-from exo.engine.models.family import TemplateKwargsHook
+from exo.engine.models.family import TemplateKwargsHook, of_model_types
 from exo.types.text_generation import ReasoningEffort, TextGenerationTaskParams
-
-# Substrings of the (lowercased) ids of K3 and K3.1: moonshotai/Kimi-K3-Pro,
-# moonshotai/Kimi-K3.1-Pro, mlx-community/Kimi-K3.1-Pro-4bit, ...
-MODEL_ID_SUBSTRINGS = ("kimi-k3",)
 
 _THINKING_EFFORT: dict[ReasoningEffort, str] = {
     "none": "low",
@@ -34,11 +30,6 @@ _THINKING_EFFORT: dict[ReasoningEffort, str] = {
 }
 
 
-def applies_to(task_params: TextGenerationTaskParams) -> bool:
-    model_id = task_params.model.lower()
-    return any(substring in model_id for substring in MODEL_ID_SUBSTRINGS)
-
-
 def template_kwargs(task_params: TextGenerationTaskParams) -> dict[str, str]:
     effort = task_params.reasoning_effort
     if effort is None or task_params.enable_thinking is False:
@@ -46,4 +37,9 @@ def template_kwargs(task_params: TextGenerationTaskParams) -> dict[str, str]:
     return {"thinking_effort": _THINKING_EFFORT[effort]}
 
 
-KWARGS_HOOK = TemplateKwargsHook(applies_to=applies_to, kwargs=template_kwargs)
+KWARGS_HOOK = TemplateKwargsHook(
+    applies_to=of_model_types("kimi_k3", "kimi_k31"),
+    kwargs=template_kwargs,
+    # encoding_k3.py asserts the effort is one of these
+    renderer_accepts={"thinking_effort": frozenset({"low", "high", "max"})},
+)

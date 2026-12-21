@@ -72,13 +72,15 @@ FAMILY = ModelFamily(
     name="kimi",
     # Kimi K2's checkpoints say DeepseekV3ForCausalLM, which the deepseek_v3 family lists.
     model_types=frozenset({"kimi_k2", "kimi_k25", "kimi_k3", "kimi_k31"}),
-    eos_rules=(EosRule(("kimi-k2",), (163586,)),),
+    # 163586 <|im_end|> ends a K2 / K2.5 turn
+    eos_rules=(EosRule((163586,), frozenset({"kimi_k2", "kimi_k25"})),),
     # 163586 <|end_of_msg|> (generation_config.json's eos_token_id) ends a K3 message; the
     # tokenizer config names only [EOS] (163585), which the tokenizer keeps as its own. Added
-    # rather than set by an EosRule, which would replace the EOS tokens of any model whose id
-    # merely names Kimi K3 (e.g. a Qwen distill) with ids its vocabulary doesn't have.
+    # only where the tokenizer has that token at that id, as K2's id is another token.
     added_eos_tokens=(
-        AddedEosTokens(reasoning.MODEL_ID_SUBSTRINGS, ((163586, "<|end_of_msg|>"),)),
+        AddedEosTokens(
+            ((163586, "<|end_of_msg|>"),), frozenset({"kimi_k3", "kimi_k31"})
+        ),
     ),
     # Kimi K2 (model_type kimi_k2) loads as mlx-lm's deepseek_v3: see the deepseek_v3 family.
     architectures=(
@@ -160,8 +162,8 @@ FAMILY = ModelFamily(
             model_args_class=KimiK31ModelArgs,
         ),
     ),
-    template_kwargs_hook=reasoning.KWARGS_HOOK,
+    template_kwargs_hooks=(reasoning.KWARGS_HOOK,),
     tokenizer_loader=TokenizerLoader(
-        applies_to=tokenizer.applies_to, load=tokenizer.load_tokenizer
+        load=tokenizer.load_tokenizer, applies_to=tokenizer.applies_to
     ),
 )

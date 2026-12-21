@@ -16,19 +16,9 @@ from pathlib import Path
 from mlx_lm.tokenizer_utils import TokenizerWrapper
 from mlx_lm.tokenizer_utils import load as load_mlx_lm_tokenizer
 
-from exo.types.common import ModelId
 
-
-def applies_to(model_id: ModelId) -> bool:
-    return "mimo-v2" in model_id.lower()
-
-
-def load_tokenizer(
-    model_path: Path, eos_token_ids: list[int] | None
-) -> TokenizerWrapper:
+def load_tokenizer(model_path: Path) -> TokenizerWrapper:
     # Passed to from_pretrained, it takes the place of tokenizer_config.json's own
     return load_mlx_lm_tokenizer(
-        model_path,
-        tokenizer_config_extra={"tool_parser_type": "qwen3_coder"},
-        eos_token_ids=eos_token_ids,
+        model_path, tokenizer_config_extra={"tool_parser_type": "qwen3_coder"}
     )

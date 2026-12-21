@@ -100,7 +100,8 @@ def model(
 ) -> Model:
     """The architecture's tiny checkpoint, loaded as exo loads a model on one rank: its
     sanitize and its family's post-load step run."""
-    # A directory whose name says nothing of the model, as in tests/test_sharding.py
+    # A directory whose name says nothing of the model, as in tests/test_sharding.py:
+    # its family is its config.json model_type's
     directory = tmp_path_factory.mktemp(architecture.model_type) / "checkpoint"
     write_tiny_checkpoint(architecture, directory)
     loaded = load_model_checked(directory)

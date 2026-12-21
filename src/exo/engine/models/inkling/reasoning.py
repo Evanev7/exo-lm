@@ -8,12 +8,8 @@ gets medium (0.7). enable_thinking=false reaches the template as reasoning_effor
 so no suffix is needed.
 """
 
-from exo.engine.models.family import ReasoningEffortHook
+from exo.engine.models.family import ReasoningEffortHook, template_contains
 from exo.types.text_generation import TextGenerationTaskParams
-
-
-def applies_to(task_params: TextGenerationTaskParams) -> bool:
-    return "inkling" in task_params.model.lower()
 
 
 def template_effort(task_params: TextGenerationTaskParams) -> str | None:
@@ -31,7 +27,8 @@ def thinking_off_suffix(_task_params: TextGenerationTaskParams) -> str | None:
 
 
 HOOK = ReasoningEffortHook(
-    applies_to=applies_to,
+    # The message the template raises on a name it doesn't know
+    applies_to=template_contains("Unknown reasoning_effort: "),
     template_effort=template_effort,
     thinking_off_suffix=thinking_off_suffix,
 )

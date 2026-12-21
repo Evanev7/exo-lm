@@ -13,18 +13,12 @@ less than "low": exo's "none" (also what a request that turns thinking off resol
 leaves the template's default.
 """
 
-from exo.engine.models.family import ReasoningEffortHook
+from exo.engine.models.family import ReasoningEffortHook, template_contains
 from exo.types.text_generation import (
     ReasoningEffort,
     TextGenerationTaskParams,
     resolve_reasoning_params,
 )
-
-# Substrings of the (lowercased) ids of the family's checkpoints, quantisations and
-# fine-tunes: mistralai/Mistral-Large-4-1T-A52B, mlx-community/Mistral-Large-4-1T-A52B-Text-4bit,
-# ... Mistral Large 2 and 3 (Mistral-Large-Instruct-2407, Mistral-Large-3-675B-...) are
-# other families, with other templates.
-MODEL_ID_SUBSTRINGS = ("mistral-large-4",)
 
 _EFFORT: dict[ReasoningEffort, str] = {
     "none": "low",
@@ -34,11 +28,6 @@ _EFFORT: dict[ReasoningEffort, str] = {
     "high": "high",
     "xhigh": "high",
 }
-
-
-def applies_to(task_params: TextGenerationTaskParams) -> bool:
-    model_id = task_params.model.lower()
-    return any(substring in model_id for substring in MODEL_ID_SUBSTRINGS)
 
 
 def template_effort(task_params: TextGenerationTaskParams) -> str | None:
@@ -56,7 +45,10 @@ def thinking_off_suffix(_task_params: TextGenerationTaskParams) -> str | None:
 
 
 HOOK = ReasoningEffortHook(
-    applies_to=applies_to,
+    # The message the template raises on any other value
+    applies_to=template_contains(
+        'reasoning_effort must be one of "low", "medium", "high"'
+    ),
     template_effort=template_effort,
     thinking_off_suffix=thinking_off_suffix,
 )
