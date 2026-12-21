@@ -41,7 +41,11 @@ FAMILY = ModelFamily(
             model_class=InklingModel,
             tensor_parallel=InklingShardingStrategy,
             # A dense layer before the mixtures of experts, and sliding-window layers
-            # with more heads than the global ones and a window shorter than a prompt
+            # with more heads than the global ones and a window shorter than a prompt.
+            # Thresholds: the window of 8 keys, which is also the sliding layers' extent of
+            # relative positions; the global layers' relative positions reach back 8 keys
+            # (rel_extent), and their queries are scaled by length from the 17th token on
+            # (log_scaling_n_floor).
             tiny_config={
                 "text_config": {
                     "layer_types": [

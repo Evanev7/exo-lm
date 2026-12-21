@@ -18,7 +18,7 @@ FAMILY = ModelFamily(
             # A dense layer before the mixtures of experts, and sliding-window layers
             # with more heads than the full-attention ones and a window shorter than a
             # prompt. Split in two by pipeline, one half has no sliding-window layer and
-            # the other no full-attention layer.
+            # the other no full-attention layer. Threshold: the window of 8 keys from the 9th token on.
             tiny_config={
                 "layer_types": [
                     "full_attention",

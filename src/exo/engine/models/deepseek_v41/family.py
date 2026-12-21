@@ -41,6 +41,9 @@ FAMILY = ModelFamily(
             # uses the second's choice. Split in two by pipeline, the compressed keys, the
             # indexer's keys, the choice and the candidates all cross to the second half.
             # No layer has an engram: its tables are hashed by a tokenizer's own token map.
+            # Thresholds: the window of 8 keys from the 9th token on; a compressed key from
+            # the 4th; the indexer's 2 compressed keys are a choice from the 12th token on,
+            # and the candidates' 2 blocks from the 20th.
             tiny_config={
                 "hidden_size": 32,
                 "num_hidden_layers": 4,

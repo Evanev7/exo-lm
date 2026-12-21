@@ -25,9 +25,13 @@ FAMILY = ModelFamily(
             tensor_parallel=DeepseekV4ShardingStrategy,
             # A layer of the window alone, then layers that also attend to keys compressed
             # by 4 (with an indexer that keeps fewer of them than a prompt has) and by 128,
-            # the two ratios there are: the tests' prompts are too short for a key of the
-            # second kind to form. The first layer's experts are chosen by token, not by a
-            # gate.
+            # the two ratios there are. The first layer's experts are chosen by token, not
+            # by a gate. Thresholds: the window of 8 keys from the 9th token on; a key
+            # compressed by 4 from the 4th; the indexer's 4 compressed keys are a choice
+            # from the 20th token on. The one exception to tests/test_batching.py's
+            # THRESHOLDS_BELOW: a key compressed by 128 forms from the 128th token, past
+            # the tests' prompts, and transformers' config (which the tokenizer loads)
+            # refuses any ratio but 0, 4 and 128.
             tiny_config={
                 "hidden_size": 32,
                 "num_hidden_layers": 4,

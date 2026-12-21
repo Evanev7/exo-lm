@@ -54,7 +54,8 @@ FAMILY = ModelFamily(
             tensor_parallel=MiniMaxM3ShardingStrategy,
             # A dense layer before the mixtures of experts, and every other layer's
             # attention sparse: an indexer that keeps fewer blocks of keys than a prompt
-            # has. No vision tower is loaded.
+            # has, its 4 blocks of 4 a choice from the 17th token on. No vision tower is
+            # loaded.
             tiny_config={
                 "text_config": {
                     "sparse_attention_freq": [0, 1, 0, 1],

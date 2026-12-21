@@ -12,14 +12,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-import mlx.core as mx
 import pytest
 
 from exo.engine.models.family import Architecture
 from exo.engine.models.registry import FAMILIES
 from tests.asking import chat_request, ok
 from tests.server import ExoServer, ServerStartError, models_under_test
-from tests.tiny import write_tiny_checkpoint
+from tests.tiny import tiny_marks, write_tiny_checkpoint
 
 TOP_LOGPROBS = 5
 # How far a token's log-probability may be on two ranks of a tiny checkpoint from what it is
@@ -31,10 +30,6 @@ TINY_LOGPROB_TOLERANCE = 1e-3
 PIPELINE_XFAIL = {
     "gemma4": "Gemma 4 refuses a split across ranks (gemma/sharding.py pipeline_parallel)",
 }
-# Architectures mlx-lm runs only through its Metal kernels, with no other path, by
-# model_type: without Metal they cannot run on one rank either, so every test of them is
-# skipped.
-NEEDS_METAL = frozenset({"muse_spark"})
 
 
 @dataclass(frozen=True)
@@ -47,23 +42,12 @@ class Checkpoint:
     logprob_tolerance: float | None
 
 
-def _tiny_marks(architecture: Architecture) -> list[pytest.MarkDecorator]:
-    if architecture.model_type in NEEDS_METAL:
-        return [
-            pytest.mark.skipif(
-                not mx.metal.is_available(),
-                reason="mlx-lm runs the architecture only through its Metal kernels",
-            )
-        ]
-    return []
-
-
 def _checkpoints() -> list[Any]:
     tiny = [
         pytest.param(
             architecture,
             id=architecture.model_type,
-            marks=_tiny_marks(architecture),
+            marks=tiny_marks(architecture),
         )
         for family in FAMILIES
         for architecture in family.architectures

@@ -56,6 +56,23 @@ _MIN_PREFIX_HIT_RATIO_TO_UPDATE = 0.5
 _PENALTY_CONTEXT_SIZE = 20
 
 
+def clamp_rotating_caches(cache: KVCacheType) -> None:
+    """Cut each rotating cache a prefill left longer than its window back to the window, so
+    that mlx-lm's merge of it into a batch behaves: a rotating cache keeps every key of a
+    call of several tokens on top of its window."""
+    for c in cache:
+        if (
+            isinstance(c, RotatingKVCache)
+            and c.keys is not None
+            and c.values is not None
+            and c.keys.shape[2] > c.max_size
+        ):
+            trim_size = c.keys.shape[2] - c.max_size
+            c.keys = c._trim(trim_size, c.keys)
+            c.values = c._trim(trim_size, c.values)
+            c._idx = c.max_size
+
+
 def _stop_sequences(task_params: TextGenerationTaskParams) -> list[str]:
     if task_params.stop is None:
         return []
@@ -183,18 +200,7 @@ class ExoBatchGenerator:
             else:
                 prefix_cache_hit = "partial"
 
-        # We need to clamp rotating kv caches to max size so that mlx lm's _merge_caches behaves
-        for c in cache:
-            if (
-                isinstance(c, RotatingKVCache)
-                and c.keys is not None
-                and c.values is not None
-                and c.keys.shape[2] > c.max_size
-            ):
-                trim_size = c.keys.shape[2] - c.max_size
-                c.keys = c._trim(trim_size, c.keys)
-                c.values = c._trim(trim_size, c.values)
-                c._idx = c.max_size
+        clamp_rotating_caches(cache)
 
         if not is_bench or task_params.use_prefix_cache:
             min_prefix_hit_length = max(

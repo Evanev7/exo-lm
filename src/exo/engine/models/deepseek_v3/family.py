@@ -65,7 +65,9 @@ FAMILY = ModelFamily(
             pipeline_layer_count="num_layers",
             output_parser=DEEPSEEK_V32_OUTPUT_PARSER,
             # As deepseek_v3's, with an indexer that keeps fewer keys than a prompt has,
-            # and a sparse prefill from fewer than that
+            # and a sparse prefill from fewer than that. Thresholds: the indexer's 16 keys
+            # are a choice from the 17th token on, and a prefill takes the sparse path once
+            # the cache holds 32 keys (sparse_prefill_min_context).
             tiny_config={
                 "hidden_size": 32,
                 "num_hidden_layers": 4,

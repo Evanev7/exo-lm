@@ -20,7 +20,7 @@ FAMILY = ModelFamily(
             # One dense layer before the mixtures of experts, and a window shorter than a
             # prompt. Split in two by pipeline, one half has no sliding-window layer and the
             # other no full-attention layer, and the first sliding layer is not among the
-            # first half's: what fix_pipeline_shard is for.
+            # first half's: what fix_pipeline_shard is for. Threshold: the window of 8 keys from the 9th token on.
             tiny_config={
                 "layer_types": [
                     "full_attention",

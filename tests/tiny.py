@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 import mlx.core as mx
+import pytest
 from mlx.utils import tree_map
 from mlx_lm.utils import save_model
 from tokenizers import Tokenizer, decoders, models
@@ -32,6 +33,23 @@ _VOCABULARY = [*_CHARACTERS, _UNKNOWN, _TURN_START, _TURN_END, _END_OF_SEQUENCE]
 # It is even: a head that is split between two ranks along the vocabulary halves.
 MODEL_VOCABULARY_SIZE = len(_VOCABULARY) - 1
 assert MODEL_VOCABULARY_SIZE % 2 == 0
+
+# Architectures mlx-lm runs only through its Metal kernels, with no other path, by
+# model_type: without Metal they cannot run at all, so every test of them is skipped.
+NEEDS_METAL = frozenset({"muse_spark"})
+
+
+def tiny_marks(architecture: Architecture) -> list[pytest.MarkDecorator]:
+    """The marks every test of the architecture's tiny checkpoint carries."""
+    if architecture.model_type in NEEDS_METAL:
+        return [
+            pytest.mark.skipif(
+                not mx.metal.is_available(),
+                reason="mlx-lm runs the architecture only through its Metal kernels",
+            )
+        ]
+    return []
+
 
 _CHAT_TEMPLATE = (
     "{% for message in messages %}"

@@ -102,7 +102,10 @@ class Architecture:
     # architecture's sharding handles, less its model_type and vocab_size (its text_config's,
     # when it has one): the tests give it random weights and require of two ranks what one
     # answers (tests/tiny.py). Sizes that are split between ranks (heads, intermediate
-    # dimensions) are even.
+    # dimensions) are even. Its thresholds (sliding windows, sparse-attention budgets,
+    # n-gram sizes: anything past which the model takes another path) sit below the prompt
+    # lengths of tests/test_batching.py, THRESHOLDS_BELOW tokens, so that the tests reach
+    # them; a comment beside the config says where each is.
     tiny_config: Mapping[str, object]
     tensor_parallel: type[TensorParallelShardingStrategy] | None = None
     fix_pipeline_shard: PipelineShardFixup | None = None

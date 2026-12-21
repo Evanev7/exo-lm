@@ -102,6 +102,9 @@ FAMILY = ModelFamily(
             # layers only: the two between use the first's choice, and split in two by
             # pipeline the second half starts on one of them, with a choice the first half
             # made (forward_shared_topk). A dense layer before the mixtures of experts.
+            # Thresholds: the indexer's 16 keys are a choice from the 17th token on, and a
+            # prefill takes the sparse path once the cache holds 32 keys
+            # (sparse_prefill_min_context).
             tiny_config={
                 "hidden_size": 32,
                 "num_hidden_layers": 4,
@@ -144,7 +147,8 @@ FAMILY = ModelFamily(
             model_class=Glm5NextModel,
             tensor_parallel=Glm5NextShardingStrategy,
             # Linear attention and sparse attention by turns, a dense layer before the
-            # mixtures of experts, and an indexer that keeps fewer keys than a prompt has
+            # mixtures of experts, and an indexer that keeps fewer keys than a prompt has:
+            # its 16 keys, pooled by 4, are a choice from the 20th token on.
             tiny_config={
                 "layer_types": [
                     "linear_attention",

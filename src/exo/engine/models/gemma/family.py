@@ -19,7 +19,7 @@ FAMILY = ModelFamily(
             # twice as wide), and the large ones' mixture of experts beside the dense MLP
             # and full-attention layers whose values are their keys. A window shorter than
             # a prompt. Split in two by pipeline, the last two layers are not with the
-            # layers whose keys and values they read.
+            # layers whose keys and values they read. Threshold: the window of 8 keys from the 9th token on.
             tiny_config={
                 "text_config": {
                     "layer_types": [

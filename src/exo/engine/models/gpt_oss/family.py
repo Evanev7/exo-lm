@@ -25,7 +25,7 @@ FAMILY = ModelFamily(
             tensor_parallel=GptOssShardingStrategy,
             fix_pipeline_shard=fix_pipeline_shard,
             # A window shorter than a prompt. Split in two by pipeline, one half has no
-            # full-attention layer and the other no sliding-window layer.
+            # full-attention layer and the other no sliding-window layer. Threshold: the window of 8 keys from the 9th token on.
             tiny_config={
                 "layer_types": [
                     "sliding_attention",
