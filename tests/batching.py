@@ -10,6 +10,23 @@ import numpy as np
 
 Forward = Callable[[mx.array, list[Any]], mx.array]
 
+# How far a row's logits in a batch may be from the row's logits alone, as a fraction of its
+# largest logit (or of 1): the two are different sums of the same numbers.
+TOLERANCE = 2e-4
+# On an Apple GPU, MLX takes a different kernel for each shape (a vector kernel for one
+# token's attention, GEMV for one row), so the two sums round differently, and a tiny
+# checkpoint magnifies that: an element rounds to the other side of a step of deepseek v4's
+# and v4.1's simulated fp8 and fp4, or of muse_spark's casts to bfloat16, and qwen3_5's
+# gated delta outputs near zero go through an RMSNorm. Measured on an M4 (e13) on 2026-12-21,
+# over test_batching's rows: the worst is deepseek_v41's 1.75e-3 (3e-6 with its fp8 and fp4
+# simulation off). This is twice that, rounded up.
+METAL_TOLERANCE = 4e-3
+
+
+def device_tolerance() -> float:
+    """TOLERANCE, or METAL_TOLERANCE on the GPU"""
+    return METAL_TOLERANCE if mx.default_device() == mx.gpu else TOLERANCE
+
 
 @dataclass(frozen=True)
 class Row:
@@ -54,7 +71,7 @@ def assert_batch_matches_alone(
     forward: Forward,
     make_cache: Callable[[], list[Any]],
     rows: Sequence[Row],
-    tolerance: float = 2e-4,
+    tolerance: float = TOLERANCE,
     stride: int = 1,
 ) -> int:
     """Decode the rows together, `stride` tokens a step, each joining at its step and

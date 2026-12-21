@@ -34,7 +34,7 @@ from exo.engine.models.family import Architecture
 from exo.engine.models.registry import FAMILIES
 from exo.engine.types import Model
 from exo.engine.utils_mlx import load_model_checked, run_post_load
-from tests.batching import assert_batch_matches_alone, random_rows
+from tests.batching import assert_batch_matches_alone, device_tolerance, random_rows
 from tests.tiny import MODEL_VOCABULARY_SIZE, tiny_marks, write_tiny_checkpoint
 
 # Every tiny_config's thresholds sit below this many tokens (Architecture.tiny_config): the
@@ -150,6 +150,7 @@ def _assert_batch_matches_alone(
         lambda inputs, cache: model(inputs, cache=cache),
         lambda: list(make_kv_cache(model)),
         random_rows(MODEL_VOCABULARY_SIZE, shapes),
+        tolerance=device_tolerance(),
         stride=stride,
     )
 
@@ -285,7 +286,9 @@ def test_a_scored_prefill_reports_the_models_own_logits(
     assert ids.shape == logprobs.shape == (len(prompt) - 1, SCORED_TOP_K + 1)
     for at, token in enumerate(prompt[1:]):
         row = expected[at]
-        tolerance = 2e-4 * max(float(np.abs(expected_logits[at]).max()), 1.0)
+        tolerance = device_tolerance() * max(
+            float(np.abs(expected_logits[at]).max()), 1.0
+        )
         top_ids, rank = ids[at, :SCORED_TOP_K], int(ids[at, SCORED_TOP_K])
         # The likeliest, in order: each as likely as the token the model puts there
         for got, want in zip(top_ids, np.argsort(-row)[:SCORED_TOP_K], strict=True):
