@@ -91,9 +91,6 @@ FAMILY = ModelFamily(
             fix_pipeline_shard=fix_qwen4_exp_pipeline_shard,
             # The n-gram table is read from the checkpoint files while running
             post_load=_attach_ngram_table,
-            # Its indexer keys and n-gram context aren't merged into or split from a
-            # batch: requests run one at a time.
-            batched_generation=False,
         ),
     ),
     # mlx-lm has no qwen4_exp: the model is in this folder's qwen4_exp.py

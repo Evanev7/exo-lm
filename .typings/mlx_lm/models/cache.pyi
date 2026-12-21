@@ -317,6 +317,11 @@ class BatchKVCache(_BaseCache):
         In-place extend this cache with the other cache.
         """
 
+    def extract(self, idx: int) -> KVCache: ...
+    @classmethod
+    def merge(cls, caches: Sequence[KVCache]) -> BatchKVCache: ...
+    def size(self) -> int: ...
+
 class BatchRotatingKVCache(_BaseCache):
     step: int
     keys: array | None

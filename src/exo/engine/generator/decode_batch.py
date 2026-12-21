@@ -51,8 +51,8 @@ class Step:
 
 
 def _lazy_cache_metadata(cache: list[object]) -> list[mx.array]:
-    """The bookkeeping arrays a cache moves on lazily at every step (left padding, lengths,
-    offsets). Decode doesn't read them all, and one that is never evaluated chains every
+    """The arrays a cache moves on lazily at every step (left padding, lengths, offsets, an
+    indexer's keys). Decode doesn't read them all, and one that is never evaluated chains every
     update onto the last, each holding a Metal buffer: MiniMax M3 reached Metal's resource
     limit after about 8,000 steps of a batch that never emptied."""
     arrays: list[mx.array] = []
@@ -61,7 +61,8 @@ def _lazy_cache_metadata(cache: list[object]) -> list[mx.array]:
         if sub_caches is not None:
             arrays.extend(_lazy_cache_metadata(sub_caches))
             continue
-        for name in ("left_padding", "lengths", "offset"):
+        # index_keys: Qwen Sparse Attention's, which it reads only past its budget
+        for name in ("left_padding", "lengths", "offset", "index_keys"):
             value = cast(object, getattr(entry, name, None))
             if isinstance(value, mx.array):
                 arrays.append(value)

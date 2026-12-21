@@ -24,6 +24,9 @@ Local changes against mlx-lm's file:
 - Pipeline stages can be laid out in either rank order (exo gives rank 0 the first layers)
   and evaluate around their sends and receives.
 - LayerCache can be snapshotted for exo's prefix cache (prefix_cache_snapshot).
+- Sequences at different positions decode in one batch: LayerCache merges into
+  BatchLayerCache, and the model takes a position for each row. The engram's n-gram
+  history is cached relative to the pad id, so that a row with no history holds zeros.
 - Strict typing; the generic n-gram hash is written out for numpy and for MLX.
 """
 
@@ -31,7 +34,7 @@ import json
 import math
 import re
 import struct
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol, Self, cast
@@ -173,7 +176,11 @@ class RoPE(nn.Module):
         self._periods = rope_periods(dims, base, scaling)
 
     def __call__(
-        self, x: mx.array, offset: int = 0, scale: float = 1.0, inverse: bool = False
+        self,
+        x: mx.array,
+        offset: int | mx.array = 0,
+        scale: float = 1.0,
+        inverse: bool = False,
     ) -> mx.array:
         periods = -self._periods if inverse else self._periods
         return mx.fast.rope(
@@ -192,11 +199,12 @@ def _apply_rope(
     rope: RoPE,
     *,
     rope_dim: int,
-    offset: int = 0,
+    offset: int | mx.array = 0,
     scale: float = 1.0,
     inverse: bool = False,
 ) -> mx.array:
-    """Rotate the trailing rope_dim features by position, in float32 (as the reference)."""
+    """Rotate the trailing rope_dim features by position, in float32 (as the reference).
+    `offset` is the first position: one for every row, or one for each."""
     head = x[..., :-rope_dim]
     tail = x[..., -rope_dim:].astype(mx.float32)
     if x.ndim == 4:  # [B, L, H, D]: rotate along L
@@ -377,6 +385,65 @@ def _append(cached: mx.array | None, new: mx.array) -> mx.array:
     if cached is None:
         return new
     return mx.concatenate([cached, new], axis=1)
+
+
+# ---------------------------------------------------------------------------------------
+# Rows at different positions
+#
+# The model is given where each row of its input starts (`starts`, the tokens the row has
+# been fed). One sequence, or rows that have all been fed the same number of tokens, take
+# the paths written for one position; rows of a batch at different positions take the
+# general ones below, which give each row what it would have alone.
+
+
+def _same(values: list[int]) -> bool:
+    return len(set(values)) == 1
+
+
+def _first_position(starts: list[int]) -> int | mx.array:
+    """The position of each row's first new token, as RoPE takes it."""
+    return starts[0] if _same(starts) else mx.array(starts)
+
+
+def _positions(starts: list[int], length: int) -> mx.array:
+    """The positions of the new tokens: [1, L] when the rows share them, else [B, L]."""
+    first = mx.array(starts[:1] if _same(starts) else starts)
+    return first[:, None] + mx.arange(length)[None]
+
+
+def _append_entries(
+    stored: mx.array | None, new: mx.array, at: list[int], counts: list[int]
+) -> mx.array:
+    """`stored` [B, K, D] with row r's first counts[r] rows of `new` [B, n, D] written from
+    column at[r], where the row's entries end. Entry i of a row is at column i, and what
+    follows a row's last entry is unused: only the longest row fills its width."""
+    width = 0 if stored is None else stored.shape[1]
+    if _same(at) and at[0] == width and all(n == new.shape[1] for n in counts):
+        return _append(stored, new)
+    longest = max(start + n for start, n in zip(at, counts, strict=True))
+    if stored is None:
+        stored = mx.zeros((new.shape[0], 0, new.shape[2]), dtype=new.dtype)
+    stored = mx.pad(stored, [(0, 0), (0, longest - width), (0, 0)])
+    # Column c of row r takes new entry c - at[r], where there is one
+    entry = mx.arange(longest)[None] - mx.array(at)[:, None]
+    written = (entry >= 0) & (entry < mx.array(counts)[:, None])
+    entry = mx.clip(entry, 0, new.shape[1] - 1)[..., None]
+    moved = mx.take_along_axis(
+        new, mx.broadcast_to(entry, (*entry.shape[:2], new.shape[2])), axis=1
+    )
+    return mx.where(written[..., None], moved, stored)
+
+
+def _take_entries(stored: mx.array, at: list[int], count: int) -> mx.array:
+    """The `count` entries of each row from column at[r] on ([B, count, D]); past a row's
+    last entry, whatever is there."""
+    if _same(at) and at[0] + count == stored.shape[1]:
+        return stored[:, at[0] :]
+    columns = mx.array(at)[:, None] + mx.arange(count)[None]
+    columns = mx.minimum(columns, stored.shape[1] - 1)[..., None]
+    return mx.take_along_axis(
+        stored, mx.broadcast_to(columns, (*columns.shape[:2], stored.shape[2])), axis=1
+    )
 
 
 # ---------------------------------------------------------------------------------------
@@ -685,7 +752,7 @@ class Engram(nn.Module):
         if table is not None:
             self.embed._host = table
 
-    def _rows(self, inputs: mx.array, cache: "LayerCache", dtype: mx.Dtype) -> mx.array:
+    def _rows(self, inputs: mx.array, cache: "LayerState", dtype: mx.Dtype) -> mx.array:
         hasher = self._hasher
         if hasher is None:
             raise RuntimeError(
@@ -693,24 +760,30 @@ class Engram(nn.Module):
                 "after loading the weights"
             )
         batch = inputs.shape[0]
+        # The cache keeps the history as its distance to the pad id, what the history of
+        # a sequence that starts is filled with: a row that joins a batch without one
+        # holds zeros.
         if self.embed.on_device:
             history = cache.ngram_history
             if history is None:
                 history = mx.array(hasher.initial_history(batch))
-            ids, cache.ngram_history = hasher.hash_device(inputs, history)
+            else:
+                history = history + hasher.pad
+            ids, history = hasher.hash_device(inputs, history)
+            cache.ngram_history = history - hasher.pad
             return self.embed.lookup_device(ids, dtype)
         history_host = (
             hasher.initial_history(batch)
             if cache.ngram_history is None
-            else np.array(cache.ngram_history, dtype=np.int64)
+            else np.array(cache.ngram_history, dtype=np.int64) + hasher.pad
         )
         tokens = np.array(inputs, dtype=np.int64)
         ids_host, new_history = hasher.hash_host(tokens, history_host)
-        cache.ngram_history = mx.array(new_history)
+        cache.ngram_history = mx.array(new_history - hasher.pad)
         return self.embed.lookup_host(ids_host, dtype)
 
     def __call__(
-        self, streams: mx.array, inputs: mx.array, cache: "LayerCache"
+        self, streams: mx.array, inputs: mx.array, cache: "LayerState"
     ) -> mx.array:
         batch, length = streams.shape[:2]
         rows = self._rows(inputs, cache, streams.dtype)  # [B, L, cols, head_dim]
@@ -737,14 +810,28 @@ class Engram(nn.Module):
 # Attention
 
 
-class LayerCache:
-    """Cache for one layer: the sliding window, the closed compressed groups and their
-    index keys, the rows of the group still filling up, and, for an engram layer, the
-    n-gram history (the last compressed token ids)."""
+# The arrays of a layer's cache that hold a row for each token or each group of tokens. A
+# batch's rows have different numbers of them: these keep a row's newest at the last
+# column (its unused columns come first) ...
+_NEWEST_LAST = ("window", "pending_kv", "pending_gate")
+# ... and these keep a row's entry i at column i (its unused columns come last), so that
+# an entry has the same index in every row.
+_CACHE_FIELDS = ("compress_kv", "index_k")
 
-    def __init__(self, window_size: int):
+
+class LayerState:
+    """What a layer keeps of the tokens it was fed: the sliding window, the closed
+    compressed groups and their index keys, the rows of the group still filling up, and,
+    for an engram layer, the n-gram history (the last compressed token ids, relative to
+    the pad id).
+
+    `ratios` gives the tokens to an entry of compress_kv and of index_k, for the layers
+    that keep them: their own compressor's ratio, or, for the first layer of a pipeline
+    stage, that of the layer of the stage before whose entries it keeps."""
+
+    def __init__(self, window_size: int, ratios: dict[str, int] | None = None):
         self.window_size = window_size
-        self.offset = 0
+        self.ratios: dict[str, int] = dict(ratios or {})
         self.window: mx.array | None = None
         self.compress_kv: mx.array | None = None
         self.index_k: mx.array | None = None
@@ -752,11 +839,18 @@ class LayerCache:
         self.pending_gate: mx.array | None = None
         self.ngram_history: mx.array | None = None
 
+    def starts(self, batch: int) -> list[int]:
+        """The tokens each of the `batch` rows has been fed."""
+        raise NotImplementedError
+
+    def _advance(self, tokens: int) -> None:
+        raise NotImplementedError
+
     def update_window(self, kv: mx.array) -> mx.array:
         """The window with kv appended; keeps the last window_size rows."""
         window = _append(self.window, kv)
         self.window = window[:, -self.window_size :]
-        self.offset += kv.shape[1]
+        self._advance(kv.shape[1])
         return window
 
     def _arrays(self) -> list[mx.array | None]:
@@ -777,18 +871,42 @@ class LayerCache:
         # Evicted window rows and closed compressed groups cannot be restored.
         return False
 
-    def empty(self) -> bool:
-        return self.offset == 0
-
     @property
     def nbytes(self) -> int:
         return sum(a.nbytes for a in self._arrays() if a is not None)
+
+    def _held(self, name: str, offset: int) -> int:
+        """How many columns of the array `name` a row that was fed `offset` tokens has."""
+        if name == "window":
+            return min(offset, self.window_size)
+        if name in _CACHE_FIELDS:
+            return offset // self.ratios[name]
+        # The tokens of the group that is filling up
+        return offset % self.ratios["compress_kv"]
+
+
+class LayerCache(LayerState):
+    """The cache of one sequence, or of sequences that were all fed the same number of
+    tokens (`offset`)."""
+
+    def __init__(self, window_size: int, ratios: dict[str, int] | None = None):
+        super().__init__(window_size, ratios)
+        self.offset = 0
+
+    def starts(self, batch: int) -> list[int]:
+        return [self.offset] * batch
+
+    def _advance(self, tokens: int) -> None:
+        self.offset += tokens
+
+    def empty(self) -> bool:
+        return self.offset == 0
 
     def prefix_cache_snapshot(self) -> Self:
         """An independent copy (exo's prefix cache). The arrays are immutable, so the copy
         shares them; they are evaluated so the snapshot holds no lazy graph."""
         mx.eval(*self.state)
-        copy = type(self)(self.window_size)
+        copy = type(self)(self.window_size, self.ratios)
         copy.offset = self.offset
         copy.window = self.window
         copy.compress_kv = self.compress_kv
@@ -797,6 +915,138 @@ class LayerCache:
         copy.pending_gate = self.pending_gate
         copy.ngram_history = self.ngram_history
         return copy
+
+    @classmethod
+    def merge(cls, caches: "list[LayerCache]") -> "BatchLayerCache":
+        """The caches of single sequences as the rows of a batch's."""
+        return BatchLayerCache.merge(caches)
+
+
+def _fit(array: mx.array, width: int, *, newest_last: bool) -> mx.array:
+    """`array` [B, K, D] at `width` columns: the unused ones cut or added at the side
+    that holds them."""
+    extra = width - array.shape[1]
+    if extra > 0:
+        sides = (extra, 0) if newest_last else (0, extra)
+        return mx.pad(array, [(0, 0), sides, (0, 0)])
+    if extra < 0:
+        return array[:, -width:] if newest_last and width else array[:, :width]
+    return array
+
+
+class BatchLayerCache(LayerState):
+    """The cache of sequences decoding together, a row each, that were fed different
+    numbers of tokens (`offsets`): mlx-lm's batch cache interface (merge, extend, filter,
+    extract), as exo's decode batch uses it.
+
+    Each array is as wide as its longest row needs and no wider, so rows that were all fed
+    the same number of tokens are laid out exactly as a LayerCache's. The arrays are never
+    written in place: rows merged from a LayerCache share nothing the batch could change."""
+
+    def __init__(
+        self, window_size: int, ratios: dict[str, int] | None, offsets: list[int]
+    ):
+        super().__init__(window_size, ratios)
+        self.offsets = list(offsets)
+
+    def starts(self, batch: int) -> list[int]:
+        if batch != len(self.offsets):
+            raise ValueError(
+                f"The cache holds {len(self.offsets)} sequences, the input {batch}"
+            )
+        return self.offsets
+
+    def _advance(self, tokens: int) -> None:
+        self.offsets = [offset + tokens for offset in self.offsets]
+
+    def empty(self) -> bool:
+        return not any(self.offsets)
+
+    def _width(self, name: str) -> int:
+        return max(self._held(name, offset) for offset in self.offsets)
+
+    def filter(self, batch_indices: list[int]) -> None:
+        """Keep these rows only, in this order."""
+        rows = mx.array(batch_indices)
+        self.offsets = [self.offsets[i] for i in batch_indices]
+        for name in (*_NEWEST_LAST, *_CACHE_FIELDS):
+            array = cast(mx.array | None, getattr(self, name))
+            if array is not None:
+                # No wider than the rows that are left need
+                kept = _fit(
+                    array[rows], self._width(name), newest_last=name in _NEWEST_LAST
+                )
+                setattr(self, name, kept)
+        if self.ngram_history is not None:
+            self.ngram_history = self.ngram_history[rows]
+
+    def extend(self, other: "BatchLayerCache") -> None:
+        """Add the other batch's rows after this one's."""
+        ours, theirs = len(self.offsets), len(other.offsets)
+        # The widths below are those of all the rows
+        self.offsets = self.offsets + other.offsets
+        for name in (*_NEWEST_LAST, *_CACHE_FIELDS):
+            pair = (
+                cast(mx.array | None, getattr(self, name)),
+                cast(mx.array | None, getattr(other, name)),
+            )
+            like = next((a for a in pair if a is not None), None)
+            if like is None:
+                continue
+            parts = [
+                _fit(
+                    mx.zeros((rows, 0, like.shape[2]), dtype=like.dtype)
+                    if array is None
+                    else array,
+                    self._width(name),
+                    newest_last=name in _NEWEST_LAST,
+                )
+                for array, rows in zip(pair, (ours, theirs), strict=True)
+            ]
+            setattr(self, name, mx.concatenate(parts))
+        histories = (self.ngram_history, other.ngram_history)
+        history = next((h for h in histories if h is not None), None)
+        if history is not None:
+            # Zeros are the history of a sequence that starts
+            self.ngram_history = mx.concatenate(
+                [
+                    mx.zeros((rows, history.shape[1]), dtype=history.dtype)
+                    if h is None
+                    else h
+                    for h, rows in zip(histories, (ours, theirs), strict=True)
+                ]
+            )
+
+    def extract(self, idx: int) -> LayerCache:
+        """Row idx as the cache of a sequence alone."""
+        cache = LayerCache(self.window_size, self.ratios)
+        cache.offset = offset = self.offsets[idx]
+        for name in (*_NEWEST_LAST, *_CACHE_FIELDS):
+            array = cast(mx.array | None, getattr(self, name))
+            if array is not None:
+                held = self._held(name, offset)
+                setattr(
+                    cache,
+                    name,
+                    _fit(array[idx : idx + 1], held, newest_last=name in _NEWEST_LAST),
+                )
+        if self.ngram_history is not None:
+            cache.ngram_history = self.ngram_history[idx : idx + 1]
+        return cache
+
+    @classmethod
+    def merge(cls, caches: list[LayerCache]) -> "BatchLayerCache":
+        """The caches of single sequences as the rows of a batch's."""
+        first, *rest = caches
+        batch = cls(first.window_size, first.ratios, [first.offset])
+        for name in (*_NEWEST_LAST, *_CACHE_FIELDS, "ngram_history"):
+            array = cast(mx.array | None, getattr(first, name))
+            if array is not None and array.shape[0] != 1:
+                raise ValueError("A batch takes the caches of single sequences")
+            setattr(batch, name, array)
+        for cache in rest:
+            batch.extend(cls.merge([cache]))
+        return batch
 
 
 class Compressor(nn.Module):
@@ -809,38 +1059,69 @@ class Compressor(nn.Module):
         self.kv_norm = nn.RMSNorm(args.head_dim, eps=args.rms_norm_eps)
 
     def pool(
-        self, x: mx.array, start_pos: int, cache: LayerCache
-    ) -> tuple[mx.array | None, int]:
-        """Pool each full group of ratio tokens into one latent. Returns the latents (None
-        if no group closed) and the index of the first one."""
+        self, x: mx.array, starts: list[int], cache: LayerState
+    ) -> tuple[mx.array | None, list[int], list[int]]:
+        """Pool each full group of ratio tokens into one latent. Returns the latents
+        ([B, n, D], None if no group closed), and for each row the index of its first one
+        and how many of them are its own (a row of a batch can close fewer groups than
+        another: its latents come first)."""
+        length = x.shape[1]
         if self.ratio == 1:
-            return self.kv_norm(self.kv_proj(x)), start_pos
+            return (
+                self.kv_norm(self.kv_proj(x)),
+                list(starts),
+                [length] * len(starts),
+            )
         h = x.astype(mx.float32)
-        pending = 0 if cache.pending_kv is None else cache.pending_kv.shape[1]
+        # A row's pending tokens are the last columns, then come the new ones
         kv = _append(cache.pending_kv, self.kv_proj(h))
         gate = _append(cache.pending_gate, self.gate_proj(h))
-        full = kv.shape[1] - kv.shape[1] % self.ratio
-        cache.pending_kv = kv[:, full:]
-        cache.pending_gate = gate[:, full:]
+        width = kv.shape[1]
+        held = [start % self.ratio + length for start in starts]
+        counts = [tokens // self.ratio for tokens in held]
+        pending = max(tokens % self.ratio for tokens in held)
+        cache.pending_kv = kv[:, width - pending :]
+        cache.pending_gate = gate[:, width - pending :]
         # A group takes the position of its first token.
-        first = (start_pos - pending) // self.ratio
-        if full == 0:
-            return None, first
+        first = [start // self.ratio for start in starts]
+        groups = max(counts)
+        if groups == 0:
+            return None, first, counts
         batch, _, dim = kv.shape
-        kv = kv[:, :full].reshape(batch, -1, self.ratio, dim)
-        gate = gate[:, :full].reshape(batch, -1, self.ratio, dim)
+        if _same(held):
+            full = groups * self.ratio
+            kv = kv[:, :full].reshape(batch, groups, self.ratio, dim)
+            gate = gate[:, :full].reshape(batch, groups, self.ratio, dim)
+        else:
+            # Each row's groups start at its own column. A row with fewer groups than
+            # `groups` reads past its tokens for the others: they are not kept.
+            columns = (
+                mx.array([width - tokens for tokens in held])[:, None, None]
+                + (mx.arange(groups) * self.ratio)[None, :, None]
+                + mx.arange(self.ratio)[None, None]
+            )
+            columns = mx.minimum(columns, width - 1)
+            kv = _gather_rows(kv, columns)
+            gate = _gather_rows(gate, columns)
         latent = mx.sum(kv * mx.softmax(gate, axis=2, precise=True), axis=2)
-        return self.kv_norm(latent.astype(x.dtype)), first
+        return self.kv_norm(latent.astype(x.dtype)), first, counts
 
 
-def _window_indices(*, previous: int, length: int, window: int) -> mx.array:
-    """The window rows each query attends to, -1 for none. The window holds the previous
-    rows, then the new ones."""
+def _window_indices(
+    starts: list[int], *, previous: int, length: int, window: int
+) -> mx.array:
+    """The window rows each query attends to ([B, L, k]), -1 for none. The window holds
+    the previous rows, then the new ones; a row that was fed fewer tokens than the window
+    holds has none of its own in the first of them."""
     width = min(window, previous + length)
     end = previous + mx.arange(length)
     start = mx.maximum(end - window + 1, 0)
     indices = start[:, None] + mx.arange(width)[None, :]
-    return mx.where(indices > end[:, None], -1, indices)
+    indices = mx.where(indices > end[:, None], -1, indices)
+    unused = [previous - min(tokens, window) for tokens in starts]
+    if not any(unused):
+        return mx.broadcast_to(indices, (len(starts), *indices.shape))
+    return mx.where(indices[None] < mx.array(unused)[:, None, None], -1, indices[None])
 
 
 def _gather_rows(values: mx.array, indices: mx.array) -> mx.array:
@@ -908,7 +1189,7 @@ class Indexer(nn.Module):
         index_k: mx.array | None,
         candidates: mx.array | None,
         rope: RoPE,
-        start_pos: int,
+        starts: list[int],
     ) -> tuple[mx.array, mx.array | None]:
         """The top-k compressed entries of each query (-1 for none) and the candidate
         mask: the one this layer selects, or the given one."""
@@ -918,17 +1199,18 @@ class Indexer(nn.Module):
         q = self.q_b_proj(q_residual).reshape(
             batch, length, self.num_heads, self.head_dim
         )
-        q = _apply_rope(q, rope, rope_dim=self.rope_dim, offset=start_pos)
+        q = _apply_rope(q, rope, rope_dim=self.rope_dim, offset=_first_position(starts))
         q = fake_quant_fp4(q, block_size=32)
         keys = index_k.astype(mx.float32)
         weights = self.weights_proj(x).astype(mx.float32) / math.sqrt(self.num_heads)
         scores = mx.matmul(q.astype(mx.float32), keys[:, None].swapaxes(-1, -2))
         scores = mx.maximum(scores, 0.0) / math.sqrt(self.head_dim)
         scores = mx.sum(scores * weights[..., None], axis=2)
-        # A query sees the groups that end at or before it.
-        lens = ((start_pos + 1 + mx.arange(length)) // self.ratio)[:, None]
-        visible = mx.arange(index_k.shape[1])[None, :] < lens
-        scores = mx.where(visible[None], scores, -mx.inf)
+        # A query sees the groups that end at or before it ([B or 1, L, 1]). In a batch
+        # index_k is as long as the longest row's: the others see the first of it.
+        lens = ((_positions(starts, length) + 1) // self.ratio)[..., None]
+        visible = mx.arange(index_k.shape[1])[None, None, :] < lens
+        scores = mx.where(visible, scores, -mx.inf)
 
         if self.is_candidate_source and self.candidate_topk_blocks > 0:
             block = self.candidate_block_size
@@ -954,7 +1236,7 @@ class Indexer(nn.Module):
 
         k = min(self.index_topk, index_k.shape[1])
         chosen = mx.argpartition(-scores, k - 1, axis=-1)[..., :k].astype(mx.int32)
-        return mx.where(chosen < lens[None], chosen, -1), candidates
+        return mx.where(chosen < lens, chosen, -1), candidates
 
 
 SharedState = dict[str, mx.array | None]
@@ -1007,12 +1289,13 @@ class Attention(nn.Module):
         self,
         x: mx.array,
         *,
-        start_pos: int,
+        starts: list[int],
         window_idx: mx.array,
-        cache: LayerCache,
+        cache: LayerState,
         shared: SharedState,
     ) -> mx.array:
         batch, length, _ = x.shape
+        start_pos = _first_position(starts)
         q_residual = self.q_a_norm(self.q_a_proj(x))
         q = self.q_b_proj(q_residual).reshape(
             batch, length, self.num_heads, self.head_dim
@@ -1026,7 +1309,7 @@ class Attention(nn.Module):
         indices = [window_idx]
         if self.ratio:
             if self.is_kv_source:
-                self._compress(x, start_pos=start_pos, cache=cache, shared=shared)
+                self._compress(x, starts=starts, cache=cache, shared=shared)
             if self.is_index_source:
                 topk, candidates = self.indexer.select(
                     x,
@@ -1034,7 +1317,7 @@ class Attention(nn.Module):
                     index_k=shared.get("index_k"),
                     candidates=shared.get("candidates"),
                     rope=self.rope,
-                    start_pos=start_pos,
+                    starts=starts,
                 )
                 shared["topk_idx"] = topk
                 if self.indexer.is_candidate_source:
@@ -1060,27 +1343,37 @@ class Attention(nn.Module):
         return self.o_b_proj(output.reshape(batch, length, -1))
 
     def _compress(
-        self, x: mx.array, *, start_pos: int, cache: LayerCache, shared: SharedState
+        self,
+        x: mx.array,
+        *,
+        starts: list[int],
+        cache: LayerState,
+        shared: SharedState,
     ) -> None:
         """Add the new compressed KV and index keys to the cache, and share them."""
-        latent, first = self.compressor.pool(x, start_pos, cache)
+        latent, first, counts = self.compressor.pool(x, starts, cache)
         if latent is not None:
+            offset = _first_position(first)
             kv = _apply_rope(
                 latent,
                 self.rope,
                 rope_dim=self.rope_dim,
-                offset=first,
+                offset=offset,
                 scale=self.ratio,
             )
             kv = fake_quant_fp4(kv, block_size=16, e4m3_scale=True)
-            cache.compress_kv = _append(cache.compress_kv, kv)
+            cache.compress_kv = _append_entries(cache.compress_kv, kv, first, counts)
             if self.is_index_source:
                 k = self.indexer.k_norm(self.indexer.k_proj(latent))
                 k = _apply_rope(
-                    k, self.rope, rope_dim=self.rope_dim, offset=first, scale=self.ratio
+                    k,
+                    self.rope,
+                    rope_dim=self.rope_dim,
+                    offset=offset,
+                    scale=self.ratio,
                 )
                 k = fake_quant_fp4(k, block_size=32)
-                cache.index_k = _append(cache.index_k, k)
+                cache.index_k = _append_entries(cache.index_k, k, first, counts)
         shared["compress_kv"] = cache.compress_kv
         if self.is_index_source:
             shared["index_k"] = cache.index_k
@@ -1222,9 +1515,9 @@ class DecoderLayer(nn.Module):
         pre_mix: mx.array,
         *,
         inputs: mx.array,
-        start_pos: int,
+        starts: list[int],
         window_idx: mx.array,
-        cache: LayerCache,
+        cache: LayerState,
         shared: SharedState,
     ) -> tuple[mx.array, mx.array]:
         if self.engram is not None:
@@ -1233,7 +1526,7 @@ class DecoderLayer(nn.Module):
         attn_pre, attn_post, attn_comb = self.attn_hc.mixes(streams)
         h = self.input_layernorm(_collapse(streams, pre_mix))
         h = self.self_attn(
-            h, start_pos=start_pos, window_idx=window_idx, cache=cache, shared=shared
+            h, starts=starts, window_idx=window_idx, cache=cache, shared=shared
         )
         streams = _expand(h, streams, attn_post, attn_comb)
 
@@ -1282,26 +1575,36 @@ def _entries(args: ModelArgs, source: int | None, position: int) -> int:
     return position // args.compress_ratios[source] if source is not None else 0
 
 
+def _new_entries(
+    args: ModelArgs, source: int, length: int, starts: list[int]
+) -> list[int]:
+    """The entries of layer `source` each row closes over its next `length` tokens."""
+    return [
+        _entries(args, source, start + length) - _entries(args, source, start)
+        for start in starts
+    ]
+
+
 def _index_keys(args: ModelArgs, layer: int, position: int) -> int:
     return _entries(args, _shared_reads(args, layer).get("index_k"), position)
 
 
-_CACHE_FIELDS = ("compress_kv", "index_k")
 Layout = list[tuple[str, tuple[int, ...], mx.Dtype]]
 
 
 def _layout(
     args: ModelArgs,
     crossing: dict[str, int],
-    batch: int,
     length: int,
-    start_pos: int,
+    starts: list[int],
     dtype: mx.Dtype,
 ) -> Layout:
     """The parts of the message at a stage boundary, as (key, shape, dtype). Compressed
     KV and index keys take the streams' dtype: the next stage cannot know the dtype the
-    stage before makes them in."""
-    end = start_pos + length
+    stage before makes them in. With rows at different positions, each part is as long as
+    the row with the most of it needs."""
+    batch = len(starts)
+    ends = [start + length for start in starts]
     layout: Layout = [
         ("streams", (batch, length, args.hc_mult, args.hidden_size), dtype),
         ("pre_mix", (batch, length, args.hc_mult), mx.float32),
@@ -1309,16 +1612,18 @@ def _layout(
     for key, source in crossing.items():
         if key in _CACHE_FIELDS:
             # Only the new entries: the next stage keeps the earlier ones.
-            new = _entries(args, source, end) - _entries(args, source, start_pos)
+            new = max(_new_entries(args, source, length, starts))
             width = args.head_dim if key == "compress_kv" else args.index_head_dim
             layout.append((key, (batch, new, width), dtype))
         elif key == "candidates":
             # One flag for each candidate block.
             block = args.candidate_block_size
-            blocks = (_index_keys(args, source, end) + block - 1) // block
+            keys = max(_index_keys(args, source, end) for end in ends)
+            blocks = (keys + block - 1) // block
             layout.append((key, (batch, length, blocks), mx.bool_))
         else:
-            topk = min(args.index_topk, _index_keys(args, source, end))
+            keys = max(_index_keys(args, source, end) for end in ends)
+            topk = min(args.index_topk, keys)
             layout.append((key, (batch, length, topk), mx.int32))
     return layout
 
@@ -1397,22 +1702,34 @@ class TextModel(nn.Module):
         ]
 
     def make_cache(self) -> list[LayerCache]:
-        return [LayerCache(self.args.sliding_window) for _ in self.pipeline_layers]
+        caches: list[LayerCache] = []
+        for layer in self.pipeline_layers:
+            attention = layer.self_attn
+            ratios: dict[str, int] = {}
+            if attention.ratio and attention.is_kv_source:
+                ratios["compress_kv"] = attention.ratio
+                if attention.is_index_source:
+                    ratios["index_k"] = attention.ratio
+            if not caches and self._stage is not None:
+                # The stage's first layer keeps what the stage before sends of these
+                for key, source in self._stage.shared_in.items():
+                    if key in _CACHE_FIELDS:
+                        ratios[key] = self.args.compress_ratios[source]
+            caches.append(LayerCache(self.args.sliding_window, ratios))
+        return caches
 
     def _receive(
         self,
         stage: PipelineStage,
         like: mx.array,
-        start_pos: int,
-        cache: LayerCache,
+        starts: list[int],
+        cache: LayerState,
         shared: SharedState,
     ) -> tuple[mx.array, mx.array]:
         """Receive the streams and pre_mix, and put the shared state in `shared`."""
         assert stage.previous_rank is not None
-        batch, length = like.shape[:2]
-        layout = _layout(
-            self.args, stage.shared_in, batch, length, start_pos, like.dtype
-        )
+        length = like.shape[1]
+        layout = _layout(self.args, stage.shared_in, length, starts, like.dtype)
         size = sum(_nbytes(shape, dtype) for _, shape, dtype in layout)
         packed = mx.distributed.recv(
             (size,), mx.uint8, stage.previous_rank, group=stage.group
@@ -1428,11 +1745,21 @@ class TextModel(nn.Module):
                 # The first layer never writes this field, so it keeps the entries of the
                 # source in the stage before.
                 if part.shape[1]:
+                    source = stage.shared_in[key]
                     current = cast(mx.array | None, getattr(cache, key))
-                    setattr(cache, key, _append(current, part))
+                    grown = _append_entries(
+                        current,
+                        part,
+                        [_entries(self.args, source, start) for start in starts],
+                        _new_entries(self.args, source, length, starts),
+                    )
+                    setattr(cache, key, grown)
                 shared[key] = cast(mx.array | None, getattr(cache, key))
             elif key == "candidates":
-                keys = _index_keys(self.args, stage.shared_in[key], start_pos + length)
+                keys = max(
+                    _index_keys(self.args, stage.shared_in[key], start + length)
+                    for start in starts
+                )
                 mask = mx.repeat(part, self.args.candidate_block_size, axis=-1)
                 shared[key] = mask[..., :keys] if keys else None
             else:
@@ -1444,15 +1771,13 @@ class TextModel(nn.Module):
         stage: PipelineStage,
         streams: mx.array,
         pre_mix: mx.array,
-        start_pos: int,
+        starts: list[int],
         shared: SharedState,
     ) -> mx.array:
         """Send the streams, pre_mix and the shared state the next stages read."""
         assert stage.next_rank is not None
-        batch, length = streams.shape[:2]
-        layout = _layout(
-            self.args, stage.shared_out, batch, length, start_pos, streams.dtype
-        )
+        length = streams.shape[1]
+        layout = _layout(self.args, stage.shared_out, length, starts, streams.dtype)
         state: SharedState = {**shared, "streams": streams, "pre_mix": pre_mix}
         parts: list[mx.array] = []
         for key, shape, dtype in layout:
@@ -1462,7 +1787,12 @@ class TextModel(nn.Module):
                 part = mx.zeros(shape, dtype)
             elif key in _CACHE_FIELDS:
                 # It holds all entries so far; send only the new ones.
-                part = part[:, part.shape[1] - shape[1] :]
+                source = stage.shared_out[key]
+                part = _take_entries(
+                    part,
+                    [_entries(self.args, source, start) for start in starts],
+                    shape[1],
+                )
             elif key == "candidates":
                 part = part[..., :: self.args.candidate_block_size]
             if tuple(part.shape) != shape or part.dtype != dtype:
@@ -1478,20 +1808,21 @@ class TextModel(nn.Module):
         return sent
 
     def __call__(
-        self, inputs: mx.array, cache: list[LayerCache] | None = None
+        self, inputs: mx.array, cache: Sequence[LayerState] | None = None
     ) -> mx.array:
         h = self.embed_tokens(inputs)
         batch, length, _ = h.shape
         layers = self.pipeline_layers
-        caches = cache if cache is not None else self.make_cache()
-        start_pos = caches[0].offset
+        caches: Sequence[LayerState] = cache if cache is not None else self.make_cache()
+        # The tokens each row was fed before these. The starts are read before any layer
+        # moves its cache on, and every layer's cache holds the same.
+        starts = list(caches[0].starts(batch))
         # Every layer's window holds the same rows, so all use the same indices.
         window = caches[0].window
         previous = 0 if window is None else window.shape[1]
         window_idx = _window_indices(
-            previous=previous, length=length, window=self.args.sliding_window
+            starts, previous=previous, length=length, window=self.args.sliding_window
         )
-        window_idx = mx.broadcast_to(window_idx, (batch, *window_idx.shape))
 
         streams = mx.broadcast_to(
             h[:, :, None, :], (batch, length, self.args.hc_mult, self.args.hidden_size)
@@ -1501,16 +1832,14 @@ class TextModel(nn.Module):
         shared: SharedState = {}
         stage = self._stage
         if stage is not None and stage.previous_rank is not None:
-            streams, pre_mix = self._receive(
-                stage, streams, start_pos, caches[0], shared
-            )
+            streams, pre_mix = self._receive(stage, streams, starts, caches[0], shared)
 
         for layer, layer_cache in zip(layers, caches, strict=True):
             streams, pre_mix = layer.forward(
                 streams,
                 pre_mix,
                 inputs=inputs,
-                start_pos=start_pos,
+                starts=starts,
                 window_idx=window_idx,
                 cache=layer_cache,
                 shared=shared,
@@ -1529,7 +1858,7 @@ class TextModel(nn.Module):
                 )
             )
         if stage is not None and stage.next_rank is not None:
-            sent = self._send(stage, streams, pre_mix, start_pos, shared)
+            sent = self._send(stage, streams, pre_mix, starts, shared)
             dependent = mx.depends([streams, pre_mix], sent)
             streams, pre_mix = dependent
             last_window = caches[-1].window
@@ -1612,7 +1941,7 @@ class Model(nn.Module):
         self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
 
     def __call__(
-        self, inputs: mx.array, cache: list[LayerCache] | None = None
+        self, inputs: mx.array, cache: Sequence[LayerState] | None = None
     ) -> mx.array:
         out = self.model(inputs, cache)
         return out.astype(mx.float32) @ self.lm_head.weight.astype(mx.float32).T

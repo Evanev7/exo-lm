@@ -42,6 +42,10 @@ Local changes against the fork's file:
 - Caches are mlx-lm's ArraysCache (the PLE layer's has four entries: the Gated DeltaNet's
   two, the PLE conv state and the n-gram context) and a KVCache that also keeps the
   indexer's keys.
+- Sequences of different lengths decode in one batch: QSAKVCache merges into
+  BatchQSAKVCache, and the indexer takes each row's own position. The n-gram context is
+  cached relative to the EOS id, so that the zeros ArraysCache gives a row with no state
+  are an empty context.
 - Strict typing.
 """
 
@@ -65,7 +69,7 @@ from mlx_lm.models.base import (
     create_ssm_mask,
     scaled_dot_product_attention,
 )
-from mlx_lm.models.cache import ArraysCache, KVCache, QuantizedKVCache
+from mlx_lm.models.cache import ArraysCache, BatchKVCache, KVCache, QuantizedKVCache
 from mlx_lm.models.qwen3_5 import GatedDeltaNet as Qwen3_5GatedDeltaNet
 from mlx_lm.models.qwen3_5 import TextModelArgs as Qwen3_5TextModelArgs
 from mlx_lm.models.qwen3_next import Qwen3NextMLP, Qwen3NextRMSNormGated
@@ -655,13 +659,17 @@ class PLELayer(nn.Module):
         context = (
             cast(mx.array | None, cache[_PLE_CONTEXT]) if cache is not None else None
         )
+        # Cached as the distance to EOS, what an empty context is filled with: a batch
+        # gives a row that joins without state zeros (ArraysCache.extend)
         if context is not None:
-            previous = np.array(context, dtype=np.int64)
+            previous = np.array(context, dtype=np.int64) + hasher.eos
         else:
             previous = np.full((batch, hasher.context_len), hasher.eos, dtype=np.int64)
         history = np.concatenate([previous, ids], axis=1)
         if cache is not None:
-            cache[_PLE_CONTEXT] = mx.array(history[:, -hasher.context_len :])
+            cache[_PLE_CONTEXT] = mx.array(
+                history[:, -hasher.context_len :] - hasher.eos
+            )
         return hasher(history)[:, -ids.shape[1] :]
 
     def _short_conv(self, x: mx.array, cache: ArraysCache | None) -> mx.array:
@@ -723,6 +731,118 @@ class QSAKVCache(KVCache):
         # A quantized cache would drop the indexer's keys and silently attend densely
         raise ValueError("Qwen Sparse Attention does not support a quantized KV cache")
 
+    @classmethod
+    def merge(cls, caches: "list[QSAKVCache]") -> "BatchQSAKVCache":
+        return BatchQSAKVCache.merge(caches)
+
+
+class BatchQSAKVCache(BatchKVCache):
+    """Sequences of different lengths decoding together, one row each. The attention keys
+    and values are left-padded, as BatchKVCache keeps them. The indexer's keys (B, L,
+    index_head_dim) are left-aligned instead (a row's token i is at column i, whatever
+    follows its last token is unused), so that every row's blocks start at the same
+    columns; `to_key_columns` takes a selection made there to the attention keys."""
+
+    def __init__(self, left_padding: list[int]) -> None:
+        super().__init__(left_padding)
+        self.index_keys: mx.array | None = None
+
+    def update_index(self, keys: mx.array) -> mx.array:
+        """Store ``keys`` (B, S, D) after each row's last token (the attention keys of the
+        same tokens are stored after) and return the keys so far, as wide as the longest
+        row."""
+        batch, length, dims = keys.shape
+        end = self._idx + length
+        if self.index_keys is None or end > self.index_keys.shape[1]:
+            # Its own array: the update below is in place
+            grown = mx.zeros((batch, end + self.step, dims), keys.dtype)
+            if self.index_keys is not None:
+                grown[:, : self.index_keys.shape[1]] = self.index_keys
+            self.index_keys = grown
+        rows = mx.arange(batch)[:, None]
+        columns = self.offset[:, None] + mx.arange(length)[None]
+        self.index_keys[rows, columns] = keys
+        return self.index_keys[:, :end]
+
+    def to_key_columns(self, selected: mx.array) -> mx.array:
+        """``selected`` (B, S, L), a flag for each of a row's tokens, as flags for the
+        columns of the attention keys: shifted right by the row's padding, which is not
+        selected."""
+        source = mx.arange(selected.shape[-1])[None] - self.left_padding[:, None]
+        shifted = mx.take_along_axis(
+            selected,
+            mx.broadcast_to(mx.maximum(source, 0)[:, None], selected.shape),
+            axis=-1,
+        )
+        return shifted & (source >= 0)[:, None]
+
+    @property
+    def nbytes(self) -> int:
+        extra = 0 if self.index_keys is None else self.index_keys.nbytes
+        return int(super().nbytes) + extra
+
+    def filter(self, batch_indices: list[int]) -> None:
+        index_keys = self.index_keys
+        super().filter(batch_indices)
+        if index_keys is not None:
+            # No wider than the longest row left
+            self.index_keys = index_keys[mx.array(batch_indices), : self._idx]
+
+    def extend(self, other: "BatchQSAKVCache") -> None:
+        ours, theirs = self._index_keys_and_rows(), other._index_keys_and_rows()
+        super().extend(other)
+        like = next((keys for keys, _ in (ours, theirs) if keys is not None), None)
+        if like is None:
+            return
+        padded: list[mx.array] = []
+        for keys, rows in (ours, theirs):
+            part = (
+                mx.zeros((rows, 0, like.shape[2]), like.dtype) if keys is None else keys
+            )
+            part = part[:, : self._idx]
+            padded.append(
+                mx.pad(part, [(0, 0), (0, self._idx - part.shape[1]), (0, 0)])
+            )
+        self.index_keys = mx.concatenate(padded)
+
+    def _index_keys_and_rows(self) -> tuple[mx.array | None, int]:
+        index_keys = self.index_keys
+        if index_keys is not None:
+            # The longest row's length: the rest is unused
+            index_keys = index_keys[:, : self._idx]
+        return index_keys, self.offset.shape[0]
+
+    def extract(self, idx: int) -> QSAKVCache:
+        plain = super().extract(idx)
+        cache = QSAKVCache()
+        cache.keys, cache.values, cache.offset = plain.keys, plain.values, plain.offset
+        if self.index_keys is not None:
+            cache.index_keys = mx.contiguous(
+                self.index_keys[idx : idx + 1, : cache.offset]
+            )
+        return cache
+
+    @classmethod
+    def merge(cls, caches: list[QSAKVCache]) -> "BatchQSAKVCache":  # type: ignore[override]
+        lengths = [c.offset for c in caches]
+        longest = max(lengths)
+        if longest == 0:
+            return cls([0] * len(caches))
+        merged = super().merge(caches)
+        assert isinstance(merged, cls)
+        like = next(c.index_keys for c in caches if c.index_keys is not None)
+        index_keys = mx.zeros((len(caches), longest, like.shape[2]), like.dtype)
+        for row, (length, cache) in enumerate(zip(lengths, caches, strict=True)):
+            if length:
+                assert cache.index_keys is not None
+                index_keys[row : row + 1, :length] = cache.index_keys[:, :length]
+        merged.index_keys = index_keys
+        return merged
+
+
+# A layer's cache: for one sequence, or for the rows of a batch
+LayerCache = ArraysCache | QSAKVCache | BatchQSAKVCache
+
 
 class QSAIndexer(nn.Module):
     """Picks, per query, ``indexer_budget / compress_ratio`` blocks of
@@ -746,7 +866,9 @@ class QSAIndexer(nn.Module):
         self.q_layernorm = ZeroCenteredRMSNorm(self.head_dim, args.rms_norm_eps)
         self.k_layernorm = ZeroCenteredRMSNorm(self.head_dim, args.rms_norm_eps)
 
-    def _rope(self, x: mx.array, offset: int = 0, scale: float = 1.0) -> mx.array:
+    def _rope(
+        self, x: mx.array, offset: int | mx.array = 0, scale: float = 1.0
+    ) -> mx.array:
         return mx.fast.rope(
             x,
             self.rotary_dims,
@@ -756,16 +878,20 @@ class QSAIndexer(nn.Module):
             offset=offset,
         )
 
-    def select(self, x: mx.array, cache: QSAKVCache | None) -> mx.array | None:
+    def select(
+        self, x: mx.array, cache: QSAKVCache | BatchQSAKVCache | None
+    ) -> mx.array | None:
         batch, length, _ = x.shape
         qk = self.index_qk_proj(x)
         split = self.n_heads * self.head_dim
         queries = qk[..., :split].reshape(batch, length, self.n_heads, self.head_dim)
         raw_keys = qk[..., split:].reshape(batch, length, self.head_dim)
-        offset = 0
+        # Where the rows are: one position for all of them, or (in a batch) one each
+        offset: int | mx.array = 0
         if cache is not None:
             offset = cache.offset
             raw_keys = cache.update_index(raw_keys)
+        # In a batch, the longest row's: a shorter row's keys end before
         kv_len = raw_keys.shape[1]
         n_blocks = kv_len // self.ratio
         if n_blocks <= self.block_topk:
@@ -783,10 +909,13 @@ class QSAIndexer(nn.Module):
         scores = queries.astype(mx.float32) @ pooled.astype(mx.float32).swapaxes(-1, -2)
         scores = mx.maximum(scores, 0).sum(axis=1) / math.sqrt(self.head_dim)
 
-        # A query can pick the complete blocks that end at or before it
-        positions = offset + mx.arange(length)
+        # A query can pick the complete blocks that end at or before it. (B or 1, S):
+        starts = (
+            offset[:, None] if isinstance(offset, mx.array) else mx.array([[offset]])
+        )
+        positions = starts + mx.arange(length)[None]
         complete = (positions + 1) // self.ratio
-        visible = mx.arange(n_blocks)[None, None] < complete[None, :, None]
+        visible = mx.arange(n_blocks)[None, None] < complete[..., None]
         visible = mx.broadcast_to(visible, scores.shape)
         scores = mx.where(visible, scores, -mx.inf)
         top = mx.argpartition(-scores, self.block_topk - 1, axis=-1)[
@@ -807,11 +936,14 @@ class QSAIndexer(nn.Module):
                 [keep, mx.zeros((batch, length, rest), dtype=mx.bool_)], axis=-1
             )
         # The query's own incomplete block (up to and including itself) is always kept
-        tokens = mx.arange(kv_len)
-        own = (tokens[None] >= (complete * self.ratio)[:, None]) & (
-            tokens[None] <= positions[:, None]
+        tokens = mx.arange(kv_len)[None, None]
+        own = (tokens >= (complete * self.ratio)[..., None]) & (
+            tokens <= positions[..., None]
         )
-        return (keep | own[None])[:, None]
+        keep = keep | own
+        if isinstance(cache, BatchQSAKVCache):
+            keep = cache.to_key_columns(keep)
+        return keep[:, None]
 
 
 class Attention(nn.Module):
@@ -835,7 +967,7 @@ class Attention(nn.Module):
         self.k_norm = ZeroCenteredRMSNorm(self.head_dim, args.rms_norm_eps)
         self.indexer = QSAIndexer(args, self.rotary_dims)
 
-    def _rope(self, x: mx.array, offset: int) -> mx.array:
+    def _rope(self, x: mx.array, offset: int | mx.array) -> mx.array:
         return mx.fast.rope(
             x,
             self.rotary_dims,
@@ -846,11 +978,15 @@ class Attention(nn.Module):
         )
 
     def __call__(
-        self, x: mx.array, mask: AttentionMask, cache: QSAKVCache | None
+        self,
+        x: mx.array,
+        mask: AttentionMask,
+        cache: QSAKVCache | BatchQSAKVCache | None,
     ) -> mx.array:
         batch, length, _ = x.shape
         selected = self.indexer.select(x, cache)
-        offset = cache.offset if cache is not None else 0
+        # One position for every row, or (in a batch) each row's own
+        offset: int | mx.array = cache.offset if cache is not None else 0
 
         queries, gate = mx.split(
             self.q_proj(x).reshape(batch, length, self.n_heads, -1), 2, axis=-1
@@ -959,7 +1095,7 @@ class DecoderLayer(nn.Module):
         self,
         h: mx.array,
         mask: AttentionMask = None,
-        cache: ArraysCache | QSAKVCache | None = None,
+        cache: LayerCache | None = None,
         ids: IntArray | None = None,
     ) -> mx.array:
         if self.ple is not None:
@@ -975,7 +1111,7 @@ class DecoderLayer(nn.Module):
             linear_mask = mask if isinstance(mask, mx.array) else None
             x = self.linear_attn(x, linear_mask, cache)
         else:
-            assert cache is None or isinstance(cache, QSAKVCache)
+            assert cache is None or isinstance(cache, (QSAKVCache, BatchQSAKVCache))
             x = self.self_attn(x, mask, cache)
         h = add_to_streams(h, x, inject)
 
@@ -1004,11 +1140,11 @@ class Qwen4ExpModel(nn.Module):
     def __call__(
         self,
         inputs: mx.array,
-        cache: Sequence[ArraysCache | QSAKVCache | None] | None = None,
+        cache: Sequence[LayerCache | None] | None = None,
         input_embeddings: mx.array | None = None,
     ) -> mx.array:
         h = self.embed_tokens(inputs) if input_embeddings is None else input_embeddings
-        layer_caches: Sequence[ArraysCache | QSAKVCache | None] = (
+        layer_caches: Sequence[LayerCache | None] = (
             cache if cache is not None else [None] * len(self.layers)
         )
         fa_mask: AttentionMask = None
@@ -1054,7 +1190,7 @@ class TextModel(nn.Module):
     def __call__(
         self,
         inputs: mx.array,
-        cache: Sequence[ArraysCache | QSAKVCache | None] | None = None,
+        cache: Sequence[LayerCache | None] | None = None,
         input_embeddings: mx.array | None = None,
     ) -> mx.array:
         out = self.model(inputs, cache, input_embeddings)
@@ -1090,7 +1226,7 @@ class Model(nn.Module):
     def __call__(
         self,
         inputs: mx.array,
-        cache: Sequence[ArraysCache | QSAKVCache | None] | None = None,
+        cache: Sequence[LayerCache | None] | None = None,
         input_embeddings: mx.array | None = None,
     ) -> mx.array:
         return self.language_model(inputs, cache, input_embeddings)

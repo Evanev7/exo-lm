@@ -39,8 +39,6 @@ FAMILY = ModelFamily(
                 parse=parse_deepseek_v41, after_thinking_parser=True
             ),
             post_load=_load_engram,
-            # Its per-layer cache can't be merged into or split from a batch yet.
-            batched_generation=False,
         ),
     ),
     model_classes=(
