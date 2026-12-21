@@ -40,6 +40,38 @@ FAMILY = ModelFamily(
             model_type="inkling_mm_model",
             model_class=InklingModel,
             tensor_parallel=InklingShardingStrategy,
+            # A dense layer before the mixtures of experts, and sliding-window layers
+            # with more heads than the global ones and a window shorter than a prompt
+            tiny_config={
+                "text_config": {
+                    "layer_types": [
+                        "hybrid",
+                        "hybrid",
+                        "hybrid_sliding",
+                        "hybrid_sliding",
+                    ],
+                    "mlp_layer_types": ["dense", "sparse", "sparse", "sparse"],
+                    "hidden_size": 32,
+                    "num_hidden_layers": 4,
+                    "num_attention_heads": 4,
+                    "num_key_value_heads": 2,
+                    "head_dim": 8,
+                    "swa_num_attention_heads": 8,
+                    "swa_num_key_value_heads": 2,
+                    "swa_head_dim": 8,
+                    "sliding_window_size": 8,
+                    "d_rel": 4,
+                    "rel_extent": 8,
+                    "log_scaling_n_floor": 16,
+                    "intermediate_size": 64,
+                    "moe_intermediate_size": 32,
+                    "n_routed_experts": 8,
+                    "num_experts_per_tok": 2,
+                    "n_shared_experts": 1,
+                    "route_scale": 2.0,
+                    "logits_mup_width_multiplier": 1.0,
+                },
+            },
             # Its reasoning, answers and tool calls are messages marked by special tokens
             # (parser.py); the generic thinking-tag and tool-call parsers don't apply.
             output_parser=OutputParser(

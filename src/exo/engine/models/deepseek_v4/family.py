@@ -23,6 +23,34 @@ FAMILY = ModelFamily(
             model_type="deepseek_v4",
             model_class=DeepseekV4Model,
             tensor_parallel=DeepseekV4ShardingStrategy,
+            # A layer of the window alone, then layers that also attend to keys compressed
+            # by 4 (with an indexer that keeps fewer of them than a prompt has) and by 128,
+            # the two ratios there are: the tests' prompts are too short for a key of the
+            # second kind to form. The first layer's experts are chosen by token, not by a
+            # gate.
+            tiny_config={
+                "hidden_size": 32,
+                "num_hidden_layers": 4,
+                "num_attention_heads": 8,
+                # The keys are rounded in blocks of 64 dimensions, their rotated ones apart
+                "head_dim": 72,
+                "qk_rope_head_dim": 8,
+                "q_lora_rank": 16,
+                "o_lora_rank": 8,
+                "o_groups": 2,
+                "sliding_window": 8,
+                "compress_ratios": [0, 4, 128, 4],
+                "index_n_heads": 4,
+                "index_head_dim": 32,
+                "index_topk": 4,
+                # The routed experts are quantised in groups of 32: a group for each rank
+                "moe_intermediate_size": 64,
+                "n_routed_experts": 8,
+                "n_shared_experts": 1,
+                "num_experts_per_tok": 2,
+                "num_hash_layers": 1,
+                "max_position_embeddings": 512,
+            },
             output_parser=OutputParser(
                 parse=parse_deepseek_v4, after_thinking_parser=True
             ),

@@ -44,6 +44,16 @@ FAMILY = ModelFamily(
             model_type="llama",
             model_class=LlamaModel,
             tensor_parallel=LlamaShardingStrategy,
+            tiny_config={
+                "hidden_size": 32,
+                "num_hidden_layers": 4,
+                "intermediate_size": 64,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "max_position_embeddings": 512,
+                "rms_norm_eps": 1e-5,
+                "rope_theta": 500000.0,
+            },
             # Llama 3's tool calls: bare JSON or after <|python_tag|>, with no markers
             # mlx-lm could find a tool parser by. Only for prompts with Llama 3's ipython
             # environment (a request with tools), so other checkpoints of the
@@ -63,6 +73,22 @@ FAMILY = ModelFamily(
             model_type="ministral3",
             model_class=Ministral3Model,
             tensor_parallel=Ministral3ShardingStrategy,
+            tiny_config={
+                "hidden_size": 32,
+                "num_hidden_layers": 4,
+                "intermediate_size": 64,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "head_dim": 8,
+                "max_position_embeddings": 512,
+                "rms_norm_eps": 1e-5,
+                "rope_parameters": {
+                    "rope_type": "default",
+                    "rope_theta": 1000000.0,
+                    "llama_4_scaling_beta": 0.1,
+                    "original_max_position_embeddings": 16,
+                },
+            },
         ),
     ),
     template_messages_hook=TemplateMessagesHook(

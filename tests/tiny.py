@@ -1,0 +1,104 @@
+"""A checkpoint of an architecture small enough to load in a moment: its `tiny_config`, random
+weights, and a tokenizer of single characters.
+
+It says nothing a real model would. What it has is the architecture's own code on every path
+its config reaches, which is what a test of sharding needs: two ranks must give the numbers
+one does, whatever the numbers are.
+"""
+
+import json
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any
+
+import mlx.core as mx
+from mlx.utils import tree_map
+from mlx_lm.utils import save_model
+from tokenizers import Tokenizer, decoders, models
+
+from exo.engine.models.family import Architecture
+from exo.engine.models.registry import get_model_classes
+
+# Printable ASCII, the newline and the tab, each a token of its own: every token decodes to a
+# text no other does, so a token's text names it.
+_CHARACTERS = [chr(code) for code in range(32, 127)] + ["\n", "\t"]
+_UNKNOWN = "<|unknown|>"
+_TURN_START = "<|im_start|>"
+_TURN_END = "<|im_end|>"
+_END_OF_SEQUENCE = "<|endoftext|>"
+_VOCABULARY = [*_CHARACTERS, _UNKNOWN, _TURN_START, _TURN_END, _END_OF_SEQUENCE]
+# The model's vocabulary stops one short of the tokenizer's: it has no logit for the end of
+# sequence, so it cannot stop before max_tokens, and every answer is as long as was asked.
+# It is even: a head that is split between two ranks along the vocabulary halves.
+MODEL_VOCABULARY_SIZE = len(_VOCABULARY) - 1
+assert MODEL_VOCABULARY_SIZE % 2 == 0
+
+_CHAT_TEMPLATE = (
+    "{% for message in messages %}"
+    f"{_TURN_START}{{{{ message['role'] }}}}\n{{{{ message['content'] }}}}{_TURN_END}\n"
+    "{% endfor %}"
+    f"{{% if add_generation_prompt %}}{_TURN_START}assistant\n{{% endif %}}"
+)
+
+
+def _randomised(parameter: object) -> object:
+    """The parameter with noise added, so that none is left as it was initialised: a gate at
+    zero or a scale at one makes its path contribute nothing, and a fault in how that path is
+    sharded would not show."""
+    if not isinstance(parameter, mx.array) or not mx.issubdtype(
+        parameter.dtype, mx.floating
+    ):
+        return parameter
+    # About the size of a linear layer's own initialisation, by its fan-in
+    scale = 0.1 if parameter.ndim < 2 else parameter.shape[-1] ** -0.5
+    noise = mx.random.normal(parameter.shape, dtype=parameter.dtype)
+    return parameter + scale * noise
+
+
+def _write_tokenizer(directory: Path) -> None:
+    vocabulary = {token: index for index, token in enumerate(_VOCABULARY)}
+    # No merges: what is between two special tokens is split into its characters
+    tokenizer = Tokenizer(
+        models.BPE(vocab=vocabulary, merges=[], unk_token=_UNKNOWN, fuse_unk=True)
+    )
+    tokenizer.decoder = decoders.Fuse()
+    tokenizer.add_special_tokens([_UNKNOWN, _TURN_START, _TURN_END, _END_OF_SEQUENCE])
+    tokenizer.save(str(directory / "tokenizer.json"))
+    (directory / "tokenizer_config.json").write_text(
+        json.dumps(
+            {
+                "tokenizer_class": "PreTrainedTokenizerFast",
+                "unk_token": _UNKNOWN,
+                "eos_token": _END_OF_SEQUENCE,
+                "chat_template": _CHAT_TEMPLATE,
+                "clean_up_tokenization_spaces": False,
+            }
+        )
+    )
+
+
+def write_tiny_checkpoint(architecture: Architecture, directory: Path) -> None:
+    """Write the architecture's tiny checkpoint into the directory: config.json, weights and
+    tokenizer, as `exo-lm DIRECTORY` loads them. The same weights every time."""
+    config: dict[str, Any] = {
+        "model_type": architecture.model_type,
+        "vocab_size": MODEL_VOCABULARY_SIZE,
+        **architecture.tiny_config,
+    }
+    # A checkpoint that carries more than a text model keeps the text model's config, its
+    # vocabulary's size with it, under text_config
+    text_config = config.get("text_config")
+    if isinstance(text_config, Mapping):
+        config["text_config"] = {"vocab_size": MODEL_VOCABULARY_SIZE, **text_config}
+    model_class, model_args_class = get_model_classes(config)
+    # Before the model is made: its own initialisation is random too
+    mx.random.seed(0)
+    # nn.Module's own constructor takes nothing; every model's takes its args
+    model = model_class(model_args_class.from_dict(config))  # type: ignore[call-arg]
+    model.update(tree_map(_randomised, model.parameters()))
+    mx.eval(model.parameters())
+
+    directory.mkdir(parents=True)
+    save_model(directory, model)
+    (directory / "config.json").write_text(json.dumps(config, indent=2))
+    _write_tokenizer(directory)

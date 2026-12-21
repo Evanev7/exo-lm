@@ -14,6 +14,44 @@ FAMILY = ModelFamily(
             tensor_parallel=Gemma4ShardingStrategy,
             # Refuses a split across ranks (see pipeline_parallel).
             pipeline_parallel=pipeline_parallel,
+            # What no one checkpoint has together: the small models' inputs to every
+            # layer and last layers that read the keys and values of earlier ones (and are
+            # twice as wide), and the large ones' mixture of experts beside the dense MLP
+            # and full-attention layers whose values are their keys. A window shorter than
+            # a prompt. Split in two by pipeline, the last two layers are not with the
+            # layers whose keys and values they read.
+            tiny_config={
+                "text_config": {
+                    "layer_types": [
+                        "sliding_attention",
+                        "full_attention",
+                        "sliding_attention",
+                        "full_attention",
+                        "sliding_attention",
+                        "full_attention",
+                    ],
+                    "hidden_size": 32,
+                    "num_hidden_layers": 6,
+                    "intermediate_size": 64,
+                    "num_attention_heads": 4,
+                    "num_key_value_heads": 2,
+                    "num_global_key_value_heads": 2,
+                    "head_dim": 8,
+                    "global_head_dim": 16,
+                    "num_kv_shared_layers": 2,
+                    "use_double_wide_mlp": True,
+                    "hidden_size_per_layer_input": 8,
+                    # No smaller than the vocabulary the tests give it
+                    "vocab_size_per_layer_input": 128,
+                    "attention_k_eq_v": True,
+                    "enable_moe_block": True,
+                    "num_experts": 8,
+                    "top_k_experts": 2,
+                    "moe_intermediate_size": 32,
+                    "sliding_window": 8,
+                    "max_position_embeddings": 512,
+                },
+            },
         ),
     ),
 )

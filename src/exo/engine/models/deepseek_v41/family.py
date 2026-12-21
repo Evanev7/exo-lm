@@ -35,6 +35,36 @@ FAMILY = ModelFamily(
             model_class=Model,
             tensor_parallel=DeepseekV41ShardingStrategy,
             pipeline_parallel=pipeline_parallel,
+            # A layer of the window alone, then three that also attend to keys compressed
+            # by 4, which the second layer makes: it and the last choose among them (fewer
+            # than a prompt has; the last from candidates of the second's), and the third
+            # uses the second's choice. Split in two by pipeline, the compressed keys, the
+            # indexer's keys, the choice and the candidates all cross to the second half.
+            # No layer has an engram: its tables are hashed by a tokenizer's own token map.
+            tiny_config={
+                "hidden_size": 32,
+                "num_hidden_layers": 4,
+                "num_attention_heads": 4,
+                "head_dim": 32,
+                "qk_rope_head_dim": 8,
+                "q_lora_rank": 16,
+                "o_lora_rank": 8,
+                "o_groups": 2,
+                "sliding_window": 8,
+                "compress_ratios": [0, 4, 4, 4],
+                "kv_source_layer_ids": [1],
+                "index_source_layer_ids": [1, 3],
+                "candidate_source_layer_id": 1,
+                "candidate_topk_blocks": 2,
+                "candidate_block_size": 2,
+                "index_n_heads": 2,
+                "index_head_dim": 32,
+                "index_topk": 2,
+                "moe_intermediate_size": 32,
+                "n_routed_experts": 8,
+                "num_experts_per_tok": 2,
+                "max_position_embeddings": 512,
+            },
             output_parser=OutputParser(
                 parse=parse_deepseek_v41, after_thinking_parser=True
             ),

@@ -22,6 +22,23 @@ FAMILY = ModelFamily(
             model_type="hy_v3",
             model_class=HyV3Model,
             tensor_parallel=HyV3ShardingStrategy,
+            # A dense layer before the mixtures of experts
+            tiny_config={
+                "hidden_size": 32,
+                "num_hidden_layers": 4,
+                "intermediate_size": 64,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "head_dim": 8,
+                "num_experts": 8,
+                "num_experts_per_tok": 2,
+                "num_shared_experts": 1,
+                "moe_intermediate_size": 32,
+                "router_scaling_factor": 2.5,
+                "first_k_dense_replace": 1,
+                "rms_norm_eps": 1e-5,
+                "max_position_embeddings": 512,
+            },
         ),
     ),
     model_classes=(

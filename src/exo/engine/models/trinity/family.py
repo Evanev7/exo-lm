@@ -17,6 +17,31 @@ FAMILY = ModelFamily(
             model_class=AfmoeModel,
             tensor_parallel=TrinityShardingStrategy,
             fix_pipeline_shard=fix_pipeline_shard,
+            # One dense layer before the mixtures of experts, and a window shorter than a
+            # prompt. Split in two by pipeline, one half has no sliding-window layer and the
+            # other no full-attention layer, and the first sliding layer is not among the
+            # first half's: what fix_pipeline_shard is for.
+            tiny_config={
+                "layer_types": [
+                    "full_attention",
+                    "full_attention",
+                    "sliding_attention",
+                    "sliding_attention",
+                ],
+                "hidden_size": 32,
+                "num_hidden_layers": 4,
+                "intermediate_size": 64,
+                "moe_intermediate_size": 32,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "head_dim": 8,
+                "max_position_embeddings": 512,
+                "num_experts": 8,
+                "num_experts_per_tok": 2,
+                "num_shared_experts": 1,
+                "num_dense_layers": 1,
+                "sliding_window": 8,
+            },
         ),
     ),
 )

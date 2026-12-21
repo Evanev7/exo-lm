@@ -12,32 +12,10 @@ from typing import Any
 import httpx
 import pytest
 
+from tests.asking import MAX_TOKENS, MESSAGES, chat_request, ok, said
 from tests.server import ExoServer
 
 pytestmark = pytest.mark.server
-
-MAX_TOKENS = 16
-MESSAGES = [{"role": "user", "content": "Name one colour."}]
-
-
-def _chat_request(model: str, **changes: object) -> dict[str, object]:
-    return {
-        "model": model,
-        "messages": MESSAGES,
-        "max_tokens": MAX_TOKENS,
-        "temperature": 0,
-        **changes,
-    }
-
-
-def _ok(response: httpx.Response) -> dict[str, Any]:
-    assert response.status_code == httpx.codes.OK, response.text
-    return response.json()
-
-
-def _said(message: dict[str, Any]) -> tuple[str, str]:
-    """What a chat message or delta holds: its thinking, and its answer."""
-    return message.get("reasoning_content") or "", message.get("content") or ""
 
 
 def _events(response: httpx.Response) -> Iterator[dict[str, Any]]:
@@ -50,13 +28,13 @@ def _events(response: httpx.Response) -> Iterator[dict[str, Any]]:
 @pytest.fixture(scope="session")
 def whole(server: ExoServer, model: str) -> dict[str, Any]:
     """The chat completion every other answer is held against."""
-    return _ok(server.client.post("/v1/chat/completions", json=_chat_request(model)))
+    return ok(server.client.post("/v1/chat/completions", json=chat_request(model)))
 
 
 def test_the_model_is_listed_under_the_name_it_was_given(
     server: ExoServer, model: str
 ) -> None:
-    listed = _ok(server.client.get("/v1/models"))["data"]
+    listed = ok(server.client.get("/v1/models"))["data"]
 
     assert model in [entry["id"] for entry in listed]
     assert {entry["owned_by"] for entry in listed} == {"exo-lm"}
@@ -68,7 +46,7 @@ def test_a_chat_completion_is_counted_and_named_as_asked(
     [choice] = whole["choices"]
     usage = whole["usage"]
 
-    assert "".join(_said(choice["message"])) != ""
+    assert "".join(said(choice["message"])) != ""
     assert whole["model"] == model
     assert usage["prompt_tokens"] > 0
     assert usage["total_tokens"] == usage["prompt_tokens"] + usage["completion_tokens"]
@@ -82,11 +60,9 @@ def test_a_chat_completion_is_counted_and_named_as_asked(
 def test_the_same_request_again_is_answered_the_same_from_the_prefix_cache(
     server: ExoServer, whole: dict[str, Any], model: str
 ) -> None:
-    again = _ok(server.client.post("/v1/chat/completions", json=_chat_request(model)))
+    again = ok(server.client.post("/v1/chat/completions", json=chat_request(model)))
 
-    assert _said(again["choices"][0]["message"]) == _said(
-        whole["choices"][0]["message"]
-    )
+    assert said(again["choices"][0]["message"]) == said(whole["choices"][0]["message"])
     assert again["usage"]["prompt_tokens"] == whole["usage"]["prompt_tokens"]
     assert again["usage"]["prompt_tokens_details"]["cached_tokens"] > 0
 
@@ -94,18 +70,18 @@ def test_the_same_request_again_is_answered_the_same_from_the_prefix_cache(
 def test_a_stream_is_the_whole_answer_in_pieces(
     server: ExoServer, whole: dict[str, Any], model: str
 ) -> None:
-    request = _chat_request(model, stream=True, stream_options={"include_usage": True})
+    request = chat_request(model, stream=True, stream_options={"include_usage": True})
     with server.client.stream("POST", "/v1/chat/completions", json=request) as response:
         assert response.status_code == httpx.codes.OK
         chunks = list(_events(response))
 
     deltas = [chunk["choices"][0] for chunk in chunks if chunk["choices"]]
-    pieces = [_said(choice["delta"]) for choice in deltas]
+    pieces = [said(choice["delta"]) for choice in deltas]
     streamed = (
         "".join(thinking for thinking, _ in pieces),
         "".join(answer for _, answer in pieces),
     )
-    assert streamed == _said(whole["choices"][0]["message"])
+    assert streamed == said(whole["choices"][0]["message"])
     # A chunk that does not end the answer has no finish_reason at all
     assert [c["finish_reason"] for c in deltas if c.get("finish_reason")] == [
         whole["choices"][0]["finish_reason"]
@@ -127,14 +103,14 @@ def test_claude_messages_is_the_same_answer(
         "max_tokens": MAX_TOKENS,
         "temperature": 0,
     }
-    message = _ok(server.client.post("/v1/messages", json=request))
+    message = ok(server.client.post("/v1/messages", json=request))
 
     blocks = message["content"]
-    said = (
+    in_blocks = (
         "".join(block["thinking"] for block in blocks if block["type"] == "thinking"),
         "".join(block["text"] for block in blocks if block["type"] == "text"),
     )
-    assert said == _said(whole["choices"][0]["message"])
+    assert in_blocks == said(whole["choices"][0]["message"])
     usage = message["usage"]
     # Claude counts the prompt's tokens read from the prefix cache apart from the rest
     assert (
@@ -153,10 +129,10 @@ def test_ollama_chat_is_the_same_answer(
         "stream": False,
         "options": {"num_predict": MAX_TOKENS, "temperature": 0},
     }
-    answer = _ok(server.client.post("/ollama/api/chat", json=request))
+    answer = ok(server.client.post("/ollama/api/chat", json=request))
 
     message = answer["message"]
-    assert (message.get("thinking") or "", message["content"]) == _said(
+    assert (message.get("thinking") or "", message["content"]) == said(
         whole["choices"][0]["message"]
     )
     assert answer["done"] is True
@@ -173,7 +149,7 @@ def test_openai_responses_is_the_same_answer(
         "max_output_tokens": MAX_TOKENS,
         "temperature": 0,
     }
-    answer = _ok(server.client.post("/v1/responses", json=request))
+    answer = ok(server.client.post("/v1/responses", json=request))
 
     thinking = "".join(
         part["text"]
@@ -181,80 +157,11 @@ def test_openai_responses_is_the_same_answer(
         if item["type"] == "reasoning"
         for part in item["summary"]
     )
-    assert (thinking, answer["output_text"]) == _said(whole["choices"][0]["message"])
+    assert (thinking, answer["output_text"]) == said(whole["choices"][0]["message"])
     usage = answer["usage"]
     assert usage["input_tokens"] == whole["usage"]["prompt_tokens"]
     assert usage["output_tokens"] == whole["usage"]["completion_tokens"]
     assert usage["total_tokens"] == usage["input_tokens"] + usage["output_tokens"]
-
-
-TOP_LOGPROBS = 5
-
-
-def _tokens(completion: dict[str, Any]) -> list[dict[str, Any]]:
-    """Each token of a chat completion asked for logprobs: the token, and the likeliest."""
-    return completion["choices"][0]["logprobs"]["content"]
-
-
-def _assert_same_up_to_a_near_tie(
-    one: list[dict[str, Any]], other: list[dict[str, Any]]
-) -> None:
-    """The same tokens, or the same up to a place where each chose a token the other also
-    held among its likeliest: two that were all but tied, told apart by rounding. After such
-    a place the two are different texts, and nothing more is asked of them. (vLLM's
-    check_logprobs_close.)"""
-    for position, (a, b) in enumerate(zip(one, other, strict=False)):
-        if a["token"] == b["token"]:
-            continue
-        likeliest_a = {top["token"]: top["logprob"] for top in a["top_logprobs"]}
-        likeliest_b = {top["token"]: top["logprob"] for top in b["top_logprobs"]}
-        assert b["token"] in likeliest_a, (
-            position,
-            a["token"],
-            likeliest_a,
-            b["token"],
-        )
-        assert a["token"] in likeliest_b, (
-            position,
-            b["token"],
-            likeliest_b,
-            a["token"],
-        )
-        return
-    assert len(one) == len(other)
-
-
-def test_two_ranks_by_pipeline_give_the_answer_one_does(
-    whole: dict[str, Any], model: str
-) -> None:
-    """The model's layers split across two processes on this machine, over the TCP ring: the
-    same arithmetic in the same order, so the same answer, token for token. The ring and the
-    broadcast of a request from rank 0 are between the question and it."""
-    with ExoServer(model, ranks=2, sharding="pipeline") as group:
-        split = _ok(
-            group.client.post("/v1/chat/completions", json=_chat_request(model))
-        )
-
-    assert _said(split["choices"][0]["message"]) == _said(
-        whole["choices"][0]["message"]
-    )
-    assert split["usage"] == whole["usage"]
-
-
-def test_two_ranks_by_tensor_give_the_answer_one_does_up_to_a_near_tie(
-    server: ExoServer, model: str
-) -> None:
-    """Every layer split across two processes and its halves summed: the family's tensor
-    sharding and, on a model with a mixture of experts, the wrappers put around those
-    (replace_layer). A sum of halves rounds differently from the whole, so two tokens that
-    were all but tied may swap; anything more is a fault in the sharding."""
-    request = _chat_request(model, logprobs=True, top_logprobs=TOP_LOGPROBS)
-    one = _ok(server.client.post("/v1/chat/completions", json=request))
-    with ExoServer(model, ranks=2, sharding="tensor") as group:
-        split = _ok(group.client.post("/v1/chat/completions", json=request))
-
-    _assert_same_up_to_a_near_tie(_tokens(one), _tokens(split))
-    assert split["usage"]["prompt_tokens"] == one["usage"]["prompt_tokens"]
 
 
 @pytest.fixture(scope="module")

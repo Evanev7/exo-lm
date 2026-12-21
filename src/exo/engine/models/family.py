@@ -3,7 +3,7 @@ prompts, how to parse its output, how to load its tokenizer, and optionally its 
 classes. Each family folder's ``family.py`` defines one ``ModelFamily``; ``registry.py``
 collects them."""
 
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, final
@@ -98,6 +98,12 @@ class Architecture:
 
     model_type: str
     model_class: type[nn.Module]
+    # The config.json of the smallest checkpoint that still has every kind of layer the
+    # architecture's sharding handles, less its model_type and vocab_size (its text_config's,
+    # when it has one): the tests give it random weights and require of two ranks what one
+    # answers (tests/tiny.py). Sizes that are split between ranks (heads, intermediate
+    # dimensions) are even.
+    tiny_config: Mapping[str, object]
     tensor_parallel: type[TensorParallelShardingStrategy] | None = None
     fix_pipeline_shard: PipelineShardFixup | None = None
     # Replaces the generic pipeline split (PipelineFirstLayer / PipelineLastLayer around the

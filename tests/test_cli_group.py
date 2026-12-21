@@ -5,7 +5,7 @@ import json
 import pytest
 
 from exo.cli import UsageError, build_group_config, parse_args, parse_jaccl_devices
-from exo.types.group import JacclGroup, RingGroup
+from exo.types.group import JacclGroup, JacclLink, RingGroup
 
 MESH_OF_4 = [
     [None, "a", "b", "c"],
@@ -25,7 +25,7 @@ LINE_OF_4 = [
     [None, "c", None, "a"],
     [None, None, "a", None],
 ]
-TWO_CABLES = [[None, ["x", "y"]], [["x", "y"], None]]
+TWO_CABLES: list[list[JacclLink]] = [[None, ["x", "y"]], [["x", "y"], None]]
 UNEQUAL_CABLES = [[None, ["x", "y"]], ["x", None]]
 
 

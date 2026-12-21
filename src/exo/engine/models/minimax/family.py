@@ -29,6 +29,22 @@ FAMILY = ModelFamily(
             model_type="minimax",
             model_class=MiniMaxModel,
             tensor_parallel=MiniMaxShardingStrategy,
+            tiny_config={
+                "hidden_size": 32,
+                "num_hidden_layers": 4,
+                "intermediate_size": 32,
+                "shared_intermediate_size": 32,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "head_dim": 8,
+                "rotary_dim": 4,
+                "num_local_experts": 8,
+                "num_experts_per_tok": 2,
+                "use_qk_norm": True,
+                "max_position_embeddings": 512,
+                "rms_norm_eps": 1e-6,
+                "rope_theta": 5000000.0,
+            },
         ),
         # mlx-lm's minimax_m3_vl is the text model; the checkpoints' vision tower isn't
         # loaded. Every layer keeps its own KV cache, so a pipeline split needs no fixup.
@@ -36,6 +52,31 @@ FAMILY = ModelFamily(
             model_type="minimax_m3_vl",
             model_class=MiniMaxM3Model,
             tensor_parallel=MiniMaxM3ShardingStrategy,
+            # A dense layer before the mixtures of experts, and every other layer's
+            # attention sparse: an indexer that keeps fewer blocks of keys than a prompt
+            # has. No vision tower is loaded.
+            tiny_config={
+                "text_config": {
+                    "sparse_attention_freq": [0, 1, 0, 1],
+                    "mlp_layer_types": ["dense", "sparse", "sparse", "sparse"],
+                    "hidden_size": 32,
+                    "num_hidden_layers": 4,
+                    "intermediate_size": 32,
+                    "dense_intermediate_size": 64,
+                    "shared_intermediate_size": 32,
+                    "num_attention_heads": 4,
+                    "num_key_value_heads": 2,
+                    "head_dim": 8,
+                    "num_local_experts": 8,
+                    "num_experts_per_tok": 2,
+                    "index_n_heads": 2,
+                    "index_head_dim": 8,
+                    "index_block_size": 4,
+                    "index_topk_blocks": 4,
+                    "index_local_blocks": 1,
+                    "max_position_embeddings": 512,
+                },
+            },
             # <mm:think> tags and namespaced XML tool calls. mlx-lm would detect <think>
             # (in the vocabulary, unused) and a JSON tool-call parser from the template.
             output_parser=OutputParser(

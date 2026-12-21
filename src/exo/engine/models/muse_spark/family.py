@@ -27,6 +27,38 @@ FAMILY = ModelFamily(
             model_class=MuseSparkModel,
             tensor_parallel=MuseSparkShardingStrategy,
             pipeline_parallel=pipeline_parallel,
+            # A window shorter than a prompt, and a layer without RoPE. Split in two by
+            # pipeline, one half has no sliding-window layer and the other no
+            # full-attention layer. No vision tower.
+            tiny_config={
+                "text_config": {
+                    "layer_types": [
+                        "full_attention",
+                        "full_attention",
+                        "sliding_attention",
+                        "sliding_attention",
+                    ],
+                    "layer_rope_theta": [10000.0, 0.0, 10000.0, 10000.0],
+                    "rope_parameters": {"rope_theta": 10000.0},
+                    "hidden_size": 32,
+                    "num_hidden_layers": 4,
+                    "num_attention_heads": 4,
+                    "num_key_value_heads": 2,
+                    "head_dim": 8,
+                    "sliding_window": 8,
+                    "num_local_experts": 8,
+                    "num_experts_per_tok": 2,
+                    "moe_hidden_size": 16,
+                    "moe_intermediate_size": 32,
+                    "rms_norm_eps": 1e-6,
+                    "post_norm_eps": 1e-6,
+                    "final_logit_softcapping": 30.0,
+                    "output_multiplier": 1.0,
+                },
+                # Not loaded; transformers, asked for the tokenizer, checks that the audio
+                # tower's output is as wide as the text model
+                "audio_config": {"out_hidden_size": 32},
+            },
             # Messages with recipients (reasoning to=self, answers to=user) and ATEM XML
             # tool calls, whose values are text: typed against the request's schemas.
             output_parser=OutputParser(

@@ -23,6 +23,30 @@ FAMILY = ModelFamily(
             model_class=FlintModel,
             tensor_parallel=FlintShardingStrategy,
             fix_pipeline_shard=fix_pipeline_shard,
+            # A dense layer before the mixtures of experts, and a window shorter than a
+            # prompt. Split in two by pipeline, one half has no sliding-window layer and
+            # the other no full-attention layer.
+            tiny_config={
+                "layer_types": [
+                    "full_attention",
+                    "full_attention",
+                    "sliding_attention",
+                    "sliding_attention",
+                ],
+                "mlp_only_layers": [0],
+                "hidden_size": 32,
+                "num_hidden_layers": 4,
+                "intermediate_size": 64,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "head_dim": 8,
+                "num_experts": 8,
+                "num_experts_per_tok": 2,
+                "moe_intermediate_size": 32,
+                "shared_expert_intermediate_size": 32,
+                "sliding_window": 8,
+                "rms_norm_eps": 1e-5,
+            },
         ),
     ),
     # mlx-lm's Flint with its RMSNorms computed as the reference does (model.py).

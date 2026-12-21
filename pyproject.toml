@@ -127,7 +127,7 @@ ignore = [
 # Read by zuban (`zuban mypy`, in `just check`): mypy's rules, where a function without
 # annotations is untyped and strict asks for them, not inferred.
 strict = true
-files = ["src"]
+files = ["src", "tests"]
 python_version = "3.13"
 mypy_path = ".typings"
 

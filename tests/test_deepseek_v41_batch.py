@@ -199,8 +199,8 @@ def test_extract_gives_the_row_back(model: Model) -> None:
         batch = LayerCache.merge([single[layer] for single in singles])
         assert isinstance(batch, BatchLayerCache)
         batch.filter([2, 0, 1])
-        for at, row in enumerate([2, 0, 1]):
-            back, single = batch.extract(at), singles[row][layer]
+        for at, kept in enumerate([2, 0, 1]):
+            back, single = batch.extract(at), singles[kept][layer]
             assert back.offset == single.offset
             for ours, theirs in zip(back._arrays(), single._arrays(), strict=True):
                 if theirs is None or theirs.size == 0:
