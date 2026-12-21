@@ -87,7 +87,13 @@ def load_model_checked(model_path: Path) -> nn.Module:
     loaded_names: set[str] = set()
     with _record_loaded_weight_names(loaded_names):
         model, _ = load_model(
-            model_path, lazy=True, strict=False, get_model_classes=get_model_classes
+            model_path,
+            lazy=True,
+            strict=False,
+            # A checkpoint's own module (config.json's model_file, which mlx-lm would import
+            # and run) never builds the model: its family's classes do
+            model_config={"model_file": None},
+            get_model_classes=get_model_classes,
         )
     parameter_names = {name for name, _ in tree_flatten(model.parameters())}
     missing = sorted(parameter_names - loaded_names)

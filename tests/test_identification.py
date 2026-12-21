@@ -143,6 +143,24 @@ def test_kimi_k2_is_kimis_with_deepseeks_architecture(tmp_path: Path) -> None:
     assert architecture_for_model(model) is deepseek_v3
 
 
+def test_a_checkpoints_own_model_code_is_never_run(tmp_path: Path) -> None:
+    """A checkpoint whose config.json names a module of its own (model_file, which mlx-lm
+    imports and runs: nace-ai's Hy4 conversion ships hy_v4_flash.py) is built by its
+    family's classes, as every other is. Its module is not imported."""
+    qwen3 = next(a for a in QWEN3.architectures if a.model_type == "qwen3")
+    directory = tmp_path / "checkpoint"
+    write_tiny_checkpoint(qwen3, directory)
+    (directory / "own_model.py").write_text(
+        'raise RuntimeError("the checkpoint\'s own code ran")\n'
+    )
+    config_path = directory / "config.json"
+    config = json.loads(config_path.read_text())
+    config_path.write_text(json.dumps({**config, "model_file": "own_model.py"}))
+
+    model = load_model_checked(directory)
+    assert architecture_for_model(model) is qwen3
+
+
 def test_an_unknown_model_type_is_of_no_family(tmp_path: Path) -> None:
     """A Mixtral fine-tune named after Mistral 5 is not Mistral 5's: mixtral is no
     family's model_type, so it gets none of a family's rules."""
