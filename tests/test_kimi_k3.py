@@ -1,0 +1,96 @@
+"""Kimi K3.1 (kimi/kimi_k3.py): its DSA indexer and sparse attention against a dense
+reference. Its caches in a batch are tests/test_batching.py's."""
+
+from typing import Any, cast
+
+import mlx.core as mx
+import pytest
+from mlx.utils import tree_flatten, tree_unflatten
+from mlx_lm.models.base import create_causal_mask
+
+from exo.engine.models.kimi.family import FAMILY
+from exo.engine.models.kimi.kimi_k3 import KimiK3Model
+from exo.engine.models.registry import get_model_classes
+
+VOCAB = 64
+# The tiny K3.1's indexer keeps 16 keys: sparse from the 17th token on
+TOPK = 16
+
+
+def _model(model_type: str) -> KimiK3Model:
+    architecture = next(a for a in FAMILY.architectures if a.model_type == model_type)
+    config: dict[str, Any] = {"model_type": model_type, **architecture.tiny_config}
+    config["text_config"] = {"vocab_size": VOCAB, **config["text_config"]}
+    model_class, model_args_class = get_model_classes(config)
+    mx.random.seed(0)
+    model = model_class(model_args_class.from_dict(config))  # type: ignore[call-arg]
+    # Weights large enough that the indexer's choice changes the logits
+    weights = [
+        (name, value + mx.random.normal(value.shape) * 0.3)
+        for name, value in tree_flatten(model.parameters())
+        if mx.issubdtype(value.dtype, mx.floating)
+    ]
+    model.update(tree_unflatten(weights))
+    mx.eval(model.parameters())
+    assert isinstance(model, KimiK3Model)
+    return model
+
+
+@pytest.fixture(scope="module")
+def k31() -> KimiK3Model:
+    return _model("kimi_k31")
+
+
+def _dsa_attention(model: KimiK3Model) -> Any:
+    return next(layer.self_attn for layer in model.layers if layer.is_dsa)
+
+
+def test_the_indexer_keeps_each_querys_best_keys(k31: KimiK3Model) -> None:
+    """The top-k of sum_h relu(q_h . k) * w_h over the keys a query sees, all of them while
+    it sees no more than index_topk."""
+    attention = _dsa_attention(k31)
+    indexer = attention.indexer
+    length = 40
+    x = mx.random.normal((1, length, 32))
+    mask = create_causal_mask(length)
+    qr = attention.q_a_layernorm(attention.q_a_proj(x))
+    topk = indexer(x, qr, mask)
+
+    keys = indexer.k_norm(indexer.wk(x))[0]
+    queries = indexer.wq_b(qr)[0].reshape(length, indexer.n_heads, indexer.head_dim)
+    weights = indexer.weights_proj(x)[0] * indexer.weight_scale
+    scores = (mx.maximum(queries @ keys.T, 0) * weights[..., None]).sum(axis=1)
+    for i in range(length):
+        chosen = {int(k) for k in topk[0, i].tolist() if k >= 0}
+        best = cast(list[int], mx.argsort(-scores[i, : i + 1])[:TOPK].tolist())
+        assert chosen == set(best), i
+
+
+def test_sparse_attention_is_dense_attention_over_the_chosen_keys(
+    k31: KimiK3Model,
+) -> None:
+    attention = _dsa_attention(k31)
+    length = 40
+    x = mx.random.normal((1, length, 32))
+    mask = create_causal_mask(length)
+    sparse = attention(x, mask=mask)
+
+    qr = attention.q_a_layernorm(attention.q_a_proj(x))
+    topk = attention.indexer(x, qr, mask)[0]
+    chosen = mx.zeros((length, length + 1), dtype=mx.bool_)
+    chosen = mx.put_along_axis(
+        chosen, mx.where(topk >= 0, topk, length), mx.array(True), axis=-1
+    )[:, :length]
+    # The same layer, attending densely with the chosen keys as its mask
+    q = attention.q_b_proj(qr).reshape(1, length, attention.num_heads, -1)
+    q_nope, q_pe = mx.split(
+        q.transpose(0, 2, 1, 3), [attention.qk_nope_head_dim], axis=-1
+    )
+    latent, k_pe = mx.split(
+        attention.kv_a_proj_with_mqa(x), [attention.kv_lora_rank], axis=-1
+    )
+    latent = attention.kv_a_layernorm(latent)[:, None]
+    out = attention._dense(q_nope, q_pe, latent, k_pe[:, None], chosen & mask)
+    out = out.transpose(0, 2, 1, 3).reshape(1, length, -1)
+    dense = attention.o_proj(out * mx.sigmoid(attention.g_proj(x)))
+    assert mx.abs(sparse - dense).max().item() < 1e-5

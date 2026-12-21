@@ -122,6 +122,7 @@ ignore = [
 "src/exo/engine/models/deepseek_v4/model.py" = ["PGH003"]
 "src/exo/engine/models/deepseek_v41/encoding.py" = ["PGH003"]
 "src/exo/engine/models/glm/glm5_next.py" = ["PGH003"]
+"src/exo/engine/models/kimi/kimi_k3.py" = ["PGH003"]
 
 [tool.mypy]
 # Read by zuban (`zuban mypy`, in `just check`): mypy's rules, where a function without
