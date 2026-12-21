@@ -107,6 +107,11 @@ class Architecture:
     # lengths of tests/test_batching.py, THRESHOLDS_BELOW tokens, so that the tests reach
     # them; a comment beside the config says where each is.
     tiny_config: Mapping[str, object]
+    # The token from which a threshold of tiny_config is reached, for one that cannot sit
+    # below THRESHOLDS_BELOW (a ratio the checkpoint's config allows no smaller value of);
+    # its comment says why. tests/test_batching.py then adds one row that crosses it in
+    # the batch, so that only this architecture's tests pay for the longer row.
+    tiny_late_threshold: int | None = None
     tensor_parallel: type[TensorParallelShardingStrategy] | None = None
     fix_pipeline_shard: PipelineShardFixup | None = None
     # Replaces the generic pipeline split (PipelineFirstLayer / PipelineLastLayer around the

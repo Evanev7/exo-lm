@@ -9,7 +9,9 @@ decode batch, greedily, as requests do.
 
 A tiny checkpoint's thresholds (its sliding windows, sparse-attention budgets and n-gram
 sizes) sit below THRESHOLDS_BELOW, so the rows here start on either side of them and the
-long ones run well past: the paths an architecture takes beyond one are in these tests.
+long ones run well past: the paths an architecture takes beyond one are in these tests. An
+architecture with a threshold that cannot sit there (Architecture.tiny_late_threshold) has
+one more row, which crosses it in the batch.
 """
 
 from collections.abc import Sequence
@@ -49,6 +51,9 @@ ROWS_SEVERAL_TOKENS_A_STEP = [(64, 41, 0), (47, 5, 0), (58, 19, 1), (33, 0, 2)]
 for _rows in (ROWS_ONE_TOKEN_A_STEP, ROWS_SEVERAL_TOKENS_A_STEP):
     assert any(prefilled > THRESHOLDS_BELOW for _, prefilled, _ in _rows)
     assert any(prefilled < THRESHOLDS_BELOW < n for n, prefilled, _ in _rows)
+# How far a row with a late threshold (Architecture.tiny_late_threshold) runs on either
+# side of it in the batch
+LATE_THRESHOLD_MARGIN = 8
 # The batch empties at step 7 and a row joins an empty batch at step 10
 ROWS_THAT_EMPTY_THE_BATCH = [(20, 13, 0), (60, 50, 10)]
 # Requests to exo's decode batch: (prompt length, tokens to generate, the step it joins
@@ -104,6 +109,22 @@ def model(
     return cast(Model, loaded)
 
 
+def _late_row(architecture: Architecture) -> list[tuple[int, int, int]]:
+    """The row (length, prefilled, joins_at) that crosses the architecture's late
+    threshold in the batch, if it has one: its cache takes its tokens up to a little before
+    the threshold, and it joins a batch under way."""
+    threshold = architecture.tiny_late_threshold
+    if threshold is None:
+        return []
+    assert threshold > THRESHOLDS_BELOW, (
+        "a threshold below THRESHOLDS_BELOW is not late"
+    )
+    # The threshold's token, the threshold-th, is at index threshold - 1
+    return [
+        (threshold + LATE_THRESHOLD_MARGIN, threshold - 1 - LATE_THRESHOLD_MARGIN, 3)
+    ]
+
+
 def _assert_batch_matches_alone(
     model: Model, shapes: Sequence[tuple[int, int, int]], stride: int = 1
 ) -> int:
@@ -119,9 +140,12 @@ def test_rows_join_and_leave_one_token_a_step(
     model: Model, architecture: Architecture, request: pytest.FixtureRequest
 ) -> None:
     """Rows at different positions, some with empty caches, joining a batch under way and
-    leaving it, each fed its tokens one a step; their caches took their prompts in chunks."""
+    leaving it, each fed its tokens one a step; their caches took their prompts in chunks.
+    With a late threshold, one more row crosses it."""
     _expect_ragged_batches_to_fail(request, architecture)
-    steps = _assert_batch_matches_alone(model, ROWS_ONE_TOKEN_A_STEP)
+    steps = _assert_batch_matches_alone(
+        model, [*ROWS_ONE_TOKEN_A_STEP, *_late_row(architecture)]
+    )
     assert steps > 0
 
 

@@ -224,9 +224,15 @@ FAMILY = ModelFamily(
             fix_pipeline_shard=fix_qwen4_exp_pipeline_shard,
             # Three Gated DeltaNet layers, then one of full attention whose indexer keeps
             # fewer blocks of keys than a prompt has: split in two by pipeline, the first
-            # half has no attention layer. No layer has the hashed n-gram embedding: its
-            # table is read from files a tiny checkpoint does not have. Threshold: the
-            # indexer's 16 keys, in blocks of 4, are a choice from the 20th token on.
+            # half has no attention layer. The second and third have the hashed n-gram
+            # embedding, one in each half. Its tables (4 heads of 131 to 167 rows, padded
+            # to 640, of 8 columns: 20 KB a layer) are saved in the checkpoint, and read
+            # from its files as a real one's are. The n-gram context starts again after
+            # eos_token_id: <|im_end|> of tests/tiny.py's vocabulary, which the model's
+            # has (the tokenizer's own end of sequence is past it), so prompts reset it.
+            # Thresholds: a whole bigram from the 2nd token on, a whole trigram from the
+            # 3rd; the n-gram short convolution's 4 taps, 3 tokens apart, from the 10th;
+            # the indexer's 16 keys, in blocks of 4, are a choice from the 20th.
             tiny_config={
                 "text_config": {
                     "hidden_size": 32,
@@ -251,7 +257,10 @@ FAMILY = ModelFamily(
                     "indexer_head_dim": 8,
                     "indexer_budget": 16,
                     "indexer_compress_ratio": 4,
-                    "ple_layer_ids": [],
+                    "heads_per_ngram": 2,
+                    "ngram_vocab_size_base": 128,
+                    "ple_layer_ids": [2, 3],
+                    "eos_token_id": 99,
                     "max_position_embeddings": 512,
                 },
             },
@@ -268,9 +277,8 @@ FAMILY = ModelFamily(
             # twice the Gated DeltaNet value heads to key heads, equal routed and shared
             # expert widths, an indexer head half the attention head, a quarter of each
             # head rotated. The config carries the release's rope_parameters (with the
-            # mrope fields text never uses) and MTP fields (MTP is not loaded). No layer
-            # has the hashed n-gram embedding: its table is read from files a tiny
-            # checkpoint does not have. Threshold: as qwen4_exp's, the 20th token.
+            # mrope fields text never uses) and MTP fields (MTP is not loaded). The
+            # hashed n-gram embedding and its thresholds are qwen4_exp's.
             tiny_config={
                 "text_config": {
                     "hidden_size": 32,
@@ -302,7 +310,10 @@ FAMILY = ModelFamily(
                     "indexer_head_dim": 4,
                     "indexer_budget": 16,
                     "indexer_compress_ratio": 4,
-                    "ple_layer_ids": [],
+                    "heads_per_ngram": 2,
+                    "ngram_vocab_size_base": 128,
+                    "ple_layer_ids": [2, 3],
+                    "eos_token_id": 99,
                     "rope_parameters": {
                         "mrope_interleaved": True,
                         "mrope_section": [11, 11, 10],

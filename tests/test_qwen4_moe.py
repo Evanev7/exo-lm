@@ -122,10 +122,20 @@ def _mlx_lm_layout(reference: dict[str, mx.array]) -> dict[str, mx.array]:
     return out
 
 
+def _loaded(reference: dict[str, mx.array]) -> dict[str, mx.array]:
+    """The reference's parameters that are loaded: not the n-gram table, which is read
+    from the files, nor the hash buffers beside it, which are only checked."""
+    return {
+        name: value
+        for name, value in reference.items()
+        if ".ple.ple_embedding." not in name
+    }
+
+
 def test_reference_layout_loads_as_it_is(reference: dict[str, mx.array]) -> None:
     sanitized = _model().sanitize(dict(reference))
-    assert sorted(sanitized) == sorted(reference)
-    for name, value in reference.items():
+    assert sorted(sanitized) == sorted(_loaded(reference))
+    for name, value in _loaded(reference).items():
         assert mx.array_equal(sanitized[name], value), name
 
 
@@ -133,8 +143,8 @@ def test_mlx_lm_layout_loads_as_the_reference(reference: dict[str, mx.array]) ->
     checkpoint = _mlx_lm_layout(reference)
     assert not any("block_inject_weight" in name for name in checkpoint)
     sanitized = _model().sanitize(checkpoint)
-    assert sorted(sanitized) == sorted(reference)
-    for name, value in reference.items():
+    assert sorted(sanitized) == sorted(_loaded(reference))
+    for name, value in _loaded(reference).items():
         got = sanitized[name]
         assert got.shape == value.shape, name
         assert mx.allclose(got.astype(mx.float32), value.astype(mx.float32), atol=1e-6)

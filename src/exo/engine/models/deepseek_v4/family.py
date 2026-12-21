@@ -29,9 +29,9 @@ FAMILY = ModelFamily(
             # by a gate. Thresholds: the window of 8 keys from the 9th token on; a key
             # compressed by 4 from the 4th; the indexer's 4 compressed keys are a choice
             # from the 20th token on. The one exception to tests/test_batching.py's
-            # THRESHOLDS_BELOW: a key compressed by 128 forms from the 128th token, past
-            # the tests' prompts, and transformers' config (which the tokenizer loads)
-            # refuses any ratio but 0, 4 and 128.
+            # THRESHOLDS_BELOW: a key compressed by 128 forms from the 128th token
+            # (tiny_late_threshold), since transformers' config (which the tokenizer
+            # loads) refuses any ratio but 0, 4 and 128.
             tiny_config={
                 "hidden_size": 32,
                 "num_hidden_layers": 4,
@@ -55,6 +55,9 @@ FAMILY = ModelFamily(
                 "num_hash_layers": 1,
                 "max_position_embeddings": 512,
             },
+            # The 128th token: the first whose logits the third layer's compressed key
+            # changes (measured by putting its ratio out of a prompt's reach)
+            tiny_late_threshold=128,
             output_parser=OutputParser(
                 parse=parse_deepseek_v4, after_thinking_parser=True
             ),

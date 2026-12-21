@@ -617,6 +617,25 @@ class NGramTable:
         return cast(list[int], np.diff(self.starts).tolist())
 
 
+class _NGramTableShard(nn.Module):
+    def __init__(self, rows: int, width: int):
+        super().__init__()
+        self.weight = mx.zeros((rows, width))
+
+
+class _NGramTableHolder(nn.Module):
+    """Holds the whole table, as one shard under mlx-vlm's and oMLX's name
+    (``ngram_embedding.shards.0``), until ``sanitize`` drops it: a tiny checkpoint saves it
+    from there (tests/tiny.py), and every checkpoint's is read from its files
+    (``Model.attach_ngram_table``). Not the official ``shard_N``: under this model's own
+    ``language_model.`` prefix, that name marks norm gains stored as ``1 + w``
+    (``_gains_are_folded``)."""
+
+    def __init__(self, rows: int, width: int):
+        super().__init__()
+        self.shards = [_NGramTableShard(rows, width)]
+
+
 class NGramEmbedding(nn.Module):
     """The hashed n-gram embedding: row ids from the hasher, rows from the table."""
 
@@ -626,6 +645,21 @@ class NGramEmbedding(nn.Module):
         self.hasher = NGramHasher(args, ple_layer_index)
         self.width = args.ple_dim // self.hasher.ngram_heads
         self._table: NGramTable | None = None
+        # The table and the hash buffers stored beside it, under the checkpoint's names,
+        # until sanitize checks the buffers and drops both (drop_checkpoint_tensors). Never
+        # evaluated: the whole table would be 51B parameters.
+        self.ngram_embedding: nn.Module = _NGramTableHolder(
+            self.hasher.rows, self.width
+        )
+        self.layer_multipliers = mx.array(self.hasher.multipliers, dtype=mx.int64)
+        self.ngram_heads_vocab_sizes = mx.array(self.hasher.sizes)
+        self.ngram_heads_offsets = mx.array(self.hasher.offsets)
+
+    def drop_checkpoint_tensors(self) -> None:
+        """Take the table and the hash buffers out of the parameters: the table is read
+        from the files instead, and the buffers are only checked."""
+        for name in ("ngram_embedding", *_HASH_BUFFERS):
+            self.pop(name, None)
 
     @property
     def table(self) -> NGramTable | None:
@@ -1483,6 +1517,7 @@ class Model(nn.Module):
         for index, layer in enumerate(self.layers):
             if layer.ple is None:
                 continue
+            layer.ple.ple_embedding.drop_checkpoint_tensors()
             stored = [hash_buffers.get((index, name)) for name in _HASH_BUFFERS]
             if all(buffer is not None for buffer in stored):
                 multipliers, vocab_sizes, offsets = cast(list[list[int]], stored)
