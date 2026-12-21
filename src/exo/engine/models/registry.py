@@ -29,6 +29,7 @@ from exo.engine.models.gemma.family import FAMILY as GEMMA
 from exo.engine.models.glm.family import FAMILY as GLM
 from exo.engine.models.gpt_oss.family import FAMILY as GPT_OSS
 from exo.engine.models.hy_v3.family import FAMILY as HY_V3
+from exo.engine.models.hy_v4.family import FAMILY as HY_V4
 from exo.engine.models.inkling.family import FAMILY as INKLING
 from exo.engine.models.kimi.family import FAMILY as KIMI
 from exo.engine.models.laguna.family import FAMILY as LAGUNA
@@ -62,6 +63,7 @@ FAMILIES: tuple[ModelFamily, ...] = (
     LAGUNA,
     INKLING,
     HY_V3,
+    HY_V4,
     MUSE_SPARK,
     TRINITY,
     MIMO,

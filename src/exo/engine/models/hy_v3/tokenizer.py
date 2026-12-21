@@ -17,7 +17,12 @@ A tool call, as the official chat template renders it::
     </tool_call:opensource>
     </tool_calls:opensource>
 
-String arguments are written as they are, every other value as JSON
+Hy4-flash (whose tokenizer this loader also serves) writes the same tags without the
+newlines and without ``<tool_sep:opensource>``, which its vocabulary doesn't have: the
+first ``<arg_key:opensource>`` (or the ``</tool_call:opensource>`` of a call without
+arguments) follows the name directly.
+
+In both, string arguments are written as they are, every other value as JSON
 (``tojson(ensure_ascii=False)``), so an argument is decoded as JSON unless the tool's
 schema declares it a string.
 """
@@ -36,8 +41,12 @@ from exo.types.common import ModelId
 _SUFFIX = ":opensource"
 # Optional tag suffix, so Hy3-preview's unsuffixed tags parse too.
 _TAG_SUFFIX = r"(?::[\w-]+)?"
+# The name ends at Hy3's <tool_sep...>; Hy4, which has no such token, writes the first
+# argument (or the end of the call) straight after it.
 _TOOL_CALL = re.compile(
-    rf"<tool_call{_TAG_SUFFIX}>(.*?)<tool_sep{_TAG_SUFFIX}>(.*?)</tool_call{_TAG_SUFFIX}>",
+    rf"<tool_call{_TAG_SUFFIX}>(.*?)"
+    rf"(?:<tool_sep{_TAG_SUFFIX}>|(?=<arg_key{_TAG_SUFFIX}>|</tool_call{_TAG_SUFFIX}>))"
+    rf"(.*?)</tool_call{_TAG_SUFFIX}>",
     re.DOTALL,
 )
 _ARGUMENT = re.compile(
