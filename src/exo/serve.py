@@ -198,7 +198,6 @@ def run(
             mailbox,
             emit=emit,
             max_concurrent=args.max_concurrent,
-            batch=args.batch,
         )
         logger.info("Model ready")
         if streams is not None:

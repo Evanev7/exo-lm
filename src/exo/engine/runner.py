@@ -19,12 +19,7 @@ from exo.engine.context_length import read_model_context_length
 from exo.engine.models.registry import identify
 from exo.engine.progress import progress
 from exo.engine.ranks import Mailbox
-from exo.engine.scheduler import (
-    BatchGenerator,
-    Emit,
-    Engine,
-    SequentialGenerator,
-)
+from exo.engine.scheduler import BatchGenerator, Emit
 from exo.engine.tool_parsers import make_mlx_parser
 from exo.engine.utils_mlx import load_mlx_items, use_generation_stream_by_default
 from exo.types.model import ModelSpec
@@ -42,8 +37,7 @@ def load_engine(
     emit: Emit,
     *,
     max_concurrent: int,
-    batch: bool,
-) -> Engine:
+) -> BatchGenerator:
     """Load this rank's shard of the model and warm it up. With a group, every rank must be
     here at once: loading and warming up are collective. Reports its stages, and the weights
     as they load, to exo.engine.progress."""
@@ -76,37 +70,18 @@ def load_engine(
     logger.info(f"Tool calling: {tool_parser is not None}")
 
     served = identify(spec.model_id, model)
-    batches = batch and (
-        served.architecture is None or served.architecture.batched_generation
+    engine = BatchGenerator(
+        model=model,
+        tokenizer=tokenizer,
+        group=group,
+        tool_parser=tool_parser,
+        kv_prefix_cache=KVPrefixCache(group),
+        served=served,
+        mailbox=mailbox,
+        emit=emit,
+        context_length=context_length,
+        max_concurrent=max_concurrent,
     )
-    engine_type = BatchGenerator if batches else SequentialGenerator
-    logger.info(f"Using {engine_type.__name__}")
-    engine: Engine
-    if batches:
-        engine = BatchGenerator(
-            model=model,
-            tokenizer=tokenizer,
-            group=group,
-            tool_parser=tool_parser,
-            kv_prefix_cache=KVPrefixCache(group),
-            served=served,
-            mailbox=mailbox,
-            emit=emit,
-            context_length=context_length,
-            max_concurrent=max_concurrent,
-        )
-    else:
-        engine = SequentialGenerator(
-            model=model,
-            tokenizer=tokenizer,
-            group=group,
-            tool_parser=tool_parser,
-            kv_prefix_cache=KVPrefixCache(group),
-            served=served,
-            mailbox=mailbox,
-            emit=emit,
-            context_length=context_length,
-        )
     progress.stage("warmup")
     engine.warmup()
     return engine
@@ -155,7 +130,11 @@ class Watchdog:
 
 
 def run_engine(
-    engine: Engine, mailbox: Mailbox, watchdog: Watchdog, *, idle_sync_seconds: float
+    engine: BatchGenerator,
+    mailbox: Mailbox,
+    watchdog: Watchdog,
+    *,
+    idle_sync_seconds: float,
 ) -> NoReturn:
     """Run requests until the process ends. An error in the model ends the process: the model's
     state can't be trusted after one, and whatever started this process decides what's next.

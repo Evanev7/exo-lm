@@ -77,7 +77,6 @@ class Args(argparse.Namespace):
     presence_penalty: float | None
     frequency_penalty: float | None
     max_concurrent: int
-    batch: bool
     idle_sync_ms: float
     stall_timeout: float
     verbose: int
@@ -198,12 +197,6 @@ def parse_args(argv: list[str]) -> Args:
         type=int,
         default=8,
         help="the most requests generating at once; the rest wait (default: 8)",
-    )
-    engine.add_argument(
-        "--batch",
-        action=argparse.BooleanOptionalAction,
-        default=True,
-        help="generate for concurrent requests in one batch (default: yes, for the models that can)",
     )
     engine.add_argument(
         "--idle-sync-ms",

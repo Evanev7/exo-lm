@@ -1,3 +1,4 @@
+import math
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -35,13 +36,20 @@ from exo.engine.generator.generate import (
     split_at_stop,
 )
 from exo.engine.models.registry import ServedModel
+from exo.engine.progress import progress
 from exo.engine.types import KVCacheType, Model
 from exo.engine.utils_mlx import (
+    apply_chat_template,
     fix_unmatched_think_end_tokens,
+    mx_barrier,
     system_prompt_token_count,
 )
 from exo.types.runner_response import GenerationResponse
-from exo.types.text_generation import TextGenerationTaskParams
+from exo.types.text_generation import (
+    InputMessage,
+    InputMessageContent,
+    TextGenerationTaskParams,
+)
 
 _MIN_PREFIX_HIT_RATIO_TO_UPDATE = 0.5
 # The tokens the penalties look back over, where the request doesn't say
@@ -98,7 +106,8 @@ class ExoBatchGenerator:
         self,
         task_params: TextGenerationTaskParams,
         prompt: str,
-        # Called with (processed, total, cached): see mlx_generate
+        # Called with (processed, total, cached): of the `total` tokens to prefill,
+        # `processed` are done; `cached` more came from the prefix cache
         on_prefill_progress: Callable[[int, int, int], None] | None = None,
         distributed_prompt_progress_callback: Callable[[], None] | None = None,
         on_generation_token: Callable[[], None] | None = None,
@@ -422,3 +431,77 @@ class ExoBatchGenerator:
         # The request has its answer; whatever goes wrong keeping the cache must not take it back
         except Exception:  # noqa: BLE001
             logger.warning("Failed to save prefix cache", exc_info=True)
+
+
+def warmup_inference(
+    model: Model,
+    tokenizer: TokenizerWrapper,
+    group: mx.distributed.Group | None,
+    served: ServedModel,
+) -> int:
+    """Generate a few tokens, so that the first request doesn't pay for what the first
+    forward pass does. Returns how many tokens to generate between checks for cancellation:
+    about a second's worth."""
+    logger.info(f"warming up inference for instance: {served.model_id}")
+
+    content = InputMessageContent(
+        "Prompt to warm up the inference engine. Repeat this."
+    )
+
+    warmup_task_params = TextGenerationTaskParams(
+        model=served.model_id,
+        input=[InputMessage(role="user", content=content)],
+        max_output_tokens=50,
+        temperature=0.0,
+    )
+
+    warmup_prompt = apply_chat_template(
+        tokenizer=tokenizer,
+        task_params=warmup_task_params,
+        served=served,
+    )
+
+    # Its own generator, without a prefix cache: the warm-up prompt is not worth keeping
+    generator = ExoBatchGenerator(
+        model=model,
+        tokenizer=tokenizer,
+        served=served,
+        group=group,
+        kv_prefix_cache=None,
+    )
+
+    tokens_generated = 0
+
+    mx_barrier(group)
+
+    logger.info("Generating warmup tokens")
+
+    t = time.monotonic()
+
+    generator.submit(task_params=warmup_task_params, prompt=warmup_prompt)
+    while generator.has_work:
+        for _uid, _response in generator.step():
+            tokens_generated += 1
+            progress.tick()
+
+    # The tokens warm-up made in a second (its prefill counted in the time), at most 100
+    check_for_cancel_every = min(
+        math.ceil(tokens_generated / max(time.monotonic() - t, 0.001)), 100
+    )
+
+    mx_barrier(group)
+
+    logger.info(f"warmed up by generating {tokens_generated} tokens")
+    if group is not None:
+        gathered = mx.distributed.all_gather(
+            mx.array([check_for_cancel_every]), group=group
+        )
+        # On the CPU before the GPU max (see PipelineLastLayer)
+        mx.eval(gathered)
+        check_for_cancel_every = int(mx.max(gathered).item())
+
+    logger.info(
+        f"runner checking for cancellation every {check_for_cancel_every} tokens"
+    )
+
+    return check_for_cancel_every

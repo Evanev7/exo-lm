@@ -1,12 +1,11 @@
-"""The two engines that run requests on a loaded model: BatchGenerator, whose requests share
-batched decode steps, and SequentialGenerator, which runs one at a time.
+"""The engine that runs requests on a loaded model: BatchGenerator, whose requests share
+batched decode steps.
 
 Each rank of the model has one, and they move in step: every rank takes the same requests and
 cancellations at the same points of its work (`sync`), so every rank starts, runs and ends the
 same requests in the same order, which the collectives inside the model need.
 """
 
-from abc import ABC, abstractmethod
 from collections import deque
 from collections.abc import Callable, Generator, Iterator
 from dataclasses import dataclass, field
@@ -18,12 +17,8 @@ from mlx_lm.tokenizer_utils import TokenizerWrapper
 
 from exo.engine.cache import KVPrefixCache
 from exo.engine.context_length import RequestRefusedError
-from exo.engine.generator.batch_generate import ExoBatchGenerator
-from exo.engine.generator.generate import (
-    PrefillCancelled,
-    mlx_generate,
-    warmup_inference,
-)
+from exo.engine.generator.batch_generate import ExoBatchGenerator, warmup_inference
+from exo.engine.generator.generate import PrefillCancelled
 from exo.engine.model_output_parsers import apply_all_parsers, map_responses_to_chunks
 from exo.engine.models.registry import ServedModel
 from exo.engine.ranks import Mailbox
@@ -79,7 +74,7 @@ def _render_prompt(
 
 
 @dataclass(eq=False, kw_only=True)
-class Engine(ABC):
+class BatchGenerator:
     model: Model
     tokenizer: TokenizerWrapper
     group: mx.distributed.Group | None
@@ -91,10 +86,31 @@ class Engine(ABC):
     # The longest context the model takes; 0 if unknown (see context_length)
     context_length: int = 0
     check_for_cancel_every: int = 50
+    # The most requests generating at once; the rest wait their turn
+    max_concurrent: int = 8
 
     # Requests every rank has, in the order every rank starts them
     _queue: deque[TextGeneration] = field(default_factory=deque, init=False)
     _cancelled: set[CommandId] = field(default_factory=set, init=False)
+    _gen: ExoBatchGenerator = field(init=False)
+    _active_tasks: dict[
+        int,
+        tuple[
+            TextGeneration,
+            GeneratorQueue[GenerationResponse],
+            Iterator[GenerationChunk | None],
+        ],
+    ] = field(default_factory=dict, init=False)
+
+    def __post_init__(self) -> None:
+        self._gen = ExoBatchGenerator(
+            model=self.model,
+            tokenizer=self.tokenizer,
+            served=self.served,
+            group=self.group,
+            kv_prefix_cache=self.kv_prefix_cache,
+            context_length=self.context_length,
+        )
 
     @property
     def model_id(self) -> ModelId:
@@ -113,23 +129,6 @@ class Engine(ABC):
         update = self.mailbox.sync()
         self._queue.extend(update.tasks)
         self._cancelled.update(update.cancelled)
-
-    @property
-    @abstractmethod
-    def idle(self) -> bool:
-        """Whether there is nothing to do until a request arrives"""
-
-    @abstractmethod
-    def step(self) -> None:
-        """Do one step of work (a token for each running request, or starting one), emitting
-        what comes of it. Syncs at least once when idle."""
-
-    @abstractmethod
-    def close(self) -> None: ...
-
-    def _release(self) -> None:
-        """Let go of the model, for a close(): what holds its memory once the engine is done"""
-        del self.model, self.tokenizer, self.group
 
     def _parsed(
         self,
@@ -182,136 +181,14 @@ class Engine(ABC):
         for task in dropped:
             self.emit(task.command_id, None)
 
-
-@dataclass(eq=False, kw_only=True)
-class SequentialGenerator(Engine):
-    _active: (
-        tuple[
-            TextGeneration,
-            # mlx generator that does work
-            Generator[GenerationResponse],
-            # queue that the 1st generator should push to and 3rd generator should pull from
-            GeneratorQueue[GenerationResponse],
-            # generator to get parsed outputs
-            Iterator[GenerationChunk | None],
-        ]
-        | None
-    ) = field(default=None, init=False)
-
     @property
     def idle(self) -> bool:
-        return self._active is None and not self._queue
-
-    def step(self) -> None:
-        if self._active is None:
-            self.sync()
-            self._drop_cancelled_from_queue()
-            self._start_next()
-            if self._active is None:
-                # Nothing is running or waiting: what is left names requests already over
-                self._cancelled.clear()
-                return
-
-        task, gen, queue, output_generator = self._active
-        try:
-            response = next(gen)
-            queue.push(response)
-            # drain potentially many responses every time
-            while (parsed := next(output_generator, None)) is not None:
-                self.emit(task.command_id, parsed)
-        except StopIteration:
-            self.emit(task.command_id, None)
-            self._active = None
-        except PrefillCancelled:
-            self.emit(task.command_id, None)
-            self._cancelled.discard(task.command_id)
-            self._active = None
-        except RequestRefusedError as refusal:
-            self._refuse(task, refusal)
-            self._active = None
-        except Exception:
-            self._active = None
-            raise
-
-    def _start_next(self) -> None:
-        """Start the next request that the model can run"""
-        while self._queue:
-            task = self._queue.popleft()
-            try:
-                prompt = _render_prompt(self.tokenizer, task.task_params, self.served)
-                gen = self._build_generator(task, prompt)
-            except RequestRefusedError as refusal:
-                self._refuse(task, refusal)
-                continue
-            queue = GeneratorQueue[GenerationResponse]()
-            self._active = (task, gen, queue, self._parsed(task, prompt, queue))
-            break
-
-    def _build_generator(
-        self, task: TextGeneration, prompt: str
-    ) -> Generator[GenerationResponse]:
-        def sync_and_check_cancelled() -> None:
-            self.sync()
-            if task.command_id in self._cancelled:
-                raise PrefillCancelled
-
-        tokens_since_sync = self.check_for_cancel_every
-
-        def on_generation_token() -> None:
-            nonlocal tokens_since_sync
-            tokens_since_sync += 1
-            if tokens_since_sync >= self.check_for_cancel_every:
-                tokens_since_sync = 0
-                sync_and_check_cancelled()
-
-        return mlx_generate(
-            model=self.model,
-            tokenizer=self.tokenizer,
-            served=self.served,
-            task=task.task_params,
-            prompt=prompt,
-            kv_prefix_cache=self.kv_prefix_cache,
-            on_prefill_progress=self._on_prefill_progress(task),
-            distributed_prompt_progress_callback=sync_and_check_cancelled,
-            on_generation_token=on_generation_token,
-            group=self.group,
-            context_length=self.context_length,
-        )
-
-    def close(self) -> None:
-        self._release()
-
-
-@dataclass(eq=False, kw_only=True)
-class BatchGenerator(Engine):
-    # The most requests generating at once; the rest wait their turn
-    max_concurrent: int = 8
-
-    _gen: ExoBatchGenerator = field(init=False)
-    _active_tasks: dict[
-        int,
-        tuple[
-            TextGeneration,
-            GeneratorQueue[GenerationResponse],
-            Iterator[GenerationChunk | None],
-        ],
-    ] = field(default_factory=dict, init=False)
-
-    def __post_init__(self) -> None:
-        self._gen = ExoBatchGenerator(
-            model=self.model,
-            tokenizer=self.tokenizer,
-            served=self.served,
-            group=self.group,
-            kv_prefix_cache=self.kv_prefix_cache,
-            context_length=self.context_length,
-        )
-
-    @property
-    def idle(self) -> bool:
+        """Whether there is nothing to do until a request arrives"""
         return not self._queue and not self._active_tasks and not self._gen.has_work
 
     def step(self) -> None:
+        """Do one step of work (starting the requests there is room for, then a token for each
+        running one), emitting what comes of it. Syncs at least once when idle."""
         if not self._queue:
             self.sync()
         self._apply_cancellations()
@@ -391,4 +268,5 @@ class BatchGenerator(Engine):
 
     def close(self) -> None:
         self._gen.close()
-        self._release()
+        # What holds the model's memory once the engine is done
+        del self.model, self.tokenizer, self.group

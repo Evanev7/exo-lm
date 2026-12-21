@@ -1,8 +1,8 @@
 import functools
 import math
 import time
-from collections.abc import Callable, Generator, Sequence
-from typing import cast, get_args
+from collections.abc import Callable, Sequence
+from typing import cast
 
 import mlx.core as mx
 from loguru import logger
@@ -11,36 +11,22 @@ from mlx_lm.generate import (
     maybe_quantize_kv_cache,
     stream_generate,
 )
-from mlx_lm.sample_utils import make_logits_processors, make_sampler
 from mlx_lm.tokenizer_utils import TokenizerWrapper
 
 from exo.api.types import (
-    CompletionTokensDetails,
-    FinishReason,
-    GenerationStats,
-    PromptTokensDetails,
     TopLogprobItem,
-    Usage,
 )
 from exo.engine.cache import (
     CacheSnapshot,
-    KVPrefixCache,
     copy_snapshot_entry,
-    encode_prompt,
     has_non_kv_caches,
     is_non_trimmable_cache_entry,
-    make_kv_cache,
     snapshot_ssm_states,
 )
 from exo.engine.constants import (
-    DEFAULT_TOP_LOGPROBS,
     KV_BITS,
     KV_GROUP_SIZE,
-    MAX_TOKENS,
 )
-from exo.engine.context_length import check_context_length
-from exo.engine.models.registry import ServedModel
-from exo.engine.progress import progress
 from exo.engine.sharding.pipeline import (
     PipelineFirstLayer,
     PipelineLastLayer,
@@ -51,21 +37,8 @@ from exo.engine.sharding.pipeline import (
 )
 from exo.engine.types import KVCacheType, Model, SnapshotCache
 from exo.engine.utils_mlx import (
-    apply_chat_template,
-    fix_unmatched_think_end_tokens,
     mx_barrier,
-    system_prompt_token_count,
 )
-from exo.types.runner_response import (
-    GenerationResponse,
-)
-from exo.types.text_generation import (
-    InputMessage,
-    InputMessageContent,
-    TextGenerationTaskParams,
-)
-
-_MIN_PREFIX_HIT_RATIO_TO_UPDATE = 0.5
 
 
 class PrefillCancelled(BaseException):
@@ -319,76 +292,6 @@ def prefill(
     return tokens_per_sec, num_tokens, snapshots[:-1] if snapshots else []
 
 
-def warmup_inference(
-    model: Model,
-    tokenizer: TokenizerWrapper,
-    group: mx.distributed.Group | None,
-    served: ServedModel,
-) -> int:
-    """Generate a few tokens, so that the first request doesn't pay for what the first
-    forward pass does."""
-    logger.info(f"warming up inference for instance: {served.model_id}")
-
-    content = InputMessageContent(
-        "Prompt to warm up the inference engine. Repeat this."
-    )
-
-    warmup_task_params = TextGenerationTaskParams(
-        model=served.model_id,
-        input=[InputMessage(role="user", content=content)],
-        max_output_tokens=50,
-        temperature=0.0,
-    )
-
-    warmup_prompt = apply_chat_template(
-        tokenizer=tokenizer,
-        task_params=warmup_task_params,
-        served=served,
-    )
-
-    tokens_generated = 0
-
-    mx_barrier(group)
-
-    logger.info("Generating warmup tokens")
-
-    t = time.monotonic()
-
-    for _r in mlx_generate(
-        model=model,
-        tokenizer=tokenizer,
-        served=served,
-        task=warmup_task_params,
-        prompt=warmup_prompt,
-        kv_prefix_cache=None,
-        group=group,
-    ):
-        tokens_generated += 1
-        progress.tick()
-
-    # The tokens warm-up made in a second (its prefill counted in the time), at most 100
-    check_for_cancel_every = min(
-        math.ceil(tokens_generated / max(time.monotonic() - t, 0.001)), 100
-    )
-
-    mx_barrier(group)
-
-    logger.info(f"warmed up by generating {tokens_generated} tokens")
-    if group is not None:
-        gathered = mx.distributed.all_gather(
-            mx.array([check_for_cancel_every]), group=group
-        )
-        # On the CPU before the GPU max (see PipelineLastLayer)
-        mx.eval(gathered)
-        check_for_cancel_every = int(mx.max(gathered).item())
-
-    logger.info(
-        f"runner checking for cancellation every {check_for_cancel_every} tokens"
-    )
-
-    return check_for_cancel_every
-
-
 def split_at_stop(
     pending: str, stop_sequences: Sequence[str], final: bool
 ) -> tuple[str, str, bool]:
@@ -478,237 +381,3 @@ def extract_top_logprobs(
         )
 
     return selected_logprob, top_logprob_items
-
-
-def mlx_generate(
-    model: Model,
-    tokenizer: TokenizerWrapper,
-    served: ServedModel,
-    task: TextGenerationTaskParams,
-    prompt: str,
-    kv_prefix_cache: KVPrefixCache | None,
-    group: mx.distributed.Group | None,
-    # Called with (processed, total, cached): of the `total` tokens to prefill, `processed`
-    # are done; `cached` more came from the prefix cache
-    on_prefill_progress: Callable[[int, int, int], None] | None = None,
-    distributed_prompt_progress_callback: Callable[[], None] | None = None,
-    on_generation_token: Callable[[], None] | None = None,
-    context_length: int = 0,
-) -> Generator[GenerationResponse]:
-    # Ensure that generation stats only contains peak memory for this generation
-    mx.reset_peak_memory()
-    # TODO: Randomise task seed and set in taskparams, instead of hard coding as 42.
-    seed = task.seed if task.seed is not None else 42
-    mx.random.seed(seed)
-
-    # Encode prompt once at the top and fix unmatched think tags
-    all_prompt_tokens = encode_prompt(tokenizer, prompt)
-    if not served.keeps_think_tags:
-        all_prompt_tokens = fix_unmatched_think_end_tokens(all_prompt_tokens, tokenizer)
-    min_prefix_hit_length = max(1000, system_prompt_token_count(task, tokenizer))
-
-    # Before any work on a request the model can't take (and any collective)
-    check_context_length(len(all_prompt_tokens), task.max_output_tokens, context_length)
-
-    # Do not use the prefix cache if we are trying to do benchmarks.
-    is_bench = task.bench
-    if is_bench and not task.use_prefix_cache:
-        kv_prefix_cache = None
-
-    # Use prefix cache if available, otherwise create fresh cache
-    prefix_hit_length = 0
-    matched_index: int | None = None
-    is_exact_hit = False
-    if kv_prefix_cache is None:
-        caches = make_kv_cache(model=model)
-        prompt_tokens = all_prompt_tokens
-    else:
-        caches, prompt_tokens, matched_index, is_exact_hit = (
-            kv_prefix_cache.get_kv_cache(model, all_prompt_tokens)
-        )
-        prefix_hit_length = len(all_prompt_tokens) - len(prompt_tokens)
-        if prefix_hit_length > 0:
-            logger.info(
-                f"KV cache hit: {prefix_hit_length}/{len(all_prompt_tokens)} tokens cached ({100 * prefix_hit_length / len(all_prompt_tokens):.1f}%)"
-            )
-
-    logits_processors: list[Callable[[mx.array, mx.array], mx.array]] = (
-        make_logits_processors(
-            repetition_penalty=task.repetition_penalty,
-            repetition_context_size=task.repetition_context_size
-            if task.repetition_context_size is not None
-            else 20,
-            presence_penalty=task.presence_penalty,
-            frequency_penalty=task.frequency_penalty,
-        )
-    )
-    if is_bench:
-        # Only sample length eos tokens
-        eos_ids = eos_ids_from_tokenizer(tokenizer)
-        logits_processors = [ban_token_ids(eos_ids), *logits_processors]
-
-    sampler = make_sampler(
-        temp=task.temperature if task.temperature is not None else 0.7,
-        top_p=task.top_p if task.top_p is not None else 1.0,
-        min_p=task.min_p if task.min_p is not None else 0.05,
-        top_k=task.top_k if task.top_k is not None else 0,
-    )
-
-    # Normalize stop sequences to a list
-    stop_sequences: list[str] = (
-        ([task.stop] if isinstance(task.stop, str) else task.stop)
-        if task.stop is not None
-        else []
-    )
-
-    # The request's progress counts the tokens the prefix cache already held
-    def report_prefill(processed: int, total: int) -> None:
-        if on_prefill_progress is not None:
-            on_prefill_progress(processed, total, prefix_hit_length)
-
-    prefill_tps, prefill_tokens, ssm_snapshots_list = prefill(
-        model,
-        tokenizer,
-        sampler,
-        prompt_tokens[:-1],
-        caches,
-        group,
-        report_prefill,
-        distributed_prompt_progress_callback,
-    )
-    cache_snapshots: list[CacheSnapshot] | None = ssm_snapshots_list or None
-
-    if kv_prefix_cache is not None and matched_index is not None and is_exact_hit:
-        prefill_tps = kv_prefix_cache.prefill_tps[matched_index]
-
-    if kv_prefix_cache is not None:
-        hit_ratio = (
-            prefix_hit_length / len(all_prompt_tokens)
-            if len(all_prompt_tokens) > 0
-            else 0.0
-        )
-        if matched_index is not None and (
-            prefix_hit_length >= min_prefix_hit_length
-            and hit_ratio >= _MIN_PREFIX_HIT_RATIO_TO_UPDATE
-        ):
-            kv_prefix_cache.update_kv_cache(
-                matched_index,
-                all_prompt_tokens,
-                caches,
-                cache_snapshots,
-                restore_pos=prefix_hit_length,
-                prefill_tps=prefill_tps,
-            )
-        else:
-            kv_prefix_cache.add_kv_cache(
-                all_prompt_tokens,
-                caches,
-                cache_snapshots,
-                prefill_tps=prefill_tps,
-            )
-
-    # stream_generate starts from the last token
-    last_token = prompt_tokens[-2:]
-
-    max_tokens = task.max_output_tokens or MAX_TOKENS
-    # Text that may be the start of a stop sequence, not sent until that is settled
-    held_text = ""
-    generation_start_time = time.perf_counter()
-    usage: Usage | None = None
-    logger.info("Starting decode")
-    mx_barrier(group)
-
-    for completion_tokens, out in enumerate(
-        stream_generate(
-            model=model,
-            tokenizer=tokenizer,
-            prompt=last_token,
-            max_tokens=max_tokens,
-            sampler=sampler,
-            logits_processors=logits_processors,
-            prompt_cache=caches,
-            prefill_step_size=1,
-            kv_group_size=KV_GROUP_SIZE,
-            kv_bits=KV_BITS,
-        ),
-        start=1,
-    ):
-        finish_reason: FinishReason | None = cast(
-            FinishReason | None, out.finish_reason
-        )
-        text, held_text, stop_matched = split_at_stop(
-            held_text + out.text, stop_sequences, final=finish_reason is not None
-        )
-        if stop_matched:
-            finish_reason = "stop"
-
-        is_done = finish_reason is not None
-
-        stats: GenerationStats | None = None
-        if is_done:
-            stats = GenerationStats(
-                prompt_tps=float(prefill_tps or out.prompt_tps),
-                generation_tps=float(out.generation_tps),
-                prompt_tokens=int(prefill_tokens + out.prompt_tokens),
-                generation_tokens=int(out.generation_tokens),
-                peak_memory_usage=round(out.peak_memory * 1e9),
-            )
-            if not stop_matched and out.finish_reason not in get_args(FinishReason):
-                logger.warning(
-                    f"Model generated unexpected finish_reason: {out.finish_reason}"
-                )
-
-            total_prompt_tokens = len(all_prompt_tokens)
-            usage = Usage(
-                prompt_tokens=total_prompt_tokens,
-                completion_tokens=completion_tokens,
-                total_tokens=total_prompt_tokens + completion_tokens,
-                prompt_tokens_details=PromptTokensDetails(
-                    cached_tokens=prefix_hit_length
-                ),
-                completion_tokens_details=CompletionTokensDetails(reasoning_tokens=0),
-            )
-
-        # Extract logprobs from the full vocabulary logprobs array
-        logprob: float | None = None
-        top_logprobs: list[TopLogprobItem] | None = None
-        if task.logprobs:
-            with mx.stream(generation_stream):
-                logprob, top_logprobs = extract_top_logprobs(
-                    logprobs=out.logprobs,
-                    tokenizer=tokenizer,
-                    top_logprobs=task.top_logprobs
-                    if task.top_logprobs is not None
-                    else DEFAULT_TOP_LOGPROBS,
-                    selected_token=out.token,
-                )
-
-        if is_done:
-            # Log generation stats
-            generation_elapsed = time.perf_counter() - generation_start_time
-            generation_tps = (
-                completion_tokens / generation_elapsed
-                if generation_elapsed > 0
-                else 0.0
-            )
-            logger.debug(
-                f"Generation complete: prefill {len(prompt_tokens)} tokens @ "
-                f"{prefill_tps:.1f} tok/s, generated {completion_tokens} tokens @ "
-                f"{generation_tps:.1f} tok/s"
-            )
-        if on_generation_token is not None:
-            on_generation_token()
-
-        yield GenerationResponse(
-            text=text,
-            token=out.token,
-            logprob=logprob,
-            top_logprobs=top_logprobs,
-            finish_reason=finish_reason,
-            stats=stats,
-            usage=usage,
-        )
-
-        if is_done:
-            mx_barrier(group)
-            break
