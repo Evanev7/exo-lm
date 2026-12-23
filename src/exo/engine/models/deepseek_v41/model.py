@@ -47,6 +47,8 @@ from mlx.nn.layers.distributed import shard_inplace, shard_linear, sum_gradients
 from mlx_lm.models.base import BaseModelArgs
 from mlx_lm.models.switch_layers import SwitchGLU, SwitchLinear
 
+from exo.engine.caches.batch import SequenceCache, refused
+
 IntArray = npt.NDArray[np.int64]
 ByteArray = npt.NDArray[np.uint8]
 
@@ -591,7 +593,8 @@ class NgramHasher:
         self, tokens: IntArray, history: IntArray
     ) -> tuple[IntArray, IntArray]:
         """tokens [B, L] (token ids) and history [B, n-1] (compressed ids) ->
-        ([B, L, (n-1) * heads] hash ids, the new history)."""
+        ([B, L, (n-1) * heads] hash ids, the history and the tokens' compressed ids: its
+        last n-1 are the new history)."""
         n = self.history_length
         compressed: IntArray = self.token_map[tokens]
         window: IntArray = np.concatenate([history, compressed], axis=1)
@@ -606,7 +609,7 @@ class NgramHasher:
             )
             hashes.append(rolling[..., None] % self.primes[shift - 1 : shift])
         ids: IntArray = np.concatenate(hashes, axis=-1) + self.offsets
-        return ids, window[:, -n:]
+        return ids, window
 
     def hash_device(
         self, tokens: mx.array, history: mx.array
@@ -630,7 +633,7 @@ class NgramHasher:
             rolling = mx.bitwise_xor(rolling, back * multipliers[shift])
             hashes.append(rolling[..., None] % primes[shift - 1])
         ids = mx.concatenate(hashes, axis=-1) + offsets
-        return ids, window[:, -n:]
+        return ids, window
 
 
 @dataclass(frozen=True)
@@ -769,8 +772,10 @@ class Engram(nn.Module):
                 history = mx.array(hasher.initial_history(batch))
             else:
                 history = history + hasher.pad
-            ids, history = hasher.hash_device(inputs, history)
-            cache.ngram_history = history - hasher.pad
+            ids, window = hasher.hash_device(inputs, history)
+            window = window - hasher.pad
+            cache.before_cut(ngram_history=window)
+            cache.ngram_history = window[:, -hasher.history_length :]
             return self.embed.lookup_device(ids, dtype)
         history_host = (
             hasher.initial_history(batch)
@@ -778,8 +783,10 @@ class Engram(nn.Module):
             else np.array(cache.ngram_history, dtype=np.int64) + hasher.pad
         )
         tokens = np.array(inputs, dtype=np.int64)
-        ids_host, new_history = hasher.hash_host(tokens, history_host)
-        cache.ngram_history = mx.array(new_history - hasher.pad)
+        ids_host, window_host = hasher.hash_host(tokens, history_host)
+        window = mx.array(window_host - hasher.pad)
+        cache.before_cut(ngram_history=window)
+        cache.ngram_history = window[:, -hasher.history_length :]
         return self.embed.lookup_host(ids_host, dtype)
 
     def __call__(
@@ -846,9 +853,14 @@ class LayerState:
     def _advance(self, tokens: int) -> None:
         raise NotImplementedError
 
+    def before_cut(self, **uncut: mx.array) -> None:
+        """Told of the arrays of these names with a pass's columns after those they had,
+        before they are cut to what the cache keeps"""
+
     def update_window(self, kv: mx.array) -> mx.array:
         """The window with kv appended; keeps the last window_size rows."""
         window = _append(self.window, kv)
+        self.before_cut(window=window)
         self.window = window[:, -self.window_size :]
         self._advance(kv.shape[1])
         return window
@@ -885,7 +897,7 @@ class LayerState:
         return offset % self.ratios["compress_kv"]
 
 
-class LayerCache(LayerState):
+class LayerCache(LayerState, SequenceCache):
     """The cache of one sequence, or of sequences that were all fed the same number of
     tokens (`offset`)."""
 
@@ -916,6 +928,9 @@ class LayerCache(LayerState):
         copy.ngram_history = self.ngram_history
         return copy
 
+    def batched(self) -> "BatchLayerCache":
+        return self.merge([self])
+
     @classmethod
     def merge(cls, caches: "list[LayerCache]") -> "BatchLayerCache":
         """The caches of single sequences as the rows of a batch's."""
@@ -934,6 +949,17 @@ def _fit(array: mx.array, width: int, *, newest_last: bool) -> mx.array:
     return array
 
 
+def _ending_before(array: mx.array, back: list[int], width: int) -> mx.array:
+    """The `width` columns of each row of `array` [B, K, ...] that end back[r] columns before
+    its last. A row that has fewer gets its first column in the place of those it lacks,
+    which are unused."""
+    if _same(back):
+        end = array.shape[1] - back[0]
+        return array[:, end - width : end]
+    columns = array.shape[1] - width - mx.array(back)[:, None] + mx.arange(width)[None]
+    return array[mx.arange(len(back))[:, None], mx.maximum(columns, 0)]
+
+
 class BatchLayerCache(LayerState):
     """The cache of sequences decoding together, a row each, that were fed different
     numbers of tokens (`offsets`): mlx-lm's batch cache interface (merge, extend, filter,
@@ -948,6 +974,12 @@ class BatchLayerCache(LayerState):
     ):
         super().__init__(window_size, ratios)
         self.offsets = list(offsets)
+        # Of the last pass, for `keep`: how many tokens it was, and what before_cut told
+        self._fed = 0
+        self._uncut: dict[str, mx.array] = {}
+
+    def before_cut(self, **uncut: mx.array) -> None:
+        self._uncut.update(uncut)
 
     def starts(self, batch: int) -> list[int]:
         if batch != len(self.offsets):
@@ -958,12 +990,37 @@ class BatchLayerCache(LayerState):
 
     def _advance(self, tokens: int) -> None:
         self.offsets = [offset + tokens for offset in self.offsets]
+        self._fed = tokens
 
     def empty(self) -> bool:
         return not any(self.offsets)
 
     def _width(self, name: str) -> int:
         return max(self._held(name, offset) for offset in self.offsets)
+
+    def keep(self, counts: Sequence[int]) -> None:
+        """The last pass as one over the first counts[r] tokens of each row r
+        (exo.engine.caches.batch)."""
+        back = refused(counts, self._fed)
+        if not any(back):
+            return
+        self.offsets = [
+            offset - n for offset, n in zip(self.offsets, back, strict=True)
+        ]
+        for name in _NEWEST_LAST:
+            if name in self._uncut:
+                kept = _ending_before(self._uncut[name], back, self._width(name))
+                setattr(self, name, kept)
+        if self.ngram_history is not None:
+            self.ngram_history = _ending_before(
+                self._uncut["ngram_history"], back, self.ngram_history.shape[1]
+            )
+        # A group closed by a token that stands has none of those that don't: the entries
+        # of the others come after it
+        for name in _CACHE_FIELDS:
+            array = cast(mx.array | None, getattr(self, name))
+            if array is not None:
+                setattr(self, name, _fit(array, self._width(name), newest_last=False))
 
     def filter(self, batch_indices: list[int]) -> None:
         """Keep these rows only, in this order."""
@@ -1076,6 +1133,7 @@ class Compressor(nn.Module):
         # A row's pending tokens are the last columns, then come the new ones
         kv = _append(cache.pending_kv, self.kv_proj(h))
         gate = _append(cache.pending_gate, self.gate_proj(h))
+        cache.before_cut(pending_kv=kv, pending_gate=gate)
         width = kv.shape[1]
         held = [start % self.ratio + length for start in starts]
         counts = [tokens // self.ratio for tokens in held]

@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from exo.engine.cache import get_prefix_length
+from exo.engine.caches.prefix import get_prefix_length
 from exo.engine.images import ImageRefusedError, decode_image
 from exo.engine.media import prefix_cache_key
 

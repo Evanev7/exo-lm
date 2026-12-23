@@ -5,7 +5,7 @@ from copy import deepcopy
 import mlx.core as mx
 from mlx_lm.models.cache import RotatingKVCache
 
-from exo.engine.cache_copy import copy_rotating_kv_cache, detached_copy
+from exo.engine.caches.copies import copy_rotating_kv_cache, detached_copy
 from exo.engine.models.deepseek_v4.model import (
     DeepseekV4Cache,
 )

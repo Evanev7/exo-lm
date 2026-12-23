@@ -3,7 +3,6 @@ from pathlib import Path
 from mlx import nn
 from mlx_lm.models.qwen3 import Model as Qwen3Model
 from mlx_lm.models.qwen3_moe import Model as Qwen3MoeModel
-from mlx_lm.models.qwen3_next import Model as Qwen3NextModel
 from mlx_lm.models.qwen3_vl import Model as Qwen3VLModel
 
 from exo.engine.models.family import (
@@ -15,12 +14,13 @@ from exo.engine.models.family import (
     TokenizerLoader,
 )
 from exo.engine.models.qwen3 import tokenizer
-from exo.engine.models.qwen3.gated_delta import make_rewindable
 from exo.engine.models.qwen3.images import load_images, make_tower
 from exo.engine.models.qwen3.qwen3_5 import Model as Qwen3_5TextModel
 from exo.engine.models.qwen3.qwen3_5 import ModelArgs as Qwen3_5ModelArgs
 from exo.engine.models.qwen3.qwen3_5 import MoeModel as Qwen3_5MoeModel
 from exo.engine.models.qwen3.qwen3_5 import MoeModelArgs as Qwen3_5MoeModelArgs
+from exo.engine.models.qwen3.qwen3_next import Model as Qwen3NextModel
+from exo.engine.models.qwen3.qwen3_next import ModelArgs as Qwen3NextModelArgs
 from exo.engine.models.qwen3.qwen4_exp import Model as Qwen4ExpModel
 from exo.engine.models.qwen3.qwen4_exp import (
     ModelArgs as Qwen4ExpModelArgs,
@@ -193,7 +193,6 @@ FAMILY = ModelFamily(
         ),
         Architecture(
             model_type="qwen3_5",
-            make_rewindable=make_rewindable,
             taps=LANGUAGE_MODEL_TAPS,
             model_class=Qwen3_5TextModel,
             tensor_parallel=QwenShardingStrategy,
@@ -222,7 +221,6 @@ FAMILY = ModelFamily(
         ),
         Architecture(
             model_type="qwen3_5_moe",
-            make_rewindable=make_rewindable,
             taps=LANGUAGE_MODEL_TAPS,
             model_class=Qwen3_5MoeModel,
             tensor_parallel=QwenShardingStrategy,
@@ -402,9 +400,15 @@ FAMILY = ModelFamily(
             post_load=_attach_ngram_table,
         ),
     ),
+    # qwen3_next is mlx-lm's with this folder's Gated DeltaNet (qwen3_next.py).
     # qwen3_5 and qwen3_5_moe are mlx-lm's with positions that are given to them, in this
     # folder's qwen3_5.py. mlx-lm has no qwen4_exp or qwen4_moe: the model is in qwen4_exp.py
     model_classes=(
+        ModelClasses(
+            model_type="qwen3_next",
+            model_class=Qwen3NextModel,
+            model_args_class=Qwen3NextModelArgs,
+        ),
         ModelClasses(
             model_type="qwen3_5",
             model_class=Qwen3_5TextModel,

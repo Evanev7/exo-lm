@@ -142,16 +142,13 @@ def fix_pipeline_shard(
     start_layer: int,
     end_layer: int,
 ) -> None:
-    """Point the attention and linear-attention masks at this stage's own layers (None when
-    it has none of that kind). A stage whose first sparse block shares an earlier block's
+    """Point the attention mask at this stage's own layers (None when it has none of
+    attention). A stage whose first sparse block shares an earlier block's
     top-k (``S``) can't run: the selection isn't passed between stages."""
     assert isinstance(inner_model_instance, MistralLarge5Model)
     blocks = [_unwrapped(layer) for layer in layers]
     inner_model_instance.fa_idx = next(
         (i for i, block in enumerate(blocks) if not block.is_linear), None
-    )
-    inner_model_instance.ssm_idx = next(
-        (i for i, block in enumerate(blocks) if block.is_linear), None
     )
     for offset, block in enumerate(blocks):
         if block.index_mode == "F":

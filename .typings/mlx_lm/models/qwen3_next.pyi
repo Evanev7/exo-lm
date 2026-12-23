@@ -8,6 +8,10 @@ import mlx.nn as nn
 from .cache import ArraysCache, KVCache
 from .switch_layers import SwitchGLU
 
+class ModelArgs:
+    @classmethod
+    def from_dict(cls, params: dict[str, Any]) -> ModelArgs: ...
+
 class Qwen3NextRMSNormGated(nn.Module):
     eps: float
     weight: mx.array

@@ -17,7 +17,7 @@ from mlx_lm.tokenizer_utils import TokenizerWrapper
 from exo.api.types import (
     TopLogprobItem,
 )
-from exo.engine.cache import (
+from exo.engine.caches.prefix import (
     CacheSnapshot,
     copy_snapshot_entry,
     has_non_kv_caches,

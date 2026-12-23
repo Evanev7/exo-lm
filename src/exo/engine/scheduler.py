@@ -15,7 +15,7 @@ from jinja2 import TemplateError
 from loguru import logger
 from mlx_lm.tokenizer_utils import TokenizerWrapper
 
-from exo.engine.cache import KVPrefixCache
+from exo.engine.caches.prefix import KVPrefixCache
 from exo.engine.context_length import RequestRefusedError
 from exo.engine.drafters.drafter import Drafter
 from exo.engine.generator.batch_generate import ExoBatchGenerator, warmup_inference

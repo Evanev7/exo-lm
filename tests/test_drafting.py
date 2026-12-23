@@ -1,6 +1,6 @@
 """A sequence with a drafter gets the tokens it gets without one, for every architecture a
 family registers: whatever the drafter proposes, right or wrong, the model's own sampler
-decides, and the caches go back past the drafts it refused.
+decides, and the caches keep the drafts that stood and no other (tests/test_keep.py).
 
 The drafters here know the answer (the sequence's greedy continuation) and get a chosen
 part of it wrong, so that a step's drafts stand in full, in part and not at all, at prompts
@@ -15,7 +15,7 @@ import mlx.core as mx
 import pytest
 from mlx import nn
 
-from exo.engine.cache import make_kv_cache
+from exo.engine.caches.prefix import make_kv_cache
 from exo.engine.drafters.drafter import DraftSession
 from exo.engine.generator.batch_generate import clamp_rotating_caches
 from exo.engine.generator.decode_batch import DecodeBatch
@@ -111,11 +111,26 @@ def _requests(architecture: Architecture) -> list[tuple[int, int]]:
     return [*REQUESTS, (threshold - LATE_THRESHOLD_MARGIN, 2 * LATE_THRESHOLD_MARGIN)]
 
 
+class _CountsPasses(nn.Module):
+    """The model, counting its forward passes"""
+
+    def __init__(self, model: Model) -> None:
+        super().__init__()
+        self.model = model
+        self.passes = 0
+
+    def __call__(self, *args: Any, **kwargs: Any) -> mx.array:
+        self.passes += 1
+        return self.model(*args, **kwargs)
+
+
 def _drafted(
     model: Model, prompt: list[int], max_tokens: int, drafter: _KnowsTheAnswer
 ) -> tuple[list[int], int]:
-    """The request's tokens from exo's decode batch with the drafter, and the steps taken"""
-    batch = DecodeBatch(model, frozenset(), draft_tokens=DRAFT_TOKENS)
+    """The request's tokens from exo's decode batch with the drafter, and the steps taken,
+    each one pass of the model at most, whatever was refused"""
+    counted = _CountsPasses(model)
+    batch = DecodeBatch(cast(Model, counted), frozenset(), draft_tokens=DRAFT_TOKENS)
     cache = make_kv_cache(model)
     mx.eval(model(mx.array([prompt[:-2]]), cache=cache))
     clamp_rotating_caches(cache)
@@ -125,6 +140,8 @@ def _drafted(
     while len(batch):
         tokens += [step.token for step in batch.step(want_top_k=False)]
         steps += 1
+    # The step a sequence ends at may make none
+    assert counted.passes <= steps
     return tokens, steps
 
 
@@ -211,6 +228,41 @@ def test_a_sequence_drafts_before_and_after_another_shares_its_batch(
     assert 0 < drafted_alone[0] < drafter.drafted
 
 
+def test_a_short_sequence_drafts_after_a_long_one_leaves(model: Model) -> None:
+    """The batch it joined was past every sliding window, which it is not: its row of the
+    window has padding when it starts to draft."""
+    long, short = _prompt(58), _prompt(3)
+    long_tokens, short_tokens = 8, 45
+    expected = _alone(model, short, short_tokens)
+    drafter = _KnowsTheAnswer(short, expected, WRONG["every_third"])
+    batch = DecodeBatch(model, frozenset(), draft_tokens=DRAFT_TOKENS)
+    row: dict[str, object] = {
+        "sampler": _greedy,
+        "logits_processors": [],
+        "history": None,
+    }
+    _joined(model, batch, long, max_tokens=long_tokens, **row)
+    generated: dict[int, list[int]] = {}
+    joined: int | None = None
+    step = 0
+    while len(batch):
+        if step == 6:
+            joined = _joined(
+                model,
+                batch,
+                short,
+                max_tokens=short_tokens,
+                drafter=drafter.session(),
+                **row,
+            )
+        for token in batch.step(want_top_k=False):
+            generated.setdefault(token.uid, []).append(token.token)
+        step += 1
+    assert joined is not None
+    assert generated[joined] == expected
+    assert drafter.drafted > 0
+
+
 def _penalised(tokens: mx.array, logits: mx.array) -> mx.array:
     """A logits processor that reads the row's tokens: the last one is made unlikely"""
     penalty = mx.zeros(logits.shape[-1]).at[tokens[-1]].add(-2.0)
@@ -261,73 +313,6 @@ def test_a_drafted_sequence_reports_what_it_reports_alone(model: Model) -> None:
             assert abs(ours.top_k[2] - theirs.top_k[2]) < 1e-2
 
 
-def _rewindable() -> list[Any]:
-    return [
-        param
-        for param in _architectures()
-        if cast(Architecture, param.values[0]).make_rewindable is not None
-    ]
-
-
-class _CountsPasses:
-    """The model, counting its forward passes"""
-
-    def __init__(self, model: Model) -> None:
-        self.model = model
-        self.passes = 0
-
-    def __call__(self, *args: Any, **kwargs: Any) -> mx.array:
-        self.passes += 1
-        return self.model(*args, **kwargs)
-
-
-@pytest.mark.parametrize("rewindable", _rewindable())
-@pytest.mark.parametrize("wrong", WRONG)
-def test_a_model_made_rewindable_goes_back_without_a_second_pass(
-    rewindable: Architecture, wrong: str, tmp_path: Path
-) -> None:
-    """An architecture whose caches cannot all trim, made rewindable as it is when a
-    drafter is loaded for it: a drafted sequence still gets its own tokens, and every step
-    is one pass of the model, whatever was refused."""
-    assert rewindable.make_rewindable is not None
-    directory = tmp_path / "checkpoint"
-    write_tiny_checkpoint(rewindable, directory)
-    model = cast(Model, load_model_checked(directory))
-    mx.eval(model.parameters())
-    run_post_load(model, directory)
-    prompts = [
-        row.tokens
-        for row in random_rows(
-            MODEL_VOCABULARY_SIZE, [(length, 0, 0) for length, _ in REQUESTS]
-        )
-    ]
-    expected = [
-        _alone(model, prompt, max_tokens)
-        for prompt, (_, max_tokens) in zip(prompts, REQUESTS, strict=True)
-    ]
-    rewindable.make_rewindable(model)
-    for prompt, (_, max_tokens), answer in zip(
-        prompts, REQUESTS, expected, strict=True
-    ):
-        drafter = _KnowsTheAnswer(prompt, answer, WRONG[wrong])
-        counted = _CountsPasses(model)
-        batch = DecodeBatch(
-            cast(Model, counted), frozenset(), draft_tokens=DRAFT_TOKENS
-        )
-        cache = make_kv_cache(model)
-        mx.eval(model(mx.array([prompt[:-2]]), cache=cache))
-        clamp_rotating_caches(cache)
-        batch.add(prompt[-2:], cache, _greedy, [], max_tokens, None, drafter.session())
-        tokens: list[int] = []
-        steps = 0
-        while len(batch):
-            tokens += [step.token for step in batch.step(want_top_k=False)]
-            steps += 1
-        assert tokens == answer, f"prompt of {len(prompt)} tokens"
-        # No step made a second pass (the step a sequence ends at may make none)
-        assert counted.passes <= steps
-
-
 # Prompts with images (tests/test_batching.py) and max_tokens: one whose answer crosses the
 # thresholds, one past them; the text after each is behind its cache by another gap
 IMAGE_REQUESTS: list[tuple[Segments, int]] = [
@@ -344,13 +329,12 @@ def _that_take_images() -> list[Any]:
     ]
 
 
-@pytest.mark.parametrize("rewindable", [False, True])
 @pytest.mark.parametrize("takes_images", _that_take_images())
 def test_a_drafted_sequence_after_images_gets_its_own_tokens(
-    takes_images: Architecture, rewindable: bool, tmp_path: Path
+    takes_images: Architecture, tmp_path: Path
 ) -> None:
-    """The model checks drafts, and takes again those that stood, at the positions the
-    sequence has after its images, which are not its cache's."""
+    """The model checks drafts at the positions the sequence has after its images, which
+    are not its cache's."""
     assert takes_images.media is not None
     directory = tmp_path / "checkpoint"
     write_tiny_checkpoint(takes_images, directory)
@@ -360,10 +344,6 @@ def test_a_drafted_sequence_after_images_gets_its_own_tokens(
     model = cast(Model, loaded)
     media = takes_images.media.load(loaded, directory, None, None)
     assert media is not None
-    if rewindable:
-        if takes_images.make_rewindable is None:
-            pytest.skip("its caches go back by a second pass")
-        takes_images.make_rewindable(loaded)
     for seed, (segments, max_tokens) in enumerate(IMAGE_REQUESTS):
         prompt = _image_prompt(takes_images, media, segments, seed)
         assert prompt.position_gap

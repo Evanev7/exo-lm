@@ -1,6 +1,6 @@
 import gc
 import os
-from copy import deepcopy
+from copy import copy, deepcopy
 from typing import cast
 
 import mlx.core as mx
@@ -17,7 +17,7 @@ from mlx_lm.models.cache import (
 )
 from mlx_lm.tokenizer_utils import TokenizerWrapper
 
-from exo.engine.cache_copy import copy_rotating_kv_cache, detached_copy
+from exo.engine.caches.copies import copy_rotating_kv_cache, detached_copy
 from exo.engine.constants import CACHE_GROUP_SIZE, KV_CACHE_BITS
 from exo.engine.models.deepseek_v4.cache import copy_deepseek_v4_cache
 from exo.engine.models.deepseek_v4.model import (
@@ -74,7 +74,7 @@ class CacheSnapshot:
         self.token_count = token_count
 
 
-def _copy_arrays_cache(ac: ArraysCache) -> ArraysCache:
+def _copy_arrays_cache[C: ArraysCache](ac: C) -> C:
     entries: list[mx.array | None] = []
     for entry in ac.cache:
         if entry is None:
@@ -82,9 +82,9 @@ def _copy_arrays_cache(ac: ArraysCache) -> ArraysCache:
             continue
         assert isinstance(entry, mx.array)
         entries.append(detached_copy(entry))
-    copy = ArraysCache(len(entries))
-    copy.cache = entries
-    return copy
+    copied = copy(ac)
+    copied.cache = entries
+    return copied
 
 
 def _copy_cache_list(cl: CacheList) -> CacheList:

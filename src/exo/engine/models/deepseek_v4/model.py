@@ -63,6 +63,8 @@ from mlx_lm.models.base import BaseModelArgs, scaled_dot_product_attention
 from mlx_lm.models.cache import BatchRotatingKVCache, RotatingKVCache
 from mlx_lm.models.switch_layers import SwitchGLU
 
+from exo.engine.caches.batch import BatchWindow, SequenceCache, refused
+
 # State-key constants used by the Compressor / Indexer when reading and
 # writing into a DeepseekV4Cache. The cache keeps one independent set of
 # per-key state (buffer_kv, buffer_gate, prev_kv, prev_gate, pool and the
@@ -797,7 +799,65 @@ def _buffer_length(local) -> int:
     return 0 if local.keys is None else local.keys.shape[2]
 
 
-class DeepseekV4Cache:
+class _BranchPass:
+    """exo: a branch's last pass, for DeepseekV4Cache.keep: the branch's fields before it, and
+    the kv and gate of its tokens."""
+
+    def __init__(self, branch: _CompressorBranch, kv, gate, ratio: int):
+        batch = kv.shape[0]
+        self.buffer_lengths = _buffer_row_lengths(branch, batch)
+        self.pool_lengths = _pool_row_lengths(branch, batch)
+        self.prev_kv, self.prev_gate = branch.prev_kv, branch.prev_gate
+        # The carry's columns, then the pass's
+        self.carried = 0 if branch.buffer_kv is None else branch.buffer_kv.shape[1]
+        self.kv, self.gate = kv, gate
+        if branch.buffer_kv is not None:
+            self.kv = mx.concatenate([branch.buffer_kv, kv], axis=1)
+            self.gate = mx.concatenate([branch.buffer_gate, gate], axis=1)
+        self.ratio = ratio
+        # The compressor's, for one whose windows overlap: what it carries has it added
+        self.ape: mx.array | None = None
+
+    def _tokens(self, first: list[int], count: int):
+        """kv and gate of `count` tokens of each row from its first[r]-th on, counted from
+        the start of its carry"""
+        at = mx.array(first)[:, None] + mx.arange(count)[None]
+        carry = mx.array(self.buffer_lengths)[:, None]
+        columns = mx.where(at < carry, at, at - carry + self.carried)
+        columns = mx.clip(columns, 0, self.kv.shape[1] - 1)
+        rows = mx.arange(len(first))[:, None]
+        return self.kv[rows, columns], self.gate[rows, columns]
+
+    def cut(self, branch: _CompressorBranch, counts) -> None:
+        """Leave the branch as a pass over the first counts[r] tokens of row r would."""
+        totals = [n + c for n, c in zip(self.buffer_lengths, counts, strict=True)]
+        windows = [total // self.ratio for total in totals]
+        used = [n * self.ratio for n in windows]
+        left = [total - n for total, n in zip(totals, used, strict=True)]
+        branch.buffer_kv, branch.buffer_gate = self._tokens(used, max(left))
+        if self.ape is not None:
+            branch.prev_kv, branch.prev_gate = self.prev_kv, self.prev_gate
+            if any(windows):
+                kv, gate = self._tokens([n - self.ratio for n in used], self.ratio)
+                gate = gate + self.ape.astype(gate.dtype)
+                closed = mx.array([n > 0 for n in windows])[:, None, None]
+                old_kv, old_gate = self.prev_kv, self.prev_gate
+                if old_kv is None or old_gate is None:
+                    old_kv = mx.full(kv.shape, _missing_state_fill("prev_kv"), kv.dtype)
+                    old_gate = mx.full(
+                        gate.shape, _missing_state_fill("prev_gate"), gate.dtype
+                    )
+                branch.prev_kv = mx.where(closed, kv, old_kv)
+                branch.prev_gate = mx.where(closed, gate, old_gate)
+        # A window of tokens that stand is pooled from them and those before: its row of
+        # the pool is right, and those of the others come after it
+        pooled = [n + m for n, m in zip(self.pool_lengths, windows, strict=True)]
+        if branch.pool is not None:
+            branch.pool = branch.pool[:, : max(pooled)] if max(pooled) else None
+        _set_row_lengths(branch, left, pooled)
+
+
+class DeepseekV4Cache(SequenceCache):
     """Cache for a single compressed-attention layer.
 
     Wraps a sliding-window KV cache (RotatingKVCache or BatchRotatingKVCache
@@ -805,6 +865,11 @@ class DeepseekV4Cache:
     Indexer state with per-row length tracking so that variable-length batches
     (right-padded prefill, multi-request decode after extend) stay correct.
     """
+
+    # exo: of a batch's last pass, for `keep`: how many tokens it was, and by branch what it
+    # did (None for a sequence's own cache, a prompt's passes being long)
+    _fed = 0
+    _passes: dict[str, _BranchPass] | None = None
 
     def __init__(self, sliding_window: int):
         self.local = RotatingKVCache(max_size=sliding_window)
@@ -841,6 +906,7 @@ class DeepseekV4Cache:
         self.local.values = value
 
     def update_and_fetch(self, keys, values):
+        self._fed = keys.shape[2]
         return self.local.update_and_fetch(keys, values)
 
     def is_trimmable(self):
@@ -958,9 +1024,7 @@ class DeepseekV4Cache:
                     # a fresh BatchRotatingKVCache of that batch size. Avoids
                     # _batch_rotating_from's "extract 1 row" path which would
                     # produce a 1-row cache that doesn't fit the prepare call.
-                    self.local = BatchRotatingKVCache(
-                        self.local.max_size, [0] * target_batch
-                    )
+                    self.local = BatchWindow(self.local.max_size, [0] * target_batch)
                 else:
                     self.local = self._batch_rotating_from(self.local)
             self.local.prepare(
@@ -973,6 +1037,38 @@ class DeepseekV4Cache:
         if hasattr(self.local, "finalize"):
             self.local.finalize()
         self._pending_lengths = None
+
+    # ------------------------------------------------------------------ #
+    # exo: the last pass cut short (exo.engine.caches.batch)             #
+    # ------------------------------------------------------------------ #
+
+    def keep(self, counts):
+        back = refused(counts, self._fed)
+        if not any(back):
+            return
+        if len(set(back)) > 1 and not isinstance(self.local, BatchWindow):
+            self.local = self._rows_apart()
+        if isinstance(self.local, BatchWindow):
+            self.local.keep(counts)
+        else:
+            # After a pass of several tokens the keys are in order, the last token's last
+            self.local.keys = self.local.keys[..., : -back[0], :]
+            self.local.values = self.local.values[..., : -back[0], :]
+            self.local.trim(back[0])
+        for key, branch in self._passes.items():
+            branch.cut(self._branches[key], counts)
+
+    def _rows_apart(self):
+        """The window of rows at one position as a batch's, whose rows may part. Not
+        `_batch_rotating_from`: that cuts it to its size, which a pass of several tokens
+        exceeds by what may have to go."""
+        local = self.local
+        batch = local.keys.shape[0]
+        apart = BatchWindow(local.max_size, [0] * batch)
+        apart.keys, apart.values = local.keys, local.values
+        apart.offset = mx.array([local.offset] * batch)
+        apart._offset, apart._idx, apart._fed = local.offset, local._idx, self._fed
+        return apart
 
     # ------------------------------------------------------------------ #
     # Filter / extend / extract / merge for batched generation           #
@@ -1067,6 +1163,9 @@ class DeepseekV4Cache:
             )
         return cache
 
+    def batched(self):
+        return self.merge([self])
+
     @classmethod
     def merge(cls, caches: list["DeepseekV4Cache"]):
         if not caches:
@@ -1074,6 +1173,7 @@ class DeepseekV4Cache:
         if not all(c.local.max_size == caches[0].local.max_size for c in caches):
             raise ValueError("DeepseekV4Cache merge requires the same sliding window")
         out = cls(caches[0].local.max_size)
+        out._passes = {}
         out.local = cls._merge_local([c.local for c in caches])
         for key in (_K_COMP, _K_IDX):
             dst = out._branches[key]
@@ -1128,6 +1228,10 @@ class DeepseekV4Cache:
         buf_gate = branch.buffer_gate
         B, L = kv.shape[:2]
         chunk_lengths = self._pending_lengths
+        if self._passes is not None:
+            self._passes.pop(key, None)
+            if L > 1:
+                self._passes[key] = _BranchPass(branch, kv, gate, ratio)
 
         # Hot decode path: uniform offsets, S=1, fixed-size buffer of shape
         # [B, ratio, coff*d] with branch.buffer_count valid leading positions.
@@ -1355,9 +1459,7 @@ class DeepseekV4Cache:
     @classmethod
     def _batch_rotating_from(cls, local):
         batch = cls._cache_batch_size(local)
-        return BatchRotatingKVCache.merge(
-            [cls._extract_local(local, i) for i in range(batch)]
-        )
+        return BatchWindow.merge([cls._extract_local(local, i) for i in range(batch)])
 
     @staticmethod
     def _concat_optional(a, b):
@@ -1377,9 +1479,7 @@ class DeepseekV4Cache:
             and all(s == sizes[0] for s in sizes)
         )
         if not uniform:
-            if hasattr(locals_[0], "merge"):
-                return locals_[0].merge(locals_)
-            return BatchRotatingKVCache.merge(locals_)
+            return BatchWindow.merge(locals_)
         out = RotatingKVCache(locals_[0].max_size, keep=getattr(locals_[0], "keep", 0))
         out.offset = offsets[0]
         if sizes[0] == 0:
@@ -1706,6 +1806,8 @@ class Compressor(nn.Module):
         ready_kv, ready_score, pool_base = cache.accumulate_windows(
             kv, score, key, ratio, offset
         )
+        if self.overlap and cache._passes is not None and key in cache._passes:
+            cache._passes[key].ape = self.ape
 
         # Always run the emit path (with shape-stable empty tensors) so the
         # graph stays consistent. For overlap layers we additionally need the
@@ -2446,7 +2548,7 @@ class V4Attention(nn.Module):
                 v4_cache = DeepseekV4Cache(self.window)
                 win_cache = v4_cache.local
             k4 = kv[:, None, :, :]
-            win_keys, _ = win_cache.update_and_fetch(k4, k4)
+            win_keys, _ = v4_cache.update_and_fetch(k4, k4)
             window_kv = win_keys.squeeze(1)
             self.compressor(x, v4_cache, offset, key=_K_COMP)
             indexer_topk = (
@@ -2459,7 +2561,7 @@ class V4Attention(nn.Module):
         else:
             k = kv[:, None, :, :]
             if win_cache is not None:
-                k_ret, _ = win_cache.update_and_fetch(k, k)
+                k_ret, _ = cache.update_and_fetch(k, k)
                 window_kv = k_ret.squeeze(1)
             else:
                 window_kv = kv

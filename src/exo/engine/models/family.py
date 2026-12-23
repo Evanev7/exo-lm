@@ -179,11 +179,6 @@ class Architecture:
     # offer nothing yet: a drafter for them reads something other than one hidden state a
     # token, which is a tap still to be named.
     taps: Taps = field(default_factory=dict[str, Callable[[nn.Module], Any]])
-    # Called on the loaded model before a drafter drafts for it, for a model whose caches
-    # cannot all go back by trimming: it makes them able to go back to any token of the
-    # pass they last took (each then has a `last_pass` with a `keep_first`), so that a
-    # drafter's refused tokens cost no second pass (exo.engine.generator.decode_batch).
-    make_rewindable: Callable[[nn.Module], None] | None = None
     tensor_parallel: type[TensorParallelShardingStrategy] | None = None
     fix_pipeline_shard: PipelineShardFixup | None = None
     # Replaces the generic pipeline split (PipelineFirstLayer / PipelineLastLayer around the

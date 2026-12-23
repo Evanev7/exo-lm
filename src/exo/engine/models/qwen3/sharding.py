@@ -6,10 +6,8 @@ from mlx import nn
 from mlx.nn.layers.distributed import shard_linear
 from mlx_lm.models.qwen3 import Model as Qwen3Model
 from mlx_lm.models.qwen3 import TransformerBlock as Qwen3TransformerBlock
-from mlx_lm.models.qwen3_5 import GatedDeltaNet as MlxLmQwen3_5GatedDeltaNet
 from mlx_lm.models.qwen3_moe import Model as Qwen3MoeModel
 from mlx_lm.models.qwen3_moe import Qwen3MoeDecoderLayer, Qwen3MoeSparseMoeBlock
-from mlx_lm.models.qwen3_next import Model as Qwen3NextModel
 from mlx_lm.models.qwen3_next import (
     Qwen3NextDecoderLayer,
     Qwen3NextGatedDeltaNet,
@@ -19,10 +17,11 @@ from mlx_lm.models.qwen3_next import Qwen3NextModel as Qwen3NextInnerModel
 from mlx_lm.models.qwen3_vl import Model as Qwen3VLModel
 
 from exo.engine.models.qwen3.qwen3_5 import DecoderLayer as Qwen3_5DecoderLayer
-from exo.engine.models.qwen3.qwen3_5 import GatedDeltaNet as LocalQwen3_5GatedDeltaNet
+from exo.engine.models.qwen3.qwen3_5 import GatedDeltaNet as Qwen3_5GatedDeltaNet
 from exo.engine.models.qwen3.qwen3_5 import Model as Qwen3_5TextModel
 from exo.engine.models.qwen3.qwen3_5 import MoeModel as Qwen3_5MoeModel
 from exo.engine.models.qwen3.qwen3_5 import Qwen3_5TextModel as Qwen3_5TextModelInner
+from exo.engine.models.qwen3.qwen3_next import Model as Qwen3NextModel
 from exo.engine.models.qwen3.qwen4_exp import DecoderLayer as Qwen4ExpDecoderLayer
 from exo.engine.models.qwen3.qwen4_exp import Model as Qwen4ExpModel
 from exo.engine.models.qwen3.qwen4_exp import (
@@ -38,9 +37,6 @@ from exo.types.runner_response import ModelLoadingResponse
 
 # Qwen3.5's mixture of experts is mlx-lm's qwen3_next's
 Qwen3_5SparseMoeBlock = Qwen3NextSparseMoeBlock
-
-# Qwen3.5's, in this folder's qwen3_5.py, and mlx-lm's own, which Qwen4's subclasses
-type Qwen3_5GatedDeltaNet = LocalQwen3_5GatedDeltaNet | MlxLmQwen3_5GatedDeltaNet
 
 
 class QwenShardingStrategy(TensorParallelShardingStrategy):
@@ -241,19 +237,16 @@ def fix_pipeline_shard(
     start_layer: int,
     end_layer: int,
 ) -> None:
-    if isinstance(inner_model_instance, (Qwen3_5TextModelInner, Qwen3NextInnerModel)):
-        kinds = [_is_linear(layer) for layer in layers]
-        full_attn_layers = [i for i, linear in enumerate(kinds) if not linear]
-        linear_layers = [i for i, linear in enumerate(kinds) if linear]
-        inner_model_instance.fa_idx = full_attn_layers[0] if full_attn_layers else 0
-        inner_model_instance.ssm_idx = linear_layers[0] if linear_layers else 0
-        if not full_attn_layers or not linear_layers:
-            patch_hybrid_cache(
-                cast(Qwen3_5TextModel | Qwen3NextModel, model),
-                has_full_attn=bool(full_attn_layers),
-                ssm_idx=inner_model_instance.ssm_idx,
-                has_linear=bool(linear_layers),
-            )
+    if not isinstance(
+        inner_model_instance, (Qwen3_5TextModelInner, Qwen3NextInnerModel)
+    ):
+        return
+    kinds = [_is_linear(layer) for layer in layers]
+    inner_model_instance.fa_idx = kinds.index(False) if False in kinds else 0
+    if isinstance(inner_model_instance, Qwen3NextInnerModel):
+        inner_model_instance.ssm_idx = kinds.index(True) if True in kinds else 0
+        if True not in kinds:
+            patch_hybrid_cache(cast(Qwen3NextModel, model), ssm_idx=0)
 
 
 class Qwen4ExpShardingStrategy(TensorParallelShardingStrategy):
@@ -308,13 +301,10 @@ def fix_qwen4_exp_pipeline_shard(
     start_layer: int,
     end_layer: int,
 ) -> None:
-    """Point the attention and linear-attention masks at this stage's own layers (None
-    when the stage has no layer of that kind)."""
+    """Point the attention mask at this stage's own layers (None when the stage has no
+    layer of full attention)."""
     assert isinstance(inner_model_instance, Qwen4ExpInnerModel)
     kinds = [_is_linear(layer) for layer in layers]
     inner_model_instance.fa_idx = next(
         (i for i, linear in enumerate(kinds) if not linear), None
-    )
-    inner_model_instance.ssm_idx = next(
-        (i for i, linear in enumerate(kinds) if linear), None
     )

@@ -96,7 +96,7 @@ def _of(model_type: str) -> tuple[Media, dict[str, Any]]:
         "max_position_embeddings": 4096,
         # Its layers twice, so that each half of a split by pipeline has one of full
         # attention. On a rank with none, or with nothing else, the prefix cache goes wrong
-        # from the second prompt on, images or not: exo.engine.cache takes how many tokens
+        # from the second prompt on, images or not: exo.engine.caches.prefix takes how many tokens
         # an entry holds, and where it can be cut back to, from the rank's own layers, so
         # the ranks start the prompt from different places.
         "num_hidden_layers": 8,

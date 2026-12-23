@@ -19,7 +19,7 @@ from typing import NoReturn
 import mlx.core as mx
 from loguru import logger
 
-from exo.engine.cache import KVPrefixCache
+from exo.engine.caches.prefix import KVPrefixCache
 from exo.engine.context_length import read_model_context_length
 from exo.engine.drafters.drafter import Drafter
 from exo.engine.drafters.registry import load_drafter

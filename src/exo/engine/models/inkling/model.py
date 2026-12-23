@@ -53,23 +53,23 @@ import mlx.core as mx
 from mlx import nn
 from mlx_lm.models.base import (
     create_attention_mask,
-    create_ssm_mask,
     scaled_dot_product_attention,
 )
 from mlx_lm.models.cache import (
-    ArraysCache,
     BatchRotatingKVCache,
     KVCache,
     RotatingKVCache,
 )
 from mlx_lm.models.switch_layers import SwitchGLU, SwitchLinear
 
+from exo.engine.caches.recurrent import RecurrentCache
+
 __all__ = ["CacheEntry", "Model", "ModelArgs", "TextArgs"]
 
 # Elements of the dense bias materialised per attention call (per batch row). Longer
 # prefills are split into query blocks to stay under it.
 _BIAS_ELEMENTS_PER_CALL: Final = 1 << 26
-# The four short convolutions of a layer, by their slot in the layer's ArraysCache.
+# The four short convolutions of a layer, by their slot in the layer's RecurrentCache.
 _K_CONV: Final = 0
 _V_CONV: Final = 1
 _ATTN_CONV: Final = 2
@@ -77,13 +77,13 @@ _MLP_CONV: Final = 3
 
 LayerType = Literal["hybrid", "hybrid_sliding"]
 # The model's cache is one flat list: every layer's short-convolution states (an
-# ArraysCache of 4), then every layer's keys and values (rotating for sliding-window
+# RecurrentCache of 4), then every layer's keys and values (rotating for sliding-window
 # layers). Keeping the two apart, rather than a CacheList per layer, lets exo's prefix cache
 # trim the global layers' keys and values instead of copying them into every prefill
 # snapshot (it snapshots only caches it cannot trim), and keeps a KV cache last, where
 # exo's distributed patches look for one.
 KVEntry = KVCache | RotatingKVCache
-CacheEntry = ArraysCache | KVEntry
+CacheEntry = RecurrentCache | KVEntry
 
 
 def _get(config: dict[str, object], key: str, default: object = None) -> object:
@@ -275,32 +275,16 @@ class ShortConvolution(nn.Module):
     def __call__(
         self,
         x: mx.array,
-        cache: ArraysCache | None,
+        cache: RecurrentCache,
         slot: int,
-        mask: mx.array | None,
     ) -> mx.array:
-        batch, length, channels = x.shape
-        keep = self.kernel_size - 1
+        length = x.shape[1]
         x32 = x.astype(mx.float32)
-        # Padded positions of a batch must not leak into the state (the reference zeroes
-        # them the same way); the residual keeps the unmasked input.
-        inputs = x32 if mask is None else mx.where(mask[..., None], x32, 0.0)
-        state = cast(mx.array | None, cache[slot]) if cache is not None else None
-        if state is None:
-            state = mx.zeros((batch, keep, channels), dtype=mx.float32)
-        window = mx.concatenate([state, inputs], axis=1)
+        window = cache.tail(slot, x32, keep=self.kernel_size - 1)
         weight = self.weight.astype(mx.float32)[:, :, 0]
         out = window[:, :length] * weight[:, 0]
         for tap in range(1, self.kernel_size):
             out = out + window[:, tap : tap + length] * weight[:, tap]
-        if cache is not None:
-            if cache.lengths is not None:
-                # Right-padded batch prompt: keep the inputs before each row's padding.
-                ends = mx.clip(cache.lengths, 0, length)
-                positions = (ends[:, None] + mx.arange(keep))[..., None]
-                cache[slot] = mx.take_along_axis(window, positions, axis=1)
-            else:
-                cache[slot] = mx.contiguous(window[:, -keep:, :])
         return (out + x32).astype(x.dtype)
 
 
@@ -375,15 +359,14 @@ class Attention(nn.Module):
         self,
         x: mx.array,
         mask: mx.array | None,
-        conv_mask: mx.array | None,
         kv_cache: KVEntry | None,
-        conv_cache: ArraysCache | None,
+        conv_cache: RecurrentCache,
     ) -> mx.array:
         batch, length, _ = x.shape
 
         queries = self.q_proj(x)
-        keys = self.k_sconv(self.k_proj(x), conv_cache, _K_CONV, conv_mask)
-        values = self.v_sconv(self.v_proj(x), conv_cache, _V_CONV, conv_mask)
+        keys = self.k_sconv(self.k_proj(x), conv_cache, _K_CONV)
+        values = self.v_sconv(self.v_proj(x), conv_cache, _V_CONV)
         relative = self.r_proj(x).reshape(batch, length, self.num_heads, self.d_rel)
 
         queries = self.q_norm(
@@ -620,19 +603,15 @@ class DecoderLayer(nn.Module):
         self,
         x: mx.array,
         mask: mx.array | None,
-        conv_mask: mx.array | None,
         cache: KVEntry | None = None,
-        conv_cache: ArraysCache | None = None,
+        conv_cache: RecurrentCache | None = None,
     ) -> mx.array:
-        attended = self.self_attn(
-            self.input_layernorm(x), mask, conv_mask, cache, conv_cache
-        )
-        h = x + self.attn_sconv(attended, conv_cache, _ATTN_CONV, conv_mask)
+        if conv_cache is None:
+            conv_cache = RecurrentCache(4)
+        attended = self.self_attn(self.input_layernorm(x), mask, cache, conv_cache)
+        h = x + self.attn_sconv(attended, conv_cache, _ATTN_CONV)
         mixed = self.mlp(self.post_attention_layernorm(h))
-        out = h + self.mlp_sconv(mixed, conv_cache, _MLP_CONV, conv_mask)
-        if conv_cache is not None:
-            conv_cache.advance(x.shape[1])
-        return out
+        return h + self.mlp_sconv(mixed, conv_cache, _MLP_CONV)
 
 
 class InklingTextModel(nn.Module):
@@ -651,10 +630,10 @@ class InklingTextModel(nn.Module):
     ) -> mx.array:
         h = self.embed_norm(self.embed_tokens(inputs))
         count = len(self.layers)
-        convs: list[ArraysCache | None] = [None] * count
+        convs: list[RecurrentCache | None] = [None] * count
         kvs: list[KVEntry | None] = [None] * count
         if cache is not None:
-            convs = [cast(ArraysCache, entry) for entry in cache[:count]]
+            convs = [cast(RecurrentCache, entry) for entry in cache[:count]]
             kvs = [cast(KVEntry, entry) for entry in cache[count:]]
         # The masks come from the first sliding and first global layer of *these* layers,
         # which in a pipeline shard are not the whole model's.
@@ -676,14 +655,12 @@ class InklingTextModel(nn.Module):
                 mx.array | None,
                 create_attention_mask(h, kvs[sliding.index(False)], return_array=True),
             )
-        conv_mask = create_ssm_mask(h, convs[0])
         for layer, kv_cache, conv_cache, is_sliding in zip(
             self.layers, kvs, convs, sliding, strict=True
         ):
             h = layer(
                 h,
                 sliding_mask if is_sliding else global_mask,
-                conv_mask,
                 cache=kv_cache,
                 conv_cache=conv_cache,
             )
@@ -745,7 +722,7 @@ class Model(nn.Module):
     def make_cache(self) -> list[CacheEntry]:
         """Every layer's short-convolution states, then every layer's keys and values."""
         window = self.text_args.sliding_window_size
-        convs: list[CacheEntry] = [ArraysCache(4) for _ in self.layers]
+        convs: list[CacheEntry] = [RecurrentCache(4) for _ in self.layers]
         kvs: list[CacheEntry] = [
             RotatingKVCache(max_size=window) if layer.is_sliding else KVCache()
             for layer in self.layers

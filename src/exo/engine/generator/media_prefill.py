@@ -9,7 +9,11 @@ import mlx.core as mx
 from loguru import logger
 from mlx_lm.generate import generation_stream
 
-from exo.engine.cache import CacheSnapshot, has_non_kv_caches, snapshot_ssm_states
+from exo.engine.caches.prefix import (
+    CacheSnapshot,
+    has_non_kv_caches,
+    snapshot_ssm_states,
+)
 from exo.engine.media import MediaPrompt
 from exo.engine.sharding.pipeline import set_pipeline_prefill
 from exo.engine.types import KVCacheType, Model

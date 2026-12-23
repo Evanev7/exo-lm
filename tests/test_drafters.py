@@ -15,7 +15,7 @@ import pytest
 from mlx import nn
 from mlx.utils import tree_flatten
 
-from exo.engine.cache import KVPrefixCache, make_kv_cache
+from exo.engine.caches.prefix import KVPrefixCache, make_kv_cache
 from exo.engine.drafters.architecture import DrafterArchitecture
 from exo.engine.drafters.dflash import DFLASH, DFLASH2, DSPARK, DFlashArgs
 from exo.engine.drafters.drafter import Drafter, DraftSession
@@ -556,13 +556,13 @@ def test_kimi_k31_pros_dspark_is_read_as_it_was_published() -> None:
 @pytest.mark.parametrize(
     ("model_type", "kind"),
     [
-        # The generic pipeline split, caches that trim
+        # The generic pipeline split, caches of keys and values
         ("qwen3", DFLASH2),
-        # ... and caches that go back by what they kept of their pass, where the rank has
-        # such layers, with the ranks agreeing on how
+        # ... and recurrent ones: the layers that write them run again on what stood, each
+        # rank's its own
         ("qwen3_5", DFLASH2),
         # Kimi's own pipeline split, whose ranks keep the whole model's list of layers,
-        # and caches that go back by a second pass, which every rank makes
+        # and recurrent caches among them
         ("kimi_k31", DSPARK),
     ],
     ids=lambda value: value if isinstance(value, str) else value.name,

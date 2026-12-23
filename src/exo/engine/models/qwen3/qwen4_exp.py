@@ -45,12 +45,12 @@ Local changes against the fork's file:
 - The hash multipliers, prime table sizes and offsets are checked against the buffers the
   checkpoint stores.
 - No speculative (MTP) rows, no row cache: the page cache keeps the table warm.
-- Caches are mlx-lm's ArraysCache (the PLE layer's has four entries: the Gated DeltaNet's
+- Caches are exo's RecurrentCache (the PLE layer's has four entries: the Gated DeltaNet's
   two, the PLE conv state and the n-gram context) and a KVCache that also keeps the
   indexer's keys.
 - Sequences of different lengths decode in one batch: QSAKVCache merges into
   BatchQSAKVCache, and the indexer takes each row's own position. The n-gram context is
-  cached relative to the EOS id, so that the zeros ArraysCache gives a row with no state
+  cached relative to the EOS id, so that the zeros RecurrentCache gives a row with no state
   are an empty context.
 - ``positions`` and ``position_gap``, two arguments of the model's call, as qwen3_5.py's: the
   rotary positions of a prompt with an image, and how far the positions of the tokens after
@@ -80,16 +80,17 @@ from mlx import nn
 from mlx_lm.models.base import (
     BaseModelArgs,
     create_attention_mask,
-    create_ssm_mask,
     scaled_dot_product_attention,
 )
-from mlx_lm.models.cache import ArraysCache, BatchKVCache, KVCache, QuantizedKVCache
-from mlx_lm.models.qwen3_5 import GatedDeltaNet as Qwen3_5GatedDeltaNet
-from mlx_lm.models.qwen3_5 import TextModelArgs as Qwen3_5TextModelArgs
+from mlx_lm.models.cache import KVCache, QuantizedKVCache
 from mlx_lm.models.qwen3_next import Qwen3NextMLP, Qwen3NextRMSNormGated
 from mlx_lm.models.switch_layers import SwitchGLU
 
+from exo.engine.caches.batch import BatchKV, SequenceCache
+from exo.engine.caches.recurrent import RecurrentCache
 from exo.engine.models.qwen3.positions import rotate
+from exo.engine.models.qwen3.qwen3_5 import GatedDeltaNet as Qwen3_5GatedDeltaNet
+from exo.engine.models.qwen3.qwen3_5 import TextModelArgs as Qwen3_5TextModelArgs
 
 IntArray = npt.NDArray[np.int64]
 FloatArray = npt.NDArray[np.float32]
@@ -201,8 +202,8 @@ class TextArgs(BaseModelArgs):
         return self.ple_embed_dim
 
     def gated_delta_net_args(self) -> Qwen3_5TextModelArgs:
-        """The fields mlx-lm's Qwen3.5 GatedDeltaNet reads."""
-        return Qwen3_5TextModelArgs.from_dict(
+        """The fields Qwen3.5's GatedDeltaNet reads."""
+        args: Qwen3_5TextModelArgs = Qwen3_5TextModelArgs.from_dict(
             {
                 "model_type": "qwen3_5_text",
                 "hidden_size": self.hidden_size,
@@ -221,6 +222,7 @@ class TextArgs(BaseModelArgs):
                 "head_dim": self.head_dim,
             }
         )
+        return args
 
 
 @dataclass
@@ -742,38 +744,26 @@ class PLELayer(nn.Module):
             bias=False,
         )
 
-    def _ngram_ids(self, ids: IntArray, cache: ArraysCache | None) -> IntArray:
+    def _ngram_ids(self, ids: IntArray, cache: RecurrentCache) -> IntArray:
         """Row ids (B, L, heads) of the tokens ``ids`` (B, L), after the cached context."""
         hasher = self.ple_embedding.hasher
-        batch = int(np.size(ids, 0))
-        context = (
-            cast(mx.array | None, cache[_PLE_CONTEXT]) if cache is not None else None
-        )
-        # Cached as the distance to EOS, what an empty context is filled with: a batch
-        # gives a row that joins without state zeros (ArraysCache.extend)
-        if context is not None:
-            previous = np.array(context, dtype=np.int64) + hasher.eos
-        else:
-            previous = np.full((batch, hasher.context_len), hasher.eos, dtype=np.int64)
-        history = np.concatenate([previous, ids], axis=1)
-        if cache is not None:
-            cache[_PLE_CONTEXT] = mx.array(
-                history[:, -hasher.context_len :] - hasher.eos
+        # As the distance to EOS, which is what a sequence's context is before its first
+        # token: a cache has zeros there. On the CPU, as they are read here, on the host.
+        with mx.stream(mx.Device(mx.cpu)):
+            context = cache.tail(
+                _PLE_CONTEXT, mx.array(ids - hasher.eos), keep=hasher.context_len
             )
+        history: IntArray = np.array(context, dtype=np.int64) + hasher.eos
         return hasher(history)[:, -ids.shape[1] :]
 
-    def _short_conv(self, x: mx.array, cache: ArraysCache | None) -> mx.array:
-        state = cast(mx.array | None, cache[_PLE_CONV]) if cache is not None else None
-        if state is None:
-            state = mx.zeros((x.shape[0], self.state_len, x.shape[-1]), dtype=x.dtype)
-        conv_input = mx.concatenate([state, x], axis=1)
-        if cache is not None:
-            cache[_PLE_CONV] = mx.contiguous(conv_input[:, -self.state_len :])
-        return nn.silu(self.conv1d(conv_input))
+    def _short_conv(self, x: mx.array, cache: RecurrentCache) -> mx.array:
+        return nn.silu(self.conv1d(cache.tail(_PLE_CONV, x, keep=self.state_len)))
 
     def __call__(
-        self, hyper: mx.array, ids: IntArray, cache: ArraysCache | None
+        self, hyper: mx.array, ids: IntArray, cache: RecurrentCache | None
     ) -> mx.array:
+        if cache is None:
+            cache = RecurrentCache(_PLE_CONTEXT + 1)
         batch, length, _ = hyper.shape
         streams = (batch, length, self.hc_count, self.hidden_size)
         embedding = self.ple_embedding.rows(self._ngram_ids(ids, cache), hyper.dtype)
@@ -800,7 +790,7 @@ def _counted_positions(
     return mx.broadcast_to(counted[..., None], (*counted.shape, 3))
 
 
-class QSAKVCache(KVCache):
+class QSAKVCache(KVCache, SequenceCache):
     """A KVCache that also keeps the indexer's raw keys (B, L, index_head_dim) and, once the
     sequence has had an image, its tokens' rotary positions (B, L, 3). Without them a
     token's position is its place in the cache."""
@@ -860,14 +850,17 @@ class QSAKVCache(KVCache):
         # A quantized cache would drop the indexer's keys and silently attend densely
         raise ValueError("Qwen Sparse Attention does not support a quantized KV cache")
 
+    def batched(self) -> "BatchQSAKVCache":
+        return self.merge([self])
+
     @classmethod
     def merge(cls, caches: "list[QSAKVCache]") -> "BatchQSAKVCache":
         return BatchQSAKVCache.merge(caches)
 
 
-class BatchQSAKVCache(BatchKVCache):
+class BatchQSAKVCache(BatchKV):
     """Sequences of different lengths decoding together, one row each. The attention keys
-    and values are left-padded, as BatchKVCache keeps them. The indexer's keys (B, L,
+    and values are left-padded, as BatchKV keeps them. The indexer's keys (B, L,
     index_head_dim) are left-aligned instead (a row's token i is at column i, whatever
     follows its last token is unused), so that every row's blocks start at the same
     columns; `to_key_columns` takes a selection made there to the attention keys. So are the
@@ -942,7 +935,7 @@ class BatchQSAKVCache(BatchKVCache):
         if positions is not None:
             self.index_positions = positions[rows, : self._idx]
 
-    def extend(self, other: "BatchQSAKVCache") -> None:
+    def extend(self, other: Self) -> None:
         ours, theirs = self._index_keys_and_rows(), other._index_keys_and_rows()
         positions = [
             (cache.index_positions, cache._idx, cache.offset.shape[0])
@@ -1027,7 +1020,7 @@ class BatchQSAKVCache(BatchKVCache):
 
 
 # A layer's cache: for one sequence, or for the rows of a batch
-LayerCache = ArraysCache | QSAKVCache | BatchQSAKVCache
+LayerCache = RecurrentCache | QSAKVCache | BatchQSAKVCache
 
 
 class QSAIndexer(nn.Module):
@@ -1255,7 +1248,7 @@ class Attention(nn.Module):
 
 
 class GatedDeltaNet(Qwen3_5GatedDeltaNet):
-    """mlx-lm's Qwen3.5 Gated DeltaNet with a sigmoid output gate."""
+    """Qwen3.5's Gated DeltaNet with a sigmoid output gate."""
 
     def __init__(self, args: TextArgs):
         super().__init__(args.gated_delta_net_args())
@@ -1331,15 +1324,14 @@ class DecoderLayer(nn.Module):
         if self.ple is not None:
             if ids is None:
                 raise ValueError("qwen4_exp: the PLE layer needs the token ids")
-            assert cache is None or isinstance(cache, ArraysCache)
+            assert cache is None or isinstance(cache, RecurrentCache)
             h = h + self.ple(h, ids, cache)
 
         x, inject = self.attn_hyper_connection.mix(h)
         assert inject is not None
         if self.is_linear:
-            assert cache is None or isinstance(cache, ArraysCache)
-            linear_mask = mask if isinstance(mask, mx.array) else None
-            x = self.linear_attn(x, linear_mask, cache)
+            assert cache is None or isinstance(cache, RecurrentCache)
+            x = self.linear_attn(x, cache)
         else:
             assert cache is None or isinstance(cache, (QSAKVCache, BatchQSAKVCache))
             x = self.self_attn(x, mask, cache, positions, position_gap)
@@ -1361,9 +1353,6 @@ class Qwen4ExpModel(nn.Module):
         self.fa_idx: int | None = next(
             (i for i, layer in enumerate(self.layers) if not layer.is_linear), None
         )
-        self.ssm_idx: int | None = next(
-            (i for i, layer in enumerate(self.layers) if layer.is_linear), None
-        )
         # Set by tensor parallelism: the ranks meet after their host n-gram reads
         self.tensor_group: mx.distributed.Group | None = None
 
@@ -1384,11 +1373,8 @@ class Qwen4ExpModel(nn.Module):
             cache if cache is not None else [None] * len(self.layers)
         )
         fa_mask: AttentionMask = None
-        ssm_mask: AttentionMask = None
         if self.fa_idx is not None:
             fa_mask = create_attention_mask(h, layer_caches[self.fa_idx])
-        if self.ssm_idx is not None:
-            ssm_mask = create_ssm_mask(h, layer_caches[self.ssm_idx])
         # The n-gram hash runs on the host: it needs the token ids there
         ids: IntArray | None = None
         if any(layer.ple is not None for layer in self.layers):
@@ -1396,7 +1382,7 @@ class Qwen4ExpModel(nn.Module):
 
         h = mx.tile(h, (1, 1, self.args.hc_count))
         for layer, layer_cache in zip(self.layers, layer_caches, strict=True):
-            mask = ssm_mask if layer.is_linear else fa_mask
+            mask = None if layer.is_linear else fa_mask
             h = layer(h, mask, layer_cache, ids, positions, position_gap)
         if self.tensor_group is not None and ids is not None:
             # The n-gram rows are read on the host while the graph is built, which can
@@ -1562,13 +1548,13 @@ class Model(nn.Module):
     def layers(self) -> list[DecoderLayer]:
         return self.language_model.model.layers
 
-    def make_cache(self) -> list[ArraysCache | QSAKVCache]:
-        caches: list[ArraysCache | QSAKVCache] = []
+    def make_cache(self) -> list[RecurrentCache | QSAKVCache]:
+        caches: list[RecurrentCache | QSAKVCache] = []
         for layer in self.layers:
             if layer.ple is not None:
-                caches.append(ArraysCache(size=4))
+                caches.append(RecurrentCache(4))
             elif layer.is_linear:
-                caches.append(ArraysCache(size=2))
+                caches.append(RecurrentCache(2))
             else:
                 caches.append(QSAKVCache())
         return caches

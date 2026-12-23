@@ -83,7 +83,7 @@ Local changes against the references
 - No MTP head, no vision tower: their weights are dropped. Loading the official
   consolidated (``params.json``) layout is not supported; the mlx-community / oMLX
   ``config.json`` layout is.
-- Caches: mlx-lm's ArraysCache (conv state, recurrent state) for GDP blocks; a KVCache, in a
+- Caches: exo's RecurrentCache (conv tail, recurrent state) for GDP blocks; a KVCache, in a
   CacheList with a second KVCache of the indexer's keys for ``F`` blocks. All of them merge
   into mlx-lm's batch caches, so sequences of different lengths decode together; the indexer
   takes its validity (causal, left padding) from the attention mask.
@@ -100,16 +100,17 @@ from mlx import nn
 from mlx_lm.models.base import (
     BaseModelArgs,
     create_attention_mask,
-    create_ssm_mask,
 )
-from mlx_lm.models.cache import ArraysCache, CacheList, KVCache
+from mlx_lm.models.cache import CacheList, KVCache
 from mlx_lm.models.gated_delta import gated_delta_kernel, gated_delta_ops
 from mlx_lm.models.switch_layers import SwitchLinear
 
+from exo.engine.caches.recurrent import RecurrentCache
+
 AttentionMask = mx.array | Literal["causal"] | None
-# A block's cache: GDP blocks an ArraysCache, attention blocks a KVCache (or its batch form),
+# A block's cache: GDP blocks a RecurrentCache, attention blocks a KVCache (or its batch form),
 # blocks with an indexer a CacheList of the attention's and the indexer's
-LayerCache = ArraysCache | CacheList | KVCache
+LayerCache = RecurrentCache | CacheList | KVCache
 
 _MIXERS = {"M": "linear_attention", "*": "full_attention"}
 _FFNS = {"-": "dense", "E": "moe"}
@@ -532,24 +533,8 @@ class GatedDeltaProduct(nn.Module):
         self.conv_dim = self.q_dim + self.k_dim + self.v_dim
         self.output_dim = num_v_heads * self.head_v_dim
 
-    def _causal_conv(
-        self, mixed: mx.array, mask: mx.array | None, cache: ArraysCache | None
-    ) -> mx.array:
-        batch, length, _ = mixed.shape
-        n_keep = self.conv_kernel_size - 1
-        state = cast(mx.array | None, cache[0]) if cache is not None else None
-        if state is None:
-            state = mx.zeros((batch, n_keep, self.conv_dim), dtype=mixed.dtype)
-        if mask is not None:
-            mixed = mx.where(mask[..., None], mixed, 0)
-        conv_input = mx.concatenate([state, mixed], axis=1)
-        if cache is not None:
-            if cache.lengths is not None:
-                ends = mx.clip(cache.lengths, 0, length)
-                positions = (ends[:, None] + mx.arange(n_keep))[..., None]
-                cache[0] = mx.take_along_axis(conv_input, positions, axis=1)
-            else:
-                cache[0] = mx.contiguous(conv_input[:, -n_keep:, :])
+    def _causal_conv(self, mixed: mx.array, cache: RecurrentCache) -> mx.array:
+        conv_input = cache.tail(0, mixed, keep=self.conv_kernel_size - 1)
         # Accumulated in float32 and rounded once after the SiLU, as causal_conv1d
         out = mx.conv1d(
             conv_input.astype(mx.float32),
@@ -558,9 +543,9 @@ class GatedDeltaProduct(nn.Module):
         )
         return nn.silu(out).astype(mixed.dtype)
 
-    def __call__(
-        self, x: mx.array, mask: mx.array | None, cache: ArraysCache | None
-    ) -> mx.array:
+    def __call__(self, x: mx.array, cache: RecurrentCache | None = None) -> mx.array:
+        if cache is None:
+            cache = RecurrentCache(2)
         batch, length, _ = x.shape
         steps = self.num_householder
         qkv_gate = self.wqkv_gate(x)
@@ -571,7 +556,7 @@ class GatedDeltaProduct(nn.Module):
             batch, length, self.num_v_heads, steps
         )
 
-        conv_out = self._causal_conv(mixed, mask, cache)
+        conv_out = self._causal_conv(mixed, cache)
         q, k, v = mx.split(conv_out, [self.q_dim, self.q_dim + self.k_dim], axis=-1)
         q = _l2_normalised(
             q.reshape(batch, length, self.num_k_heads, self.head_k_dim),
@@ -590,6 +575,23 @@ class GatedDeltaProduct(nn.Module):
         g = mx.exp(log_decay)
         beta = mx.sigmoid(beta_logits.astype(mx.float32))
 
+        out = cache.fold(1, self._recur, q, k, v, g, beta)
+        # Rounded to the model's dtype (vLLM's buffer)
+        out = out.reshape(batch, length, -1).astype(x.dtype)
+        return self.o_proj(self.o_norm(out, gate))
+
+    def _recur(
+        self,
+        state: mx.array | None,
+        q: mx.array,
+        k: mx.array,
+        v: mx.array,
+        g: mx.array,
+        beta: mx.array,
+    ) -> tuple[mx.array, mx.array]:
+        """[B, L, value heads, dim]: what each token's last update gives"""
+        batch, length = q.shape[:2]
+        steps = self.num_householder
         # Each token's updates as consecutive steps of the gated delta rule: its decay on
         # the first, its query (zero on the others) on the last
         total = length * steps
@@ -613,9 +615,7 @@ class GatedDeltaProduct(nn.Module):
             axis=2,
         ).reshape(batch, total, self.num_v_heads)
         beta_steps = beta.transpose(0, 1, 3, 2).reshape(batch, total, self.num_v_heads)
-        mask_steps = mx.repeat(mask, steps, axis=1) if mask is not None else None
 
-        state = cast(mx.array | None, cache[1]) if cache is not None else None
         if state is None:
             state = mx.zeros(
                 (batch, self.num_v_heads, self.head_v_dim, self.head_k_dim),
@@ -627,17 +627,9 @@ class GatedDeltaProduct(nn.Module):
             and self.head_k_dim % 32 == 0
         )
         recurrence = gated_delta_kernel if use_kernel else gated_delta_ops
-        out, state = recurrence(
-            q_steps, k_steps, v_steps, g_steps, beta_steps, state, mask_steps
-        )
-        if cache is not None:
-            cache[1] = state
-            cache.advance(length)
-
-        # The output of each token's last step, rounded to the model's dtype (vLLM's buffer)
+        out, state = recurrence(q_steps, k_steps, v_steps, g_steps, beta_steps, state)
         out = out.reshape(batch, length, steps, self.num_v_heads, self.head_v_dim)
-        out = out[:, :, -1].reshape(batch, length, -1).astype(x.dtype)
-        return self.o_proj(self.o_norm(out, gate))
+        return out[:, :, -1], state
 
 
 # --------------------------------------------------------------- sparse attention (DSA)
@@ -838,11 +830,10 @@ class DecoderLayer(nn.Module):
             )
         x = self.attention_wide_residual.read_normed(streams, self.input_layernorm)
         if isinstance(self.self_attn, GatedDeltaProduct):
-            assert cache is None or isinstance(cache, ArraysCache)
-            linear_mask = mask if isinstance(mask, mx.array) else None
-            out = self.self_attn(x, linear_mask, cache)
+            assert cache is None or isinstance(cache, RecurrentCache)
+            out = self.self_attn(x, cache)
         else:
-            assert not isinstance(cache, ArraysCache)
+            assert not isinstance(cache, RecurrentCache)
             out, selection = self.self_attn(x, mask, cache, shared_selection)
             if self.index_mode == "F":
                 shared_selection = selection
@@ -864,7 +855,7 @@ class DecoderLayer(nn.Module):
 def _first_kv_cache(cache: LayerCache | None) -> KVCache | None:
     if isinstance(cache, CacheList):
         return cast(KVCache, cache[0])
-    assert not isinstance(cache, ArraysCache)
+    assert not isinstance(cache, RecurrentCache)
     return cache
 
 
@@ -881,9 +872,6 @@ class MistralLarge5Model(nn.Module):
         self.fa_idx: int | None = next(
             (i for i, layer in enumerate(self.layers) if not layer.is_linear), None
         )
-        self.ssm_idx: int | None = next(
-            (i for i, layer in enumerate(self.layers) if layer.is_linear), None
-        )
 
     def __call__(
         self,
@@ -896,13 +884,10 @@ class MistralLarge5Model(nn.Module):
             cache if cache is not None else [None] * len(self.layers)
         )
         fa_mask: AttentionMask = None
-        ssm_mask: mx.array | None = None
         if self.fa_idx is not None:
             fa_mask = create_attention_mask(
                 h, _first_kv_cache(layer_caches[self.fa_idx])
             )
-        if self.ssm_idx is not None:
-            ssm_mask = create_ssm_mask(h, layer_caches[self.ssm_idx])
 
         batch, length, hidden = h.shape
         streams = mx.broadcast_to(
@@ -910,7 +895,7 @@ class MistralLarge5Model(nn.Module):
         )
         shared_selection: mx.array | None = None
         for layer, layer_cache in zip(self.layers, layer_caches, strict=True):
-            mask = ssm_mask if layer.is_linear else fa_mask
+            mask = None if layer.is_linear else fa_mask
             streams, shared_selection = layer(
                 streams, mask, layer_cache, shared_selection
             )
@@ -990,7 +975,7 @@ class Model(nn.Module):
         caches: list[LayerCache] = []
         for layer in self.layers:
             if layer.is_linear:
-                caches.append(ArraysCache(size=2))
+                caches.append(RecurrentCache(2))
             elif layer.index_mode == "F":
                 # The attention's keys and values, then the indexer's keys
                 caches.append(CacheList(KVCache(), KVCache()))

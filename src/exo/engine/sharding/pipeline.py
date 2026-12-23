@@ -260,43 +260,9 @@ class HybridCacheModel(Protocol):
     def make_cache(self) -> list[ArraysCache | KVCache]: ...
 
 
-_arrays_cache_make_mask = ArraysCache.make_mask
-
-
-def _arrays_cache_make_mask_for_attention(
-    self: ArraysCache,
-    n: int,
-    return_array: bool = False,
-    window_size: int | None = None,
-) -> mx.array | None:
-    return _arrays_cache_make_mask(self, n)
-
-
-def accept_attention_mask_options_on_arrays_caches() -> None:
-    """Let ArraysCache.make_mask take create_attention_mask's keyword options.
-
-    A hybrid model builds its attention mask from the cache entry at `fa_idx`. In a
-    pipeline shard without attention layers that entry is an ArraysCache, whose make_mask
-    takes only N; the mask goes unused there. This is set on the class rather than on the
-    shard's cache objects: exo's prefill restores SSM states into new ArraysCache objects,
-    and batching merges caches into new ones, so a per-object patch is lost after the
-    first prefill.
-    """
-    setattr(ArraysCache, "make_mask", _arrays_cache_make_mask_for_attention)  # noqa: B010
-
-
-def patch_hybrid_cache(
-    model: HybridCacheModel,
-    has_full_attn: bool,
-    ssm_idx: int,
-    has_linear: bool,
-) -> None:
-    """For a pipeline shard of a hybrid model that holds only one kind of layer, keep
-    make_mask working on the cache entry the model reads its mask from."""
-    if not has_full_attn:
-        accept_attention_mask_options_on_arrays_caches()
-    if has_linear:
-        return
+def patch_hybrid_cache(model: HybridCacheModel, ssm_idx: int) -> None:
+    """For a pipeline shard of a hybrid model of mlx-lm's that holds no recurrent layer:
+    keep make_mask working on the cache entry the model makes their mask of."""
     original = model.make_cache
 
     def patched() -> list[ArraysCache | KVCache]:

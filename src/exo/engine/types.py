@@ -1,6 +1,6 @@
 """Shared types for MLX-related functionality."""
 
-from collections.abc import MutableSequence
+from collections.abc import MutableSequence, Sequence
 from typing import Protocol, runtime_checkable
 
 from mlx import core as mx
@@ -13,6 +13,7 @@ from mlx_lm.models.cache import (
     RotatingKVCache,
 )
 
+from exo.engine.caches.batch import BatchCache
 from exo.engine.models.deepseek_v4.model import DeepseekV4Cache
 
 
@@ -52,7 +53,7 @@ class Model(nn.Module):
     def __call__(
         self,
         x: mx.array,
-        cache: KVCacheType | None,
+        cache: KVCacheType | Sequence[BatchCache] | None,
         input_embeddings: mx.array | None = None,
     ) -> mx.array:
         # Never instantiated: a loaded mlx-lm model is cast to this

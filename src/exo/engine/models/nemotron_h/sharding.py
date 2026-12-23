@@ -255,14 +255,7 @@ def fix_pipeline_shard(
                 if ssm_idx is None:
                     ssm_idx = cache_idx
                 cache_idx += 1
-        has_attn = fa_idx is not None
-        has_mamba = ssm_idx is not None
         inner_model_instance.fa_idx = fa_idx if fa_idx is not None else 0
         inner_model_instance.ssm_idx = ssm_idx if ssm_idx is not None else 0
-        if not has_attn or not has_mamba:
-            patch_hybrid_cache(
-                cast(NemotronHModel, model),
-                has_full_attn=has_attn,
-                ssm_idx=inner_model_instance.ssm_idx,
-                has_linear=has_mamba,
-            )
+        if ssm_idx is None:
+            patch_hybrid_cache(cast(NemotronHModel, model), ssm_idx=0)

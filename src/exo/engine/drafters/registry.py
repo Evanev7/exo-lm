@@ -60,8 +60,6 @@ def load_drafter(
         drafter = leading(kind.load(path, config, parts), group)
     else:
         drafter = following(*kind.reads(config), group)
-    if architecture is not None and architecture.make_rewindable is not None:
-        architecture.make_rewindable(model)
     if not drafter.layers:
         return drafter, None
     if LAYERS not in parts:

@@ -230,12 +230,12 @@ class ArraysCache(_BaseCache):
     def state(
         self, v: tuple[list[mx.array | None], mx.array | None, mx.array | None]
     ) -> None: ...
-    def filter(self, batch_indices):  # -> None:
+    def filter(self, batch_indices: array | List[int]) -> None:
         """
         In-place filter to keep just the given indices in the cache.
         """
 
-    def extend(self, other):  # -> None:
+    def extend(self, other: ArraysCache) -> None:
         """
         In-place extend this cache with the other cache.
         """
@@ -279,10 +279,12 @@ class CacheList(_BaseCache):
         In-place filter to keep just the given indices in the cache.
         """
 
-    def extend(self, other):  # -> None:
+    def extend(self, other: Self) -> None:
         """
         In-place extend this cache with the other cache.
         """
+
+def dynamic_roll(x: array, shifts: array, axis: int) -> array: ...
 
 class BatchKVCache(_BaseCache):
     step: int
@@ -303,8 +305,7 @@ class BatchKVCache(_BaseCache):
         ...
     def is_trimmable(self):  # -> Literal[True]:
         ...
-    def trim(self, n):  # -> int | float:
-        ...
+    def trim(self, n: int) -> int: ...
     def make_mask(self, N: int, return_array: bool = ..., **kwargs):  # -> array:
         ...
     def filter(self, batch_indices):  # -> None:
@@ -312,7 +313,7 @@ class BatchKVCache(_BaseCache):
         In-place filter to keep just the given indices in the cache.
         """
 
-    def extend(self, other):  # -> None:
+    def extend(self, other: Self) -> None:
         """
         In-place extend this cache with the other cache.
         """
@@ -334,6 +335,10 @@ class BatchRotatingKVCache(_BaseCache):
     rotated: bool
     _lengths: array | None
     def __init__(self, max_size: int, left_padding: List[int]) -> None: ...
+    @classmethod
+    def merge(cls, caches: Sequence[RotatingKVCache]) -> Self: ...
+    def _temporal_order(self) -> None: ...
+    def finalize(self) -> None: ...
     def _trim(self, trim_size: int, v: array, append: array | None = ...) -> array: ...
     def _update_in_place(self, keys: array, values: array) -> tuple[array, array]: ...
     def _update_concat(self, keys: array, values: array) -> tuple[array, array]: ...
@@ -354,8 +359,7 @@ class BatchRotatingKVCache(_BaseCache):
         ...
     def is_trimmable(self):  # -> bool:
         ...
-    def trim(self, n):  # -> int:
-        ...
+    def trim(self, n: int) -> int: ...
     def to_quantized(
         self, group_size: int = ..., bits: int = ...
     ) -> QuantizedKVCache: ...
@@ -368,7 +372,7 @@ class BatchRotatingKVCache(_BaseCache):
         In-place filter to keep just the given indices in the cache.
         """
 
-    def extend(self, other):  # -> None:
+    def extend(self, other: Self) -> None:
         """
         In-place extend this cache with the other cache.
         """

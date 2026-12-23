@@ -22,6 +22,7 @@ own logits on the whole prompt at once say, in chunks that start on either side 
 thresholds, and the request decodes from that prefill as it does from any other.
 """
 
+import importlib
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, cast
@@ -32,7 +33,7 @@ import numpy.typing as npt
 import pytest
 from mlx import nn
 
-from exo.engine.cache import make_kv_cache
+from exo.engine.caches.prefix import make_kv_cache
 from exo.engine.generator.batch_generate import clamp_rotating_caches
 from exo.engine.generator.decode_batch import DecodeBatch
 from exo.engine.generator.generate import scored_prefill
@@ -40,7 +41,7 @@ from exo.engine.generator.media_prefill import media_prefill
 from exo.engine.images import decode_image
 from exo.engine.media import MediaModel, MediaPrompt, RequestMedia
 from exo.engine.models.family import Architecture
-from exo.engine.models.registry import FAMILIES
+from exo.engine.models.registry import FAMILIES, architecture_for_model
 from exo.engine.types import Model
 from exo.engine.utils_mlx import load_model_checked, run_post_load
 from tests.batching import (
@@ -453,3 +454,35 @@ def test_a_request_decodes_from_a_scored_prefill_as_it_does_alone(
         generated.extend(step.token for step in batch.step(want_top_k=False))
 
     assert generated == _alone(model, prompt, SCORED_MAX_TOKENS)
+
+
+def test_rows_of_a_model_without_a_family() -> None:
+    """mlx-lm's model served as it is, whose recurrent layers write mlx-lm's own cache."""
+    lfm2 = importlib.import_module("mlx_lm.models.lfm2")
+    model = lfm2.Model(
+        lfm2.ModelArgs(
+            model_type="lfm2",
+            vocab_size=MODEL_VOCABULARY_SIZE,
+            hidden_size=32,
+            num_hidden_layers=3,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            max_position_embeddings=512,
+            norm_eps=1e-5,
+            conv_bias=False,
+            conv_L_cache=3,
+            block_dim=32,
+            block_multiple_of=8,
+            block_ffn_dim_multiplier=1.0,
+            block_auto_adjust_ff_dim=False,
+            block_ff_dim=64,
+            full_attn_idxs=[1],
+        )
+    )
+    mx.eval(model.parameters())
+    assert architecture_for_model(model) is None
+    rows = random_rows(MODEL_VOCABULARY_SIZE, ROWS_ONE_TOKEN_A_STEP)
+    ragged = assert_batch_matches_alone(
+        model, lambda: list(make_kv_cache(model)), rows, device_tolerance()
+    )
+    assert ragged > 0

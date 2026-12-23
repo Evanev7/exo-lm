@@ -20,7 +20,7 @@ import pytest
 from mlx_lm.tokenizer_utils import TokenizerWrapper
 from PIL import Image
 
-from exo.engine.cache import KVPrefixCache
+from exo.engine.caches.prefix import KVPrefixCache
 from exo.engine.context_length import RequestRefusedError
 from exo.engine.generator import batch_generate as batch_generate_module
 from exo.engine.generator import media_prefill as media_prefill_module

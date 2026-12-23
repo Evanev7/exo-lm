@@ -8,6 +8,7 @@ from typing import Any
 import mlx.core as mx
 import numpy as np
 
+from exo.engine.caches.batch import batched
 from exo.engine.media import MediaPrompt
 
 # (tokens, cache) and, by name, what a prompt with media adds to the model's call
@@ -106,9 +107,7 @@ def assert_batch_matches_alone(
         for i, row in enumerate(rows):
             if row.joins_at != step:
                 continue
-            merged = [
-                entry.merge([entry]) for entry in _prefilled(forward, make_cache, row)
-            ]
+            merged = [batched(entry) for entry in _prefilled(forward, make_cache, row)]
             if active:
                 for ours, theirs in zip(batch, merged, strict=True):
                     ours.extend(theirs)

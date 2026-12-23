@@ -10,6 +10,10 @@ reference implementation (the `modeling_nemotron_h.py` shipped with the checkpoi
    gated RMSNorm run in float32; only `out_proj`'s input is rounded back to the model's
    dtype. mlx-lm rounds to bf16 after the conv, after the SiLU and after the scan.
 
+The mixer also writes its cache by `tail` and `fold` (exo.engine.caches.recurrent), which a batch
+can cut its last pass short by; its `__call__` and `_recur` are mlx-lm's `__call__`, `_conv` and
+`_ssm` but for that.
+
 Everything else is mlx-lm's model unchanged.
 """
 
@@ -17,7 +21,7 @@ from typing import cast
 
 import mlx.core as mx
 from mlx import nn
-from mlx_lm.models.cache import ArraysCache
+from mlx_lm.models.cache import ArraysCache, KVCache
 from mlx_lm.models.nemotron_h import Model as MlxLmModel
 from mlx_lm.models.nemotron_h import (
     ModelArgs,
@@ -26,6 +30,9 @@ from mlx_lm.models.nemotron_h import (
     NemotronHMoE,
     group_expert_select,
 )
+from mlx_lm.models.ssm import ssm_update
+
+from exo.engine.caches.recurrent import RecurrentCache
 
 __all__ = [
     "Float32Conv1d",
@@ -91,26 +98,50 @@ class Float32Mamba2Mixer(NemotronHMamba2Mixer):
         mask: mx.array | None,
         cache: ArraysCache | None = None,
     ) -> mx.array:
+        # mlx-lm's block passes the mask that RecurrentCache.make_mask gave
+        assert mask is None
+        if cache is None:
+            cache = RecurrentCache(2)
+        assert isinstance(cache, RecurrentCache)
         projected = self.in_proj(hidden_states)
         gate, conv_input, dt = mx.split(
             projected,
             [self.intermediate_size, self.intermediate_size + self.conv_dim],
             axis=-1,
         )
-        conv_output = self._conv(conv_input, cache, mask)
-        hidden_states_ssm, b, c = mx.split(
-            conv_output,
+        window = cache.tail(0, conv_input, keep=self.conv_kernel_size - 1)
+        x, b, c = mx.split(
+            nn.silu(self.conv1d(window)),
             [
                 self.intermediate_size,
                 self.intermediate_size + self.n_groups * self.ssm_state_size,
             ],
             axis=-1,
         )
-        y = self._ssm(hidden_states_ssm, b, c, dt, cache, mask)
-        if cache:
-            cache.advance(y.shape[1])
-        y = self.norm(y, gate.astype(mx.float32))
+        y = self.norm(cache.fold(1, self._recur, x, b, c, dt), gate.astype(mx.float32))
         return self.out_proj(y.astype(hidden_states.dtype))
+
+    def _recur(
+        self,
+        state: mx.array | None,
+        x: mx.array,
+        b: mx.array,
+        c: mx.array,
+        dt: mx.array,
+    ) -> tuple[mx.array, mx.array]:
+        batch, length, _ = x.shape
+        y, state = ssm_update(
+            x.reshape(batch, length, self.num_heads, self.head_dim),
+            self.A_log,
+            b.reshape(batch, length, self.n_groups, self.ssm_state_size),
+            c.reshape(batch, length, self.n_groups, self.ssm_state_size),
+            self.D.astype(x.dtype),
+            dt,
+            self.dt_bias,
+            state,
+            self.time_step_limit,
+        )
+        return y.reshape(batch, length, self.intermediate_size), state
 
 
 class Model(MlxLmModel):
@@ -123,3 +154,12 @@ class Model(MlxLmModel):
             elif isinstance(layer.mixer, NemotronHMamba2Mixer):
                 # Same parameter names (in_proj, conv1d, dt_bias, A_log, D, norm, out_proj).
                 layer.mixer = Float32Mamba2Mixer(args)
+
+    def make_cache(self) -> list[ArraysCache | KVCache]:
+        # The blocks of a mixture of experts and the MLPs have none
+        kinds = {"M": lambda: RecurrentCache(2), "*": KVCache}
+        return [
+            kinds[layer.block_type]()
+            for layer in self.layers
+            if layer.block_type in kinds
+        ]

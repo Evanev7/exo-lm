@@ -44,12 +44,13 @@ from typing import Any
 import mlx.core as mx
 from mlx import nn
 from mlx_lm.models.base import BaseModelArgs
-from mlx_lm.models.cache import ArraysCache, BatchKVCache, CacheList, KVCache
+from mlx_lm.models.cache import BatchKVCache, CacheList, KVCache
 from mlx_lm.models.deepseek_v32 import group_expert_select
 from mlx_lm.models.gated_delta import gated_delta_update
 from mlx_lm.models.mla import MultiLinear
 from mlx_lm.models.switch_layers import SwitchGLU
 
+from exo.engine.caches.recurrent import RecurrentCache
 from exo.engine.models.deepseek_v4.model import hc_sinkhorn_collapse
 
 LINEAR_ATTENTION = "linear_attention"
@@ -350,7 +351,7 @@ class GatedRMSNorm(nn.Module):
 
 class KimiDeltaAttention(nn.Module):
     """Linear-attention layer (Kimi Delta Attention, transformers'
-    Glm5NextTextLinearAttention). Cache: ArraysCache [conv state, recurrent state]."""
+    Glm5NextTextLinearAttention). Cache: RecurrentCache [conv tail, recurrent state]."""
 
     def __init__(self, args: ModelArgs):
         super().__init__()
@@ -388,18 +389,11 @@ class KimiDeltaAttention(nn.Module):
     def __call__(self, x, cache=None):
         batch, length, _ = x.shape
         heads, width = self.num_heads, self.head_dim
-        mask = cache.make_mask(length) if cache is not None else None
-        lengths = cache.lengths if cache is not None else None
-        if mask is not None:
-            x = mx.where(mask[..., None], x, 0)
+        if cache is None:
+            cache = RecurrentCache(2)
 
         qkv = mx.concatenate([self.q_proj(x), self.k_proj(x), self.v_proj(x)], axis=-1)
-        channels = qkv.shape[-1]
-        n_keep = self.conv_kernel - 1
-        conv_state = cache[0] if cache is not None else None
-        if conv_state is None:
-            conv_state = mx.zeros((batch, n_keep, channels), dtype=qkv.dtype)
-        conv_input = mx.concatenate([conv_state.astype(qkv.dtype), qkv], axis=1)
+        conv_input = cache.tail(0, qkv, keep=self.conv_kernel - 1)
         weight = mx.concatenate(
             [self.q_conv.weight, self.k_conv.weight, self.v_conv.weight], axis=0
         )[..., 0].astype(mx.float32)  # [channels, kernel]
@@ -410,13 +404,6 @@ class KimiDeltaAttention(nn.Module):
                 conv + conv_input[:, j : j + length].astype(mx.float32) * weight[:, j]
             )
         conv = nn.silu(conv)
-        if lengths is not None:
-            ends = mx.clip(lengths, 0, length)
-            positions = (ends[:, None] + mx.arange(n_keep))[..., None]
-            new_conv_state = mx.take_along_axis(conv_input, positions, axis=1)
-        else:
-            new_conv_state = mx.contiguous(conv_input[:, -n_keep:, :])
-
         q, k, v = (
             t.reshape(batch, length, heads, width) for t in mx.split(conv, 3, axis=-1)
         )
@@ -427,8 +414,17 @@ class KimiDeltaAttention(nn.Module):
 
         a = self.f_b_proj(self.f_a_proj(x)).reshape(batch, length, heads, width)
         b = self.b_proj(x).astype(mx.float32)
-        state = cache[1] if cache is not None else None
-        out, state = gated_delta_update(
+        out = cache.fold(1, self._recur, q, k, v, a, b)
+
+        gate = self.g_b_proj(self.g_a_proj(x)).reshape(batch, length, heads, width)
+        out = (
+            self.o_norm(out, gate).astype(x.dtype).reshape(batch, length, heads * width)
+        )
+        return self.o_proj(out)
+
+    def _recur(self, state, q, k, v, a, b):
+        heads, width = self.num_heads, self.head_dim
+        return gated_delta_update(
             q,
             k,
             v,
@@ -437,20 +433,9 @@ class KimiDeltaAttention(nn.Module):
             self.A_log.reshape(heads, 1),
             self.dt_bias.reshape(heads, width),
             state,
-            mask,
             use_kernel=not self.training,
             lower_bound=self.lower_bound,
         )
-        if cache is not None:
-            cache[0] = new_conv_state
-            cache[1] = state
-            cache.advance(length)
-
-        gate = self.g_b_proj(self.g_a_proj(x)).reshape(batch, length, heads, width)
-        out = (
-            self.o_norm(out, gate).astype(x.dtype).reshape(batch, length, heads * width)
-        )
-        return self.o_proj(out)
 
 
 class Indexer(nn.Module):
@@ -792,7 +777,7 @@ class Model(nn.Module):
         caches = []
         for layer in self.layers:
             if layer.is_linear:
-                caches.append(ArraysCache(size=2))
+                caches.append(RecurrentCache(2))
             else:
                 caches.append(CacheList(KVCache(), KVCache()))
         return caches

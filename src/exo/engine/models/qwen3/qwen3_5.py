@@ -20,6 +20,9 @@ Local changes against mlx-lm's files
   (``[rows, 3, tokens]``) are every token's own, for a call that takes an image's tokens;
   ``position_gap`` (``[rows]``, or one number) is added to each row's cache position, for
   every call after it. With neither, the model computes what mlx-lm's does.
+- The Gated DeltaNet writes its cache by ``tail`` and ``fold`` (exo.engine.caches.recurrent),
+  which a batch can cut its last pass short by. No prompt is padded to another's length, so
+  its mask is gone.
 - Imports are absolute; the two ``Model`` classes are in one file (``MoeModel`` is
   ``qwen3_5_moe``'s).
 - Nothing else: the file is kept as mlx-lm has it, unannotated, so that a change upstream
@@ -39,11 +42,10 @@ from mlx.utils import tree_map
 from mlx_lm.models.base import (
     BaseModelArgs,
     create_attention_mask,
-    create_ssm_mask,
     gather_last_axis,
     scaled_dot_product_attention,
 )
-from mlx_lm.models.cache import ArraysCache, KVCache
+from mlx_lm.models.cache import KVCache
 from mlx_lm.models.gated_delta import gated_delta_update, normalize_qk
 from mlx_lm.models.pipeline import PipelineMixin
 from mlx_lm.models.qwen3_next import Qwen3NextMLP as MLP
@@ -52,6 +54,7 @@ from mlx_lm.models.qwen3_next import Qwen3NextSparseMoeBlock as SparseMoeBlock
 from mlx_lm.models.rope_utils import initialize_rope
 
 from exo.engine.models.qwen3.positions import rotate
+from exo.engine.caches.recurrent import RecurrentCache
 
 
 @dataclass
@@ -165,8 +168,7 @@ class GatedDeltaNet(nn.Module):
     def __call__(
         self,
         inputs: mx.array,
-        mask: Optional[mx.array] = None,
-        cache: Optional[Any] = None,
+        cache: Optional[RecurrentCache] = None,
     ) -> mx.array:
         B, S, _ = inputs.shape
 
@@ -178,25 +180,9 @@ class GatedDeltaNet(nn.Module):
         b = self.in_proj_b(inputs)
         a = self.in_proj_a(inputs)
 
-        if cache is not None and cache[0] is not None:
-            conv_state = cache[0]
-        else:
-            conv_state = mx.zeros(
-                (B, self.conv_kernel_size - 1, self.conv_dim),
-                dtype=inputs.dtype,
-            )
-
-        if mask is not None:
-            qkv = mx.where(mask[..., None], qkv, 0)
-        conv_input = mx.concatenate([conv_state, qkv], axis=1)
-        if cache is not None:
-            n_keep = self.conv_kernel_size - 1
-            if cache.lengths is not None:
-                ends = mx.clip(cache.lengths, 0, S)
-                positions = (ends[:, None] + mx.arange(n_keep))[..., None]
-                cache[0] = mx.take_along_axis(conv_input, positions, axis=1)
-            else:
-                cache[0] = mx.contiguous(conv_input[:, -n_keep:, :])
+        if cache is None:
+            cache = RecurrentCache(2)
+        conv_input = cache.tail(0, qkv, keep=self.conv_kernel_size - 1)
         conv_out = nn.silu(self.conv1d(conv_input))
 
         q, k, v = [
@@ -208,25 +194,8 @@ class GatedDeltaNet(nn.Module):
             )
         ]
 
-        state = cache[1] if cache else None
         q, k = normalize_qk(q, k, inv_scale=self.head_k_dim**-0.5, eps=1e-6)
-
-        out, state = gated_delta_update(
-            q,
-            k,
-            v,
-            a,
-            b,
-            self.A_log,
-            self.dt_bias,
-            state,
-            mask,
-            use_kernel=not self.training,
-        )
-
-        if cache is not None:
-            cache[1] = state
-            cache.advance(S)
+        out = cache.fold(1, self._recur, q, k, v, a, b)
 
         out = self.norm(out, z)
         out = self.out_proj(out.reshape(B, S, -1))
@@ -235,6 +204,19 @@ class GatedDeltaNet(nn.Module):
             out = mx.distributed.all_sum(out, group=self.sharding_group)
 
         return out
+
+    def _recur(self, state, q, k, v, a, b):
+        return gated_delta_update(
+            q,
+            k,
+            v,
+            a,
+            b,
+            self.A_log,
+            self.dt_bias,
+            state,
+            use_kernel=not self.training,
+        )
 
 
 class Attention(nn.Module):
@@ -362,7 +344,7 @@ class DecoderLayer(nn.Module):
         position_gap: Optional[Union[int, mx.array]] = None,
     ) -> mx.array:
         if self.is_linear:
-            r = self.linear_attn(self.input_layernorm(x), mask, cache)
+            r = self.linear_attn(self.input_layernorm(x), cache)
         else:
             r = self.self_attn(
                 self.input_layernorm(x),
@@ -384,19 +366,14 @@ class Qwen3_5TextModel(PipelineMixin, nn.Module):
             DecoderLayer(args=args, layer_idx=i) for i in range(args.num_hidden_layers)
         ]
         self.norm = nn.RMSNorm(args.hidden_size, eps=args.rms_norm_eps)
-        self.ssm_idx = 0
         self.fa_idx = args.full_attention_interval - 1
 
     def pipeline(self, group, split=None):
         super().pipeline(group, split=split)
-        self.ssm_idx = None
         self.fa_idx = None
         for e, l in enumerate(self.pipeline_layers):
-            if self.ssm_idx is None and l.is_linear:
-                self.ssm_idx = e
-            elif self.fa_idx is None and not l.is_linear:
+            if not l.is_linear:
                 self.fa_idx = e
-            if self.ssm_idx is not None and self.fa_idx is not None:
                 break
 
     def __call__(
@@ -419,18 +396,15 @@ class Qwen3_5TextModel(PipelineMixin, nn.Module):
             cache = [None] * len(self.pipeline_layers)
 
         fa_mask = None
-        ssm_mask = None
         if self.fa_idx is not None:
             fa_mask = create_attention_mask(hidden_states, cache[self.fa_idx])
-        if self.ssm_idx is not None:
-            ssm_mask = create_ssm_mask(hidden_states, cache[self.ssm_idx])
 
         # Receive from the previous process in the pipeline
         if pipeline_rank < pipeline_size - 1:
             hidden_states = mx.distributed.recv_like(hidden_states, (pipeline_rank + 1))
 
         for layer, c in zip(self.pipeline_layers, cache):
-            mask = ssm_mask if layer.is_linear else fa_mask
+            mask = None if layer.is_linear else fa_mask
             if positions is None and position_gap is None:
                 hidden_states = layer(hidden_states, mask=mask, cache=c)
             else:
@@ -500,7 +474,7 @@ class TextModel(nn.Module):
         return self.model.pipeline_layers
 
     def make_cache(self):
-        return [ArraysCache(size=2) if l.is_linear else KVCache() for l in self.layers]
+        return [RecurrentCache(2) if l.is_linear else KVCache() for l in self.layers]
 
     def sanitize(self, weights):
         has_unsanitized_conv1d = any(

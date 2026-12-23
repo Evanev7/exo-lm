@@ -25,7 +25,7 @@ from exo.api.types import (
     TopLogprobItem,
     Usage,
 )
-from exo.engine.cache import (
+from exo.engine.caches.prefix import (
     CacheSnapshot,
     KVPrefixCache,
     encode_prompt,
@@ -197,7 +197,6 @@ class ExoBatchGenerator:
             frozenset(eos_ids_from_tokenizer(self.tokenizer)),
             draft_tokens=self.draft_tokens if self.drafter is not None else 0,
             hidden_states=self.hidden_states,
-            group=self.group,
         )
 
     @property

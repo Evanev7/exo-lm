@@ -66,14 +66,18 @@ Local changes against the references
   ``sanitize``. The checkpoints have no MTP layers (``num_nextn_predict_layers`` 0).
 """
 
+import functools
 from dataclasses import dataclass
 from typing import Any
 
 import mlx.core as mx
 from mlx import nn
 from mlx_lm.models import kimi_k3 as mlx_k3
-from mlx_lm.models.base import create_attention_mask, create_ssm_mask
-from mlx_lm.models.cache import ArraysCache, CacheList, KVCache
+from mlx_lm.models.base import create_attention_mask
+from mlx_lm.models.cache import CacheList, KVCache
+from mlx_lm.models.gated_delta import gated_delta_update, normalize_qk
+
+from exo.engine.caches.recurrent import RecurrentCache
 
 __all__ = [
     "KimiK3DeltaAttention",
@@ -87,7 +91,6 @@ __all__ = [
 
 KimiK3ModelArgs = mlx_k3.ModelArgs
 # mlx-lm's, for the family's sharding (mlx-lm's kimi_k3 has no type stubs in exo)
-KimiK3DeltaAttention = mlx_k3.KimiK3DeltaAttention
 KimiK3SparseMoE = mlx_k3.KimiK3SparseMoE
 
 # Bounds on the indexer's float32 score blocks ([batch, queries, heads, keys] elements) and on
@@ -95,6 +98,82 @@ KimiK3SparseMoE = mlx_k3.KimiK3SparseMoE
 _INDEX_SCORE_ELEMENTS = 1 << 27
 _INDEX_KEY_BLOCK = 32768
 _SPARSE_QUERY_BLOCK = 256
+
+
+# ---------------------------------------------------------------------------------------
+# Kimi Delta Attention
+
+
+class KimiK3DeltaAttention(mlx_k3.KimiK3DeltaAttention):
+    """mlx-lm's, writing its cache by tail and fold (exo.engine.caches.recurrent). The two
+    forward paths of mlx-lm's ``__call__`` and ``_decode_core`` are here in three parts:
+    before the recurrence, the recurrence, and after it."""
+
+    def __call__(self, x, mask=None, cache=None):
+        # mlx-lm's decoder layer passes a mask: a RecurrentCache has none
+        assert mask is None
+        if cache is None:
+            cache = RecurrentCache(2)
+        window = cache.tail(0, self.qkv_proj(x), keep=self.conv_kernel - 1)
+        if x.shape[1] == 1 and not self.training and mx.metal.is_available():
+            return cache.fold(1, functools.partial(self._one_token, window), x)
+        return self._after(cache.fold(1, self._recur, *self._before(window, x)), x)
+
+    def _one_token(self, window, state, x):
+        """The whole layer after the convolution's inputs, compiled. A pass of one token is
+        never cut short, so `window` need not be one of what is folded."""
+        if state is None:
+            shape = (x.shape[0], self.num_heads, self.head_dim, self.head_dim)
+            state = mx.zeros(shape, dtype=mx.float32)
+        if self._step is None:
+            self._step = mx.compile(self._decode_core)
+        return self._step(window, state, x)
+
+    def _decode_core(self, window, state, x):
+        out, state = self._recur(state, *self._before(window, x))
+        return self._after(out, x), state
+
+    def _before(self, window, x):
+        heads = (*x.shape[:2], self.num_heads, self.head_dim)
+        q, k, v = (
+            t.reshape(heads)
+            for t in mx.split(nn.silu(self.qkv_conv.conv(window)), 3, axis=-1)
+        )
+        q, k = normalize_qk(q, k, inv_scale=self.scale, eps=1e-6)
+        a = self.f_b_proj(self.f_a_proj(x)).reshape(heads)
+        return q, k, v, a, self.b_proj(x)
+
+    def _recur(self, state, q, k, v, a, b):
+        return gated_delta_update(
+            q,
+            k,
+            v,
+            a,
+            b,
+            self.A_log.reshape(self.num_heads, 1),
+            self.dt_bias.reshape(self.num_heads, self.head_dim),
+            state=state,
+            use_kernel=not self.training,
+            lower_bound=self.lower_bound,
+        )
+
+    def _after(self, out, x):
+        gate = (
+            self.g_proj(x)
+            if self.use_full_rank_gate
+            else self.g_b_proj(self.g_a_proj(x))
+        )
+        out = self.o_norm(out.reshape(*x.shape[:2], self.num_heads, self.head_dim))
+        out = out * mx.sigmoid(gate.reshape(out.shape))
+        return self.o_proj(out.reshape(*x.shape[:2], -1))
+
+
+class KimiK3DecoderLayer(mlx_k3.KimiK3DecoderLayer):
+    def __init__(self, args, layer_idx: int):
+        super().__init__(args, layer_idx)
+        if self.is_linear:
+            # The same parameters, by the same names
+            self.self_attn = KimiK3DeltaAttention(args, layer_idx)
 
 
 # ---------------------------------------------------------------------------------------
@@ -334,7 +413,7 @@ class KimiK31Attention(mlx_k3.KimiK3MLAAttention):
         return outs[0] if len(outs) == 1 else mx.concatenate(outs, axis=2)
 
 
-class KimiK31DecoderLayer(mlx_k3.KimiK3DecoderLayer):
+class KimiK31DecoderLayer(KimiK3DecoderLayer):
     def __init__(self, args: KimiK31TextArgs, layer_idx: int):
         super().__init__(args, layer_idx)
         dsa_layers = (args.dsa_config or {}).get("dsa_layers", ())
@@ -368,7 +447,7 @@ def _first(cache):
 class TextModel(nn.Module):
     """mlx-lm's KimiK3TextModel with exo's pipeline stages (see the module docstring)."""
 
-    def __init__(self, args, layer_class=mlx_k3.KimiK3DecoderLayer):
+    def __init__(self, args, layer_class=KimiK3DecoderLayer):
         super().__init__()
         self.args = args
         self.embed_tokens = nn.Embedding(args.vocab_size, args.hidden_size)
@@ -451,9 +530,6 @@ class TextModel(nn.Module):
         if cache is None:
             cache = [None] * len(layers)
 
-        ssm_cache = next(
-            (c for layer, c in zip(layers, cache, strict=True) if layer.is_linear), None
-        )
         attn_cache = next(
             (
                 _first(c)
@@ -462,7 +538,6 @@ class TextModel(nn.Module):
             ),
             None,
         )
-        ssm_mask = create_ssm_mask(h, ssm_cache)
         attn_mask = create_attention_mask(h, attn_cache, return_array=True)
 
         blocks = (
@@ -473,7 +548,7 @@ class TextModel(nn.Module):
             h, blocks = self._receive(stage, h)
 
         for layer, layer_cache in zip(layers, cache, strict=True):
-            mask = ssm_mask if layer.is_linear else attn_mask
+            mask = None if layer.is_linear else attn_mask
             h, blocks = layer(h, mask=mask, cache=layer_cache, blocks=blocks)
 
         if stage is not None and stage.next_rank is not None:
@@ -507,7 +582,7 @@ class TextModel(nn.Module):
 class _LanguageModel(mlx_k3.LanguageModel):
     """mlx-lm's LanguageModel (sanitize, predicates, caches) around this file's TextModel."""
 
-    def __init__(self, args, layer_class=mlx_k3.KimiK3DecoderLayer):
+    def __init__(self, args, layer_class=KimiK3DecoderLayer):
         # Not mlx-lm's __init__, which builds its own text model
         nn.Module.__init__(self)
         self.args = args
@@ -517,21 +592,21 @@ class _LanguageModel(mlx_k3.LanguageModel):
         else:
             self.lm_head = nn.Linear(args.hidden_size, args.vocab_size, bias=False)
 
+    def make_cache(self):
+        return [self._layer_cache(layer) for layer in self.layers]
+
+    def _layer_cache(self, layer):
+        return RecurrentCache(2) if layer.is_linear else KVCache()
+
 
 class _KimiK31LanguageModel(_LanguageModel):
     def __init__(self, args):
         super().__init__(args, KimiK31DecoderLayer)
 
-    def make_cache(self):
-        caches = []
-        for layer in self.layers:
-            if layer.is_linear:
-                caches.append(ArraysCache(size=2))
-            elif layer.is_dsa:
-                caches.append(CacheList(KVCache(), KVCache()))
-            else:
-                caches.append(KVCache())
-        return caches
+    def _layer_cache(self, layer):
+        if layer.is_dsa:
+            return CacheList(KVCache(), KVCache())
+        return super()._layer_cache(layer)
 
 
 class KimiK3Model(mlx_k3.Model):

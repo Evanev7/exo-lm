@@ -2,22 +2,23 @@
 
 A request joins once its prompt is in its cache but for its last tokens (exo.engine.generator.
 batch_generate does that, one request at a time), and leaves when it ends. The caches do the
-hard part: mlx-lm's cache classes merge a sequence's cache into a batch's, and filter rows out.
+hard part (exo.engine.caches.batch): they take a sequence's cache in as a row, let rows go, and
+keep of a pass what each row says.
 
 A sequence with a drafter (exo.engine.drafters), while it is alone in the batch, takes several
 tokens a step: the model is run on its next token and the drafter's guesses at those after
 it, and each guess stands for as long as it is the token the sequence's own sampler picks.
-The cache then goes back to the last guess that stood.
+The caches then keep those that stood.
 """
 
-import copy
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal, cast
 
 import mlx.core as mx
 
+from exo.engine.caches.batch import BatchCache, batched
 from exo.engine.drafters.drafter import DraftSession
 from exo.engine.models.taps import LayerOutputs
 from exo.engine.types import KVCacheType, Model
@@ -75,7 +76,7 @@ class Step:
     finish_reason: Literal["stop", "length"] | None
 
 
-def _lazy_cache_metadata(cache: list[object]) -> list[mx.array]:
+def _lazy_cache_metadata(cache: Sequence[object]) -> list[mx.array]:
     """The arrays a cache moves on lazily at every step (left padding, lengths, offsets, an
     indexer's keys). Decode doesn't read them all, and one that is never evaluated chains every
     update onto the last, each holding a Metal buffer: MiniMax M3 reached Metal's resource
@@ -99,39 +100,6 @@ def _lazy_cache_metadata(cache: list[object]) -> list[mx.array]:
             if isinstance(value, mx.array):
                 arrays.append(value)
     return arrays
-
-
-def _entries(cache: list[Any]) -> list[Any]:
-    """The cache's entries, those of its lists of caches among them"""
-    entries: list[Any] = []
-    for entry in cache:
-        inner = cast(list[Any] | None, getattr(entry, "caches", None))
-        entries += [entry] if inner is None else _entries(list(inner))
-    return entries
-
-
-def _can_go_back(entries: list[Any], trimmable: list[bool]) -> list[Any] | None:
-    """Whether every cache can go back past some of the tokens of the pass it just took:
-    one that kept what its pass was (`last_pass`), the others by trimming, if they could
-    trim before the pass and still can. For each cache, what it kept of its pass (None for
-    one that trims); None if some cache can do neither."""
-    passes = [cast(Any, getattr(entry, "last_pass", None)) for entry in entries]
-    if all(
-        last_pass is not None or (could and entry.is_trimmable())
-        for entry, last_pass, could in zip(entries, passes, trimmable, strict=True)
-    ):
-        return passes
-    return None
-
-
-def _go_back(entries: list[Any], passes: list[Any], kept: int, refused: int) -> None:
-    """Take the caches back past the last `refused` tokens of the pass they just took, of
-    which the first `kept` stand."""
-    for entry, last_pass in zip(entries, passes, strict=True):
-        if last_pass is not None:
-            last_pass.keep_first(entry, kept)
-        else:
-            entry.trim(refused)
 
 
 def _top_k(
@@ -165,13 +133,10 @@ class DecodeBatch:
     draft_tokens: int = 0
     # The hidden states the sequences' drafters read of the model's forward passes, if any
     hidden_states: LayerOutputs | None = None
-    # The ranks the model is split across, if it is: each has this batch, and they take
-    # every step together
-    group: mx.distributed.Group | None = None
 
     _rows: list[_Row] = field(default_factory=list, init=False)
-    # The rows' caches, batched: mlx-lm's batch cache classes, which have no common type
-    _cache: list[Any] = field(default_factory=list[Any], init=False)
+    # The rows' caches, one for each of the model's
+    _cache: list[BatchCache] = field(default_factory=list[BatchCache], init=False)
     # The step being computed: the token each row is fed next, and the log-probs it was
     # sampled from ([rows, vocabulary]; rows that joined since have none yet)
     _tokens: mx.array | None = field(default=None, init=False)
@@ -219,13 +184,7 @@ class DecodeBatch:
             drafter=drafter,
             position_gap=position_gap,
         )
-        merged: list[Any] = []
-        for entry in cast(list[Any], cache):
-            if not hasattr(entry, "merge"):
-                raise ValueError(
-                    f"{type(entry)} does not support batching with history"
-                )
-            merged.append(entry.merge([entry]))
+        merged = [batched(entry) for entry in cache]
         first = mx.array(last_tokens[:1])
         if self._tokens is None:
             self._cache, self._tokens = merged, first
@@ -335,18 +294,6 @@ class DecodeBatch:
             finish_reason = "stop"
         return Step(row.uid, token, logprobs, top_k, finish_reason)
 
-    def _every_rank(self, here: bool) -> bool:
-        """Whether it holds on every rank the model is split across, for what the ranks
-        must do alike: each rank holds other layers' caches, and one that cannot go back
-        makes a second pass, which every rank must then make with it."""
-        if self.group is None:
-            return here
-        everywhere = mx.distributed.all_gather(
-            mx.array([int(here)], dtype=mx.int32), group=self.group
-        )
-        mx.eval(everywhere)
-        return bool(everywhere.min().item())
-
     def _hidden(self) -> mx.array | None:
         """What the layers the drafters read left in the forward pass just made, [rows,
         tokens, layers, hidden]"""
@@ -373,7 +320,7 @@ class DecodeBatch:
         samples is the draft that was fed next, that draft is the row's token (it is the
         token the sampler picked, from the distribution the model gives without a drafter),
         and the first sample that differs is the row's next token in the draft's place.
-        The cache then holds drafts the row refused, and goes back to before them.
+        The cache then holds drafts the row refused, and is left with those that stood.
         """
         assert self._tokens is not None and self._logprobs is not None
         assert row.drafter is not None
@@ -392,10 +339,6 @@ class DecodeBatch:
             next_token, min(self.draft_tokens, row.max_tokens - row.generated)
         )
         fed = [next_token, *drafts]
-        # Before the pass: the caches that cannot go back a few tokens go back to this
-        before = copy.deepcopy(self._cache)
-        entries = _entries(self._cache)
-        trimmable = [entry.is_trimmable() for entry in entries]
         logits = self._run(mx.array([fed], dtype=inputs.dtype), self._cache, [row])[0]
         hidden = self._hidden()
         sampled, logprobs = self._sample_after_each(row, logits, drafts)
@@ -421,16 +364,8 @@ class DecodeBatch:
                 self._keep([])
                 return steps
 
-        refused = len(drafts) - accepted
-        if refused:
-            passes = _can_go_back(entries, trimmable)
-            if self._every_rank(passes is not None) and passes is not None:
-                _go_back(entries, passes, accepted + 1, refused)
-            else:
-                # Back to before the pass, and through the tokens that stood again
-                self._cache = before
-                again = mx.array([fed[: accepted + 1]], dtype=inputs.dtype)
-                mx.eval(self._run(again, self._cache, [row]))
+        for entry in self._cache:
+            entry.keep([accepted + 1])
         mx.eval(*_lazy_cache_metadata(self._cache))
 
         self._tokens = sampled[accepted : accepted + 1]
@@ -487,7 +422,9 @@ class DecodeBatch:
         rows = mx.array(keep)
         self._tokens, self._logprobs = self._tokens[rows], self._logprobs[rows]
 
-    def _run(self, tokens: mx.array, cache: list[Any], rows: list[_Row]) -> mx.array:
+    def _run(
+        self, tokens: mx.array, cache: list[BatchCache], rows: list[_Row]
+    ) -> mx.array:
         """The model's logits on the rows' next tokens, `[rows, tokens]`, at the positions
         they have."""
         # Only when a row has one: a batch of rows without is the call it always was
@@ -500,7 +437,7 @@ class DecodeBatch:
         return logits
 
     def _forward(
-        self, inputs: mx.array, cache: list[Any], rows: list[_Row]
+        self, inputs: mx.array, cache: list[BatchCache], rows: list[_Row]
     ) -> tuple[mx.array, mx.array]:
         """Run the rows' tokens through the model and sample each row's next: the sampled
         tokens and the log-probs they were sampled from, neither evaluated yet."""
