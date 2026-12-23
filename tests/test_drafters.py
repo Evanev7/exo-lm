@@ -8,15 +8,16 @@ alone. tests/test_drafting.py checks the drafts that stand.
 
 from dataclasses import replace
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 import mlx.core as mx
 import pytest
 from mlx import nn
+from mlx.utils import tree_flatten
 
 from exo.engine.cache import KVPrefixCache, make_kv_cache
 from exo.engine.drafters.architecture import DrafterArchitecture
-from exo.engine.drafters.dflash import DFLASH, DFLASH2
+from exo.engine.drafters.dflash import DFLASH, DFLASH2, DSPARK, DFlashArgs
 from exo.engine.drafters.drafter import Drafter, DraftSession
 from exo.engine.drafters.registry import (
     DRAFTER_ARCHITECTURES,
@@ -46,7 +47,9 @@ from exo.engine.utils_mlx import (
 )
 from exo.types.common import ModelId
 from exo.types.text_generation import TextGenerationTaskParams
+from tests.asking import chat_request, completion_request, ok
 from tests.batching import device_tolerance, random_rows
+from tests.server import ExoServer
 from tests.test_batching import _alone, _architectures, _greedy
 from tests.tiny import (
     MODEL_VOCABULARY_SIZE,
@@ -207,7 +210,7 @@ def _hidden(model: Model, hidden_states: LayerOutputs, tokens: list[int]) -> mx.
     return hidden
 
 
-@pytest.mark.parametrize("kind", [DFLASH, DFLASH2], ids=lambda a: a.name)
+@pytest.mark.parametrize("kind", [DFLASH, DFLASH2, DSPARK], ids=lambda a: a.name)
 def test_a_session_drafts_the_same_however_it_was_shown_the_tokens(
     kind: DrafterArchitecture, tmp_path: Path
 ) -> None:
@@ -227,10 +230,13 @@ def test_a_session_drafts_the_same_however_it_was_shown_the_tokens(
     assert piecewise.draft(7, 4) == at_once.draft(7, 4)
 
 
-def test_a_session_with_a_window_needs_only_the_tokens_in_it(tmp_path: Path) -> None:
+@pytest.mark.parametrize("kind", [DFLASH2, DSPARK], ids=lambda a: a.name)
+def test_a_session_with_a_window_needs_only_the_tokens_in_it(
+    kind: DrafterArchitecture, tmp_path: Path
+) -> None:
     """A drafter whose layers all slide drafts from the last tokens alone: a session that
     was not shown the tokens before them drafts the same, and one shown fewer does not."""
-    model, drafter, hidden_states = _loaded(DFLASH2, "qwen3", tmp_path)
+    model, drafter, hidden_states = _loaded(kind, "qwen3", tmp_path)
     seen = drafter.history
     assert seen is not None
     tokens = random_rows(MODEL_VOCABULARY_SIZE, [(40, 0, 0)])[0].tokens
@@ -242,8 +248,10 @@ def test_a_session_with_a_window_needs_only_the_tokens_in_it(tmp_path: Path) -> 
     recent.observe(tokens[-seen:], hidden[-seen:])
     drafts = whole.draft(7, 4)
     assert drafts == recent.draft(7, 4)
-    fewer = drafter.session(40 - seen + 1)
-    fewer.observe(tokens[-seen + 1 :], hidden[-seen + 1 :])
+    # Half of them: one token fewer moves the first position's logits alone, and a tiny
+    # drafter's likeliest token can survive that
+    fewer = drafter.session(40 - seen // 2)
+    fewer.observe(tokens[-(seen // 2) :], hidden[-(seen // 2) :])
     assert drafts != fewer.draft(7, 4)
 
 
@@ -381,3 +389,160 @@ def test_exos_generator_shows_a_drafter_the_sequence_it_generates(
     # none, so their prefills start over
     assert checks.sessions[0].start == 0
     assert checks.sessions[1].start == (50 if model_type == "qwen3" else 0)
+
+
+# The config.json of Inferact/Kimi-K3.1-Pro-DSpark (Hugging Face, read 2026-12-23), less
+# what exo does not read
+KIMI_K31_PRO_DSPARK = {
+    "architectures": ["DSparkDraftModel"],
+    "aux_hidden_state_layer_ids": [76, 80, 84, 88, 92],
+    "block_size": 7,
+    "confidence_head_with_markov": True,
+    "draft_vocab_size": 163840,
+    "enable_confidence_head": True,
+    "full_attention_causal": True,
+    "markov_head_type": "vanilla",
+    "markov_rank": 512,
+    "mask_token_id": 163839,
+    "sample_from_anchor": True,
+    "sliding_window_non_causal": False,
+    "speculators_model_type": "dspark",
+    "target_hidden_size": None,
+    "transformer_layer_config": {
+        "head_dim": 64,
+        "hidden_size": 7168,
+        "intermediate_size": 14336,
+        "layer_types": [
+            "sliding_attention",
+            "sliding_attention",
+            "sliding_attention",
+            "sliding_attention",
+            "sliding_attention",
+        ],
+        "max_position_embeddings": 1048576,
+        "num_attention_heads": 96,
+        "num_hidden_layers": 5,
+        "num_key_value_heads": 16,
+        "rms_norm_eps": 1e-05,
+        "rope_parameters": {"rope_theta": 10000.0, "rope_type": "default"},
+        "sliding_window": 2048,
+        "vocab_size": 163840,
+    },
+}
+
+# ... and its weights' shapes, by name; `N` is each of its 5 layers
+KIMI_K31_PRO_DSPARK_WEIGHTS = {
+    "confidence_head.proj.bias": (1,),
+    "confidence_head.proj.weight": (1, 7680),
+    "fc.weight": (7168, 35840),
+    "hidden_norm.weight": (7168,),
+    "layers.N.input_layernorm.weight": (7168,),
+    "layers.N.mlp.down_proj.weight": (7168, 14336),
+    "layers.N.mlp.gate_proj.weight": (14336, 7168),
+    "layers.N.mlp.up_proj.weight": (14336, 7168),
+    "layers.N.post_attention_layernorm.weight": (7168,),
+    "layers.N.self_attn.k_norm.weight": (64,),
+    "layers.N.self_attn.k_proj.weight": (1024, 7168),
+    "layers.N.self_attn.o_proj.weight": (7168, 6144),
+    "layers.N.self_attn.q_norm.weight": (64,),
+    "layers.N.self_attn.q_proj.weight": (6144, 7168),
+    "layers.N.self_attn.v_proj.weight": (1024, 7168),
+    "markov_head.markov_w1.weight": (163840, 512),
+    "markov_head.markov_w2.weight": (163840, 512),
+    "norm.weight": (7168,),
+}
+
+
+def test_kimi_k31_pros_dspark_is_read_as_it_was_published() -> None:
+    """The published drafter's config is a DSpark's, read as the speculators library means
+    it (its layer ids count the model's layers from one), and the model exo builds from it
+    has the checkpoint's weights, every one and no others, so its strict load will pass."""
+    assert [
+        a.name for a in DRAFTER_ARCHITECTURES if a.applies_to(KIMI_K31_PRO_DSPARK)
+    ] == ["dspark"]
+    args = DFlashArgs.from_config(KIMI_K31_PRO_DSPARK)
+    assert args.target_layer_ids == (75, 79, 83, 87, 91)
+    assert args.draft_tokens == 7 and args.drafts_from_first
+    assert args.windows == (2048,) * 5 and args.causal == (True,) * 5
+    assert (args.markov_rank, args.confidence_width) == (512, 7168 + 512)
+
+    built = dict(tree_flatten(DSPARK.build(KIMI_K31_PRO_DSPARK).parameters()))
+    expected = {
+        name.replace(".N.", f".{layer}."): shape
+        for name, shape in KIMI_K31_PRO_DSPARK_WEIGHTS.items()
+        for layer in (range(5) if ".N." in name else [0])
+    }
+    assert {name: tuple(weight.shape) for name, weight in built.items()} == expected
+
+
+@pytest.mark.parametrize(
+    ("model_type", "kind"),
+    [
+        # The generic pipeline split, caches that trim
+        ("qwen3", DFLASH2),
+        # ... and caches that go back by what they kept of their pass, where the rank has
+        # such layers, with the ranks agreeing on how
+        ("qwen3_5", DFLASH2),
+        # Kimi's own pipeline split, whose ranks keep the whole model's list of layers,
+        # and caches that go back by a second pass, which every rank makes
+        ("kimi_k31", DSPARK),
+    ],
+    ids=lambda value: value if isinstance(value, str) else value.name,
+)
+def test_two_ranks_by_pipeline_with_a_drafter_give_the_answer_one_does_without(
+    model_type: str, kind: DrafterArchitecture, tmp_path: Path
+) -> None:
+    """The model's layers split across two processes on this machine, with a drafter: rank
+    0 drafts and tells the other rank, each rank reads its own layers' hidden states and
+    they are brought together, and the answer is what one rank gives with no drafter. The
+    tiny drafter's weights are random, so nearly every draft is refused: the ranks go
+    back together at every step."""
+    architecture = _architecture(model_type)
+    model = _load_model(architecture, tmp_path / "model")
+    write_tiny_drafter(kind, *_shape(model, architecture), tmp_path / "drafter")
+    del model
+    directory = str(tmp_path / "model")
+    prompt = random_rows(MODEL_VOCABULARY_SIZE, [(50, 0, 0)])[0].tokens
+
+    def ask(server: ExoServer) -> tuple[dict[str, Any], dict[str, Any]]:
+        return (
+            ok(
+                server.client.post(
+                    "/v1/chat/completions",
+                    json=chat_request(server.model, max_tokens=24),
+                )
+            ),
+            ok(
+                server.client.post(
+                    "/v1/completions",
+                    json=completion_request(
+                        server.model,
+                        prompt,
+                        max_tokens=40,
+                        prompt_logprobs=None,
+                        return_tokens_as_token_ids=True,
+                    ),
+                )
+            ),
+        )
+
+    with ExoServer(directory) as alone:
+        chat_alone, completion_alone = ask(alone)
+    with ExoServer(
+        directory,
+        "--drafter",
+        str(tmp_path / "drafter"),
+        ranks=2,
+        sharding="pipeline",
+    ) as group:
+        chat, completion = ask(group)
+        log = group.log()
+
+    assert chat["choices"][0]["message"] == chat_alone["choices"][0]["message"]
+    assert chat["usage"] == chat_alone["usage"]
+    assert completion["choices"][0]["text"] == completion_alone["choices"][0]["text"]
+    assert (
+        completion["choices"][0]["logprobs"]["tokens"]
+        == (completion_alone["choices"][0]["logprobs"]["tokens"])
+    )
+    assert "Drafting: the model kept" in log

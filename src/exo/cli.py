@@ -356,8 +356,10 @@ def build_spec(args: Args, world_size: int) -> tuple[ModelSpec, dict[str, object
 
     drafter_path: Path | None = None
     if args.drafter is not None:
-        if world_size > 1:
-            raise UsageError("--drafter is for a model on one rank")
+        if world_size > 1 and args.sharding != "pipeline":
+            raise UsageError(
+                "--drafter is for a model on one rank, or split by pipeline (--sharding pipeline)"
+            )
         _, drafter_path = resolve_model(args.drafter)
     if args.draft_tokens is not None:
         if args.drafter is None:

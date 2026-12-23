@@ -99,25 +99,28 @@ def _entries(cache: list[Any]) -> list[Any]:
     return entries
 
 
-def _go_back(
-    entries: list[Any], trimmable: list[bool], kept: int, refused: int
-) -> bool:
-    """Take the caches back past the last `refused` tokens of the pass they just took,
-    of which the first `kept` stand, if every one of them can go: one that kept what its
-    pass was (`last_pass`) to where its first tokens left it, the others by trimming, if
-    they could trim before the pass and still can. Otherwise none is touched."""
+def _can_go_back(entries: list[Any], trimmable: list[bool]) -> list[Any] | None:
+    """Whether every cache can go back past some of the tokens of the pass it just took:
+    one that kept what its pass was (`last_pass`), the others by trimming, if they could
+    trim before the pass and still can. For each cache, what it kept of its pass (None for
+    one that trims); None if some cache can do neither."""
     passes = [cast(Any, getattr(entry, "last_pass", None)) for entry in entries]
-    if not all(
+    if all(
         last_pass is not None or (could and entry.is_trimmable())
         for entry, last_pass, could in zip(entries, passes, trimmable, strict=True)
     ):
-        return False
+        return passes
+    return None
+
+
+def _go_back(entries: list[Any], passes: list[Any], kept: int, refused: int) -> None:
+    """Take the caches back past the last `refused` tokens of the pass they just took, of
+    which the first `kept` stand."""
     for entry, last_pass in zip(entries, passes, strict=True):
         if last_pass is not None:
             last_pass.keep_first(entry, kept)
         else:
             entry.trim(refused)
-    return True
 
 
 def _top_k(
@@ -151,6 +154,9 @@ class DecodeBatch:
     draft_tokens: int = 0
     # The hidden states the sequences' drafters read of the model's forward passes, if any
     hidden_states: LayerOutputs | None = None
+    # The ranks the model is split across, if it is: each has this batch, and they take
+    # every step together
+    group: mx.distributed.Group | None = None
 
     _rows: list[_Row] = field(default_factory=list, init=False)
     # The rows' caches, batched: mlx-lm's batch cache classes, which have no common type
@@ -247,7 +253,10 @@ class DecodeBatch:
         if self._drafts_this_step():
             return self._draft_step(rows[0], want_top_k)
         sampled, self._logprobs = self._forward(inputs, self._cache, rows)
-        hidden = self._hidden()
+        # Only for a drafter to read: with other ranks, bringing it together costs
+        hidden = (
+            self._hidden() if any(row.drafter is not None for row in rows) else None
+        )
         # A row still in its prompt is fed the prompt's next token, whatever was sampled
         prompted = [i for i, row in enumerate(rows) if row.prompt]
         if prompted:
@@ -261,6 +270,8 @@ class DecodeBatch:
             indices, values, selected = _top_k(self._logprobs, sampled)
             self._top_k = ([row.uid for row in rows], indices, values, selected)
             lazy += [indices, values, selected]
+        if hidden is not None:
+            lazy.append(hidden)
         mx.async_eval(sampled, self._logprobs, *lazy)
         mx.eval(inputs, *([] if logprobs is None else [logprobs]))
 
@@ -308,6 +319,18 @@ class DecodeBatch:
         if token in self.stop_tokens:
             finish_reason = "stop"
         return Step(row.uid, token, logprobs, top_k, finish_reason)
+
+    def _every_rank(self, here: bool) -> bool:
+        """Whether it holds on every rank the model is split across, for what the ranks
+        must do alike: each rank holds other layers' caches, and one that cannot go back
+        makes a second pass, which every rank must then make with it."""
+        if self.group is None:
+            return here
+        everywhere = mx.distributed.all_gather(
+            mx.array([int(here)], dtype=mx.int32), group=self.group
+        )
+        mx.eval(everywhere)
+        return bool(everywhere.min().item())
 
     def _hidden(self) -> mx.array | None:
         """What the layers the drafters read left in the forward pass just made, [rows,
@@ -362,7 +385,9 @@ class DecodeBatch:
         hidden = self._hidden()
         sampled, logprobs = self._sample_after_each(row, logits, drafts)
         ranked = _top_k(logprobs, sampled) if want_top_k else None
-        mx.eval(sampled, logprobs, *(ranked or ()))
+        mx.eval(
+            sampled, logprobs, *(ranked or ()), *([] if hidden is None else [hidden])
+        )
         picks = cast(list[int], sampled.tolist())
         accepted = 0
         while accepted < len(drafts) and picks[accepted] == drafts[accepted]:
@@ -382,11 +407,15 @@ class DecodeBatch:
                 return steps
 
         refused = len(drafts) - accepted
-        if refused and not _go_back(entries, trimmable, accepted + 1, refused):
-            # Back to before the pass, and through the tokens that stood again
-            self._cache = before
-            again = mx.array([fed[: accepted + 1]], dtype=inputs.dtype)
-            mx.eval(self.model(again, cache=self._cache))
+        if refused:
+            passes = _can_go_back(entries, trimmable)
+            if self._every_rank(passes is not None) and passes is not None:
+                _go_back(entries, passes, accepted + 1, refused)
+            else:
+                # Back to before the pass, and through the tokens that stood again
+                self._cache = before
+                again = mx.array([fed[: accepted + 1]], dtype=inputs.dtype)
+                mx.eval(self.model(again, cache=self._cache))
         mx.eval(*_lazy_cache_metadata(self._cache))
 
         self._tokens = sampled[accepted : accepted + 1]

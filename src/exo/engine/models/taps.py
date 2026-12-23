@@ -19,7 +19,9 @@ The names so far:
   `as_linear` for a checkpoint that ties them.
 - LAYERS: the model's layers, the list it runs one after the other, each a module that
   returns the one hidden state it leaves for each token (first, if it returns more). A model
-  whose layers pass anything else between them doesn't offer it.
+  whose layers pass anything else between them doesn't offer it. On a rank of a pipeline
+  it is the rank's own layers: its run of them alone, or the whole model's list with None
+  where another rank has the layer.
 """
 
 from collections.abc import Callable, Mapping, Sequence
@@ -80,44 +82,100 @@ LANGUAGE_MODEL_TAPS: Taps = {
 
 
 class _TappedLayer(CustomMlxLayer):
-    def __init__(self, layer: nn.Module, outputs: "LayerOutputs", index: int):
+    def __init__(
+        self, layer: nn.Module, outputs: "LayerOutputs", slot: int | None, last: bool
+    ):
         super().__init__(layer)
         dict.__setitem__(self, "_outputs", outputs)
-        dict.__setitem__(self, "_index", index)
+        dict.__setitem__(self, "_slot", slot)
+        dict.__setitem__(self, "_last", last)
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
         output = cast(Any, self.original_layer)(*args, **kwargs)
         hidden = output[0] if isinstance(output, tuple) else output
-        cast(LayerOutputs, self["_outputs"]).left(cast(int, self["_index"]), hidden)
+        cast(LayerOutputs, self["_outputs"]).left(
+            cast(int | None, self["_slot"]), hidden, cast(bool, self["_last"])
+        )
         return output
+
+
+def _tap(layers: list[nn.Module], index: int, tapped: _TappedLayer) -> None:
+    """Put the tap around the layer itself: inside whatever already stands in for it in the
+    list (a pipeline stage's first or last layer, which receives and sends around it)."""
+    holder: CustomMlxLayer | None = None
+    layer = layers[index]
+    while isinstance(layer, CustomMlxLayer):
+        holder, layer = layer, layer.original_layer
+    assert layer is tapped.original_layer
+    if holder is None:
+        layers[index] = tapped
+    else:
+        dict.__setitem__(holder, "_original_layer", tapped)
+
+
+def _innermost(layer: nn.Module) -> nn.Module:
+    while isinstance(layer, CustomMlxLayer):
+        layer = layer.original_layer
+    return layer
 
 
 class LayerOutputs:
     """The hidden states some of a model's layers leave at each forward pass: of the layers
-    `layer_ids` of `layers` (a model's LAYERS), in that order."""
+    `layer_ids` (indices into the whole model's layers), in that order.
 
-    def __init__(self, layers: list[nn.Module], layer_ids: Sequence[int]):
-        if not layer_ids or not all(0 <= index < len(layers) for index in layer_ids):
+    `layers` is the model's LAYERS. On one rank of a pipeline it holds that rank's layers
+    alone (the run from `first_layer`, or the whole model's list with None elsewhere), and
+    the rank sees what its own layers leave; what the other ranks' leave reaches it over
+    `group`, in a collective every rank makes at the same points: where `last` is evaluated
+    and in `recorded`."""
+
+    def __init__(
+        self,
+        layers: list[nn.Module],
+        layer_ids: Sequence[int],
+        *,
+        layer_count: int | None = None,
+        first_layer: int = 0,
+        group: mx.distributed.Group | None = None,
+    ):
+        layer_count = len(layers) if layer_count is None else layer_count
+        if not layer_ids or not all(0 <= index < layer_count for index in layer_ids):
             raise TapRefusedError(
                 f"The drafter reads layers {list(layer_ids)} of a model of "
-                f"{len(layers)} layers: it was made for another model"
+                f"{layer_count} layers: it was made for another model"
             )
+        # Where the whole model's layer `index` is in this rank's list, if it is there
+        offset = 0 if len(layers) == layer_count else first_layer
+        here = {
+            index - offset
+            for index in range(layer_count)
+            if 0 <= index - offset < len(layers) and layers[index - offset] is not None
+        }
+        assert here, "a rank with no layers"
+        self._group = group
         self._outputs: list[mx.array | None] = [None] * len(layer_ids)
-        # The layer that runs last ends a pass
-        self._ends_pass = max(range(len(layer_ids)), key=lambda at: layer_ids[at])
+        self._local = [index - offset in here for index in layer_ids]
+        # What the rank's last layer left: a pass is over, and this is its shape
+        self._last: mx.array | None = None
         # The passes since `record`, if it was called; the tokens asked to be kept, and
         # those let go
         self._recorded: list[mx.array] | None = None
         self._keep: int | None = None
         self._skipped = 0
-        for at, index in enumerate(layer_ids):
-            layers[index] = _TappedLayer(layers[index], self, at)
+        slots = {index - offset: slot for slot, index in enumerate(layer_ids)}
+        for at in sorted(here & (set(slots) | {max(here)})):
+            layer = _innermost(layers[at])
+            _tap(layers, at, _TappedLayer(layer, self, slots.get(at), at == max(here)))
 
-    def left(self, at: int, hidden: mx.array) -> None:
-        self._outputs[at] = hidden
-        if at != self._ends_pass or self._recorded is None:
+    def left(self, slot: int | None, hidden: mx.array, last: bool) -> None:
+        if slot is not None:
+            self._outputs[slot] = hidden
+        if not last:
             return
-        self._recorded.append(self.last())
+        self._last = hidden
+        if self._recorded is None:
+            return
+        self._recorded.append(self._here())
         if self._keep is not None:
             # Whole passes only: nothing here is evaluated yet
             held = sum(hidden.shape[1] for hidden in self._recorded)
@@ -125,11 +183,24 @@ class LayerOutputs:
                 held -= self._recorded[0].shape[1]
                 self._skipped += self._recorded.pop(0).shape[1]
 
-    def last(self) -> mx.array:
-        """Of the last forward pass, [rows, tokens, layers, hidden]; not evaluated."""
-        outputs = [output for output in self._outputs if output is not None]
-        assert len(outputs) == len(self._outputs), "no forward pass yet"
+    def _here(self) -> mx.array:
+        """The last pass's, with zeros for the layers another rank has"""
+        assert self._last is not None, "no forward pass yet"
+        outputs = [
+            cast(mx.array, output) if local else mx.zeros_like(self._last)
+            for output, local in zip(self._outputs, self._local, strict=True)
+        ]
         return mx.stack(outputs, axis=2)
+
+    def _everywhere(self, here: mx.array) -> mx.array:
+        if self._group is None:
+            return here
+        return mx.distributed.all_sum(here, group=self._group)
+
+    def last(self) -> mx.array:
+        """Of the last forward pass, [rows, tokens, layers, hidden]; not evaluated. With
+        other ranks, every rank evaluates it, at the same point of its work."""
+        return self._everywhere(self._here())
 
     def record(self, keep: int | None) -> None:
         """Keep every pass's from now on, for `recorded`: of the last `keep` tokens at
@@ -139,9 +210,13 @@ class LayerOutputs:
     def recorded(self) -> tuple[mx.array | None, int]:
         """Of the passes since `record`, as of one pass over all their tokens ([rows,
         tokens, layers, hidden]; None if there was no pass), and how many of the first
-        tokens were left out. Ends the recording."""
+        tokens were left out. Ends the recording. With other ranks, every rank calls it
+        at the same point of its work: the ranks' layers are brought together here."""
         recorded, self._recorded = self._recorded, None
         assert recorded is not None, "record() was not called"
         if not recorded:
             return None, self._skipped
-        return mx.concatenate(recorded, axis=1), self._skipped
+        everywhere = self._everywhere(mx.concatenate(recorded, axis=1))
+        if self._group is not None:
+            mx.eval(everywhere)
+        return everywhere, self._skipped

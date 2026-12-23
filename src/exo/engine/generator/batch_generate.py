@@ -189,13 +189,12 @@ class ExoBatchGenerator:
     )
 
     def __post_init__(self) -> None:
-        if self.drafter is not None and self.group is not None:
-            raise ValueError("A drafter is for a model on one rank")
         self._batch = DecodeBatch(
             self.model,
             frozenset(eos_ids_from_tokenizer(self.tokenizer)),
             draft_tokens=self.draft_tokens if self.drafter is not None else 0,
             hidden_states=self.hidden_states,
+            group=self.group,
         )
 
     @property

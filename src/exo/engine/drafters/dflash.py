@@ -1,5 +1,5 @@
-"""DFlash and DFlash 2 drafters: a few transformer layers that draft a block of tokens in one
-pass, from the hidden states of some of the model's layers.
+"""DFlash, DFlash 2 and DSpark drafters: a few transformer layers that draft a block of tokens
+in one pass, from the hidden states of some of the model's layers.
 
 Provenance:
 - The model follows z-lab/dflash, dflash/model_mlx.py
@@ -16,7 +16,12 @@ unless the checkpoint says so), and the model's own head reads the masks' output
 logits of the tokens after the next one. DFlash takes each position's likeliest token.
 DFlash 2 adds a two-tap convolution along the block around each layer's attention and MLP,
 and a selector that takes each position's token among its likeliest few by how well it
-follows the token chosen before it.
+follows the token chosen before it. DSpark is DFlash with a Markov head, which biases each
+position's logits by the token chosen before it, a first position that drafts too, and a
+confidence head; its heads follow vLLM's speculators library,
+src/speculators/models/dspark (https://github.com/vllm-project/speculators at af27a74,
+Apache-2.0) and DeepSeek's DeepSpec, deepspec/eval/dspark/draft_ops.py
+(https://github.com/deepseek-ai/DeepSpec at 005e03b, MIT). Read 2026-12-23.
 
 Local changes against z-lab's file:
 - The context a layer keeps is its own class here, in the order of the tokens. z-lab's keeps
@@ -80,13 +85,27 @@ class DFlashArgs:
     conv_group_size: int
     selector_rank: int
     selector_top_k: int
+    # DSpark (False and 0 for the others): whether the block's first position drafts too
+    # (the token after the block's first, where the others draft from the masks alone);
+    # the rank of the Markov head, which biases each draft by the token before it; and
+    # the width of what the confidence head reads (0 for none)
+    drafts_from_first: bool = False
+    markov_rank: int = 0
+    confidence_width: int = 0
 
     @property
     def is_dflash2(self) -> bool:
         return self.selector_rank > 0
 
+    @property
+    def draft_tokens(self) -> int:
+        """The most tokens one pass drafts"""
+        return self.block_size if self.drafts_from_first else self.block_size - 1
+
     @classmethod
     def from_config(cls, config: Mapping[str, Any]) -> "DFlashArgs":
+        if "transformer_layer_config" in config:
+            return cls._from_speculators_config(config)
         dflash: Mapping[str, Any] = config.get("dflash_config") or {}
         layers = int(config["num_hidden_layers"])
         rope: Mapping[str, Any] | None = config.get("rope_parameters") or config.get(
@@ -140,6 +159,92 @@ class DFlashArgs:
             conv_group_size=int(dflash.get("conv_group_size", 0)),
             selector_rank=int(dflash.get("selector_rank", 0)),
             selector_top_k=int(dflash.get("selector_top_k", 0)),
+        )
+
+    @classmethod
+    def _from_speculators_config(cls, config: Mapping[str, Any]) -> "DFlashArgs":
+        """A checkpoint of vLLM's speculators library (DFlash, DSpark): the layers'
+        config is nested, and the model's layers are counted from one (0 is the embedding's
+        output, which no tap gives)."""
+        layers: Mapping[str, Any] = config["transformer_layer_config"]
+        count = int(layers["num_hidden_layers"])
+        kinds = layers.get("layer_types") or ["full_attention"] * count
+        if len(kinds) != count or not set(kinds) <= {
+            "full_attention",
+            "sliding_attention",
+        }:
+            raise ValueError(f"A drafter of layer_types {kinds}")
+        sliding = [kind == "sliding_attention" for kind in kinds]
+        window = layers.get("sliding_window")
+        if any(sliding) and window is None:
+            raise ValueError("A drafter with sliding attention and no window")
+        ids = [int(i) for i in config["aux_hidden_state_layer_ids"]]
+        if min(ids) < 1:
+            raise ValueError(
+                "The drafter reads the model's embedding output (layer id 0), which exo "
+                "has no tap for"
+            )
+        vocab_size = int(layers["vocab_size"])
+        if int(config.get("draft_vocab_size", vocab_size)) != vocab_size:
+            raise ValueError("A drafter with a vocabulary of its own is not supported")
+        target_hidden = config.get("target_hidden_size")
+        if target_hidden is not None and int(target_hidden) != int(
+            layers["hidden_size"]
+        ):
+            raise ValueError("A drafter narrower than its model is not supported")
+        markov_rank = int(config.get("markov_rank", 0))
+        if markov_rank and config.get("markov_head_type", "vanilla") != "vanilla":
+            raise ValueError(
+                f"A DSpark drafter with a {config['markov_head_type']} Markov head is "
+                "not supported"
+            )
+        is_causal = layers.get("is_causal")
+        # Which layers' block positions see only those before them
+        slides_causal = not bool(config.get("sliding_window_non_causal", False))
+        full_causal = bool(config.get("full_attention_causal", False))
+        rope: Mapping[str, Any] | None = layers.get("rope_parameters") or layers.get(
+            "rope_scaling"
+        )
+        confidence = bool(config.get("enable_confidence_head", False)) and markov_rank
+        return cls(
+            hidden_size=int(layers["hidden_size"]),
+            num_hidden_layers=count,
+            num_attention_heads=int(layers["num_attention_heads"]),
+            num_key_value_heads=int(layers["num_key_value_heads"]),
+            head_dim=int(layers["head_dim"]),
+            intermediate_size=int(layers["intermediate_size"]),
+            vocab_size=vocab_size,
+            rms_norm_eps=float(layers["rms_norm_eps"]),
+            rope_theta=float(
+                layers.get("rope_theta", (rope or {}).get("rope_theta", 10000.0))
+            ),
+            max_position_embeddings=int(layers["max_position_embeddings"]),
+            rope_scaling=rope,
+            block_size=int(config["block_size"]),
+            target_layer_ids=tuple(i - 1 for i in ids),
+            mask_token_id=int(config["mask_token_id"]),
+            windows=tuple(int(cast(int, window)) if s else None for s in sliding),
+            causal=tuple(
+                (slides_causal if s else full_causal)
+                if is_causal is None
+                else bool(is_causal)
+                for s in sliding
+            ),
+            final_logit_softcapping=None,
+            input_embedding_scale=1.0,
+            output_multiplier=1.0,
+            conv_kernel_size=0,
+            conv_group_size=0,
+            selector_rank=0,
+            selector_top_k=0,
+            drafts_from_first=bool(config.get("sample_from_anchor", False)),
+            markov_rank=markov_rank,
+            confidence_width=(
+                int(layers["hidden_size"])
+                + (markov_rank if config.get("confidence_head_with_markov") else 0)
+                if confidence
+                else 0
+            ),
         )
 
 
@@ -383,6 +488,37 @@ class CandidateSelector(nn.Module):
         return mx.stack(path, axis=1)
 
 
+class MarkovHead(nn.Module):
+    """DSpark's bias on a position's logits by the token before it: a low-rank table from
+    the token before to every token (`markov_w2(markov_w1[before])`)."""
+
+    def __init__(self, args: DFlashArgs):
+        super().__init__()
+        self.markov_w1 = nn.Embedding(args.vocab_size, args.markov_rank)
+        self.markov_w2 = nn.Linear(args.markov_rank, args.vocab_size, bias=False)
+
+    def __call__(self, logits: mx.array, first: mx.array) -> mx.array:
+        """The tokens for the positions of `logits` ([1, positions, vocabulary]), each the
+        likeliest once its logits are biased by the token before it, the first by the
+        token `first` ([1])."""
+        previous = first
+        drafts: list[mx.array] = []
+        for position in range(logits.shape[1]):
+            bias = self.markov_w2(self.markov_w1(previous))
+            previous = mx.argmax(logits[:, position] + bias, axis=-1)
+            drafts.append(previous)
+        return mx.stack(drafts, axis=1)
+
+
+class ConfidenceHead(nn.Module):
+    """DSpark's guess at whether the model will take each draft. exo drafts a whole block
+    whatever it says; it is here for the checkpoint's weights."""
+
+    def __init__(self, width: int):
+        super().__init__()
+        self.proj = nn.Linear(width, 1)
+
+
 class DFlashDraftModel(nn.Module):
     """The drafter's own parameters. The embedding and the head are the model's."""
 
@@ -406,6 +542,10 @@ class DFlashDraftModel(nn.Module):
         )
         if args.is_dflash2:
             self.candidate_selector = CandidateSelector(args)
+        if args.markov_rank:
+            self.markov_head = MarkovHead(args)
+        if args.confidence_width:
+            self.confidence_head = ConfidenceHead(args.confidence_width)
 
     def make_contexts(self) -> list[LayerContext]:
         return [LayerContext(window) for window in self.args.windows]
@@ -419,7 +559,8 @@ class DFlashDraftModel(nn.Module):
         embed: Embed,
         head: Embed,
     ) -> mx.array:
-        """The drafts for the positions after the block's first ([1, block - 1]).
+        """The drafts: for the positions after the block's first ([1, block - 1]), or,
+        for a drafter whose first position drafts too, one for each position ([1, block]).
 
         `block` ([1, block]) is a token and the mask tokens after it; `features` ([1,
         tokens, target layers * hidden]) are the model's hidden states of the tokens from
@@ -428,13 +569,15 @@ class DFlashDraftModel(nn.Module):
         new_context = self.hidden_norm(self.fc(features))
         for layer, context in zip(self.layers, contexts, strict=True):
             h = layer(h, new_context, position, self.rope, context)
-        hidden = self.norm(h[:, 1:])
+        hidden = self.norm(h if self.args.drafts_from_first else h[:, 1:])
         logits = head(hidden) * self.args.output_multiplier
         cap = self.args.final_logit_softcapping
         if cap is not None and cap > 0:
             logits = mx.tanh(logits / cap) * cap
         if self.args.is_dflash2:
             return self.candidate_selector(hidden, logits, block[:, 0])
+        if self.args.markov_rank:
+            return self.markov_head(logits, block[:, 0])
         return mx.argmax(logits, axis=-1)
 
     def sanitize(self, weights: dict[str, mx.array]) -> dict[str, mx.array]:
@@ -516,7 +659,7 @@ class DFlashSession:
 
     def draft(self, next_token: int, count: int) -> list[int]:
         args = self._model.args
-        count = min(count, args.block_size - 1)
+        count = min(count, args.draft_tokens)
         if count <= 0:
             return []
         if not self._pending and self._contexts[0].keys is None:
@@ -528,7 +671,8 @@ class DFlashSession:
             if self._pending
             else mx.zeros((0, width))
         )[None]
-        block = mx.array([[next_token] + [args.mask_token_id] * count])
+        masks = count - 1 if args.drafts_from_first else count
+        block = mx.array([[next_token] + [args.mask_token_id] * masks])
         drafts = self._model(
             block,
             features,
@@ -559,23 +703,29 @@ def dflash_drafter(model: DFlashDraftModel, parts: Mapping[str, Any]) -> Drafter
     scale = cast(float | None, parts.get(EMBEDDING_SCALE))
     embed: Embed = embedding if scale is None else lambda ids: embedding(ids) * scale
     head = cast(Embed, parts[HEAD])
-    # A drafter whose layers all slide reads the last tokens alone
-    history = (
-        None
-        if any(window is None for window in args.windows)
-        else max(cast(int, window) for window in args.windows) - 1
-    )
+    draft_tokens, layers, history = _reads_of(args)
 
     def session(start: int) -> DraftSession:
         state = DFlashSession(model, embed, head, history, start)
         return DraftSession(observe=state.observe, draft=state.draft)
 
     return Drafter(
-        draft_tokens=args.block_size - 1,
-        layers=args.target_layer_ids,
-        history=history,
-        session=session,
+        draft_tokens=draft_tokens, layers=layers, history=history, session=session
     )
+
+
+def _reads_of(args: DFlashArgs) -> tuple[int, tuple[int, ...], int | None]:
+    # A drafter whose layers all slide reads the last tokens alone
+    history = (
+        None
+        if any(window is None for window in args.windows)
+        else max(cast(int, window) for window in args.windows) - 1
+    )
+    return args.draft_tokens, args.target_layer_ids, history
+
+
+def _reads(config: Mapping[str, Any]) -> tuple[int, tuple[int, ...], int | None]:
+    return _reads_of(DFlashArgs.from_config(config))
 
 
 def _is_dflash2(config: Mapping[str, Any]) -> bool:
@@ -638,10 +788,58 @@ def _tiny_dflash2(hidden_size: int, layers: int, vocab_size: int) -> dict[str, A
     }
 
 
+def _is_speculators(config: Mapping[str, Any], kind: str) -> bool:
+    """Whether the config.json is of vLLM's speculators library, of this kind"""
+    return (
+        "transformer_layer_config" in config
+        and config.get("speculators_model_type") == kind
+    )
+
+
+def _tiny_dspark(hidden_size: int, layers: int, vocab_size: int) -> dict[str, Any]:
+    """The speculators library's schema, as Kimi K3.1 Pro's DSpark has it: sliding layers
+    that are causal in the block, a first position that drafts, the two heads, and the
+    model's layers counted from one"""
+    return {
+        "architectures": ["DSparkDraftModel"],
+        "speculators_model_type": "dspark",
+        "aux_hidden_state_layer_ids": sorted({1, layers // 2 + 1, layers}),
+        "block_size": 5,
+        "mask_token_id": vocab_size - 1,
+        "draft_vocab_size": vocab_size,
+        "sample_from_anchor": True,
+        "sliding_window_non_causal": False,
+        "full_attention_causal": True,
+        "markov_rank": 8,
+        "markov_head_type": "vanilla",
+        "enable_confidence_head": True,
+        "confidence_head_with_markov": True,
+        "target_hidden_size": None,
+        "transformer_layer_config": {
+            "hidden_size": hidden_size,
+            "intermediate_size": 2 * hidden_size,
+            "num_hidden_layers": 2,
+            "vocab_size": vocab_size,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 8,
+            "rms_norm_eps": 1e-5,
+            "max_position_embeddings": 4096,
+            "rope_parameters": {"rope_type": "default", "rope_theta": 10000.0},
+            "layer_types": ["sliding_attention"] * 2,
+            "sliding_window": 16,
+        },
+    }
+
+
 DFLASH = DrafterArchitecture(
     name="dflash",
-    applies_to=lambda config: "dflash_config" in config and not _is_dflash2(config),
+    applies_to=lambda config: (
+        ("dflash_config" in config and not _is_dflash2(config))
+        or _is_speculators(config, "dflash")
+    ),
     needs=(EMBEDDING, HEAD, LAYERS),
+    reads=_reads,
     load=_load,
     build=_build,
     tiny_config=_tiny_dflash,
@@ -650,7 +848,17 @@ DFLASH2 = DrafterArchitecture(
     name="dflash2",
     applies_to=lambda config: "dflash_config" in config and _is_dflash2(config),
     needs=(EMBEDDING, HEAD, LAYERS),
+    reads=_reads,
     load=_load,
     build=_build,
     tiny_config=_tiny_dflash2,
+)
+DSPARK = DrafterArchitecture(
+    name="dspark",
+    applies_to=lambda config: _is_speculators(config, "dspark"),
+    needs=(EMBEDDING, HEAD, LAYERS),
+    reads=_reads,
+    load=_load,
+    build=_build,
+    tiny_config=_tiny_dspark,
 )

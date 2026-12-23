@@ -169,7 +169,12 @@ def load_engine(
     draft_tokens = 0
     if spec.drafter_path is not None:
         drafter, hidden_states = load_drafter(
-            spec.drafter_path, model, served.architecture
+            spec.drafter_path,
+            model,
+            served.architecture,
+            group=group,
+            layer_count=spec.n_layers,
+            first_layer=spec.start_layer,
         )
         draft_tokens = (
             drafter.draft_tokens if spec.draft_tokens is None else spec.draft_tokens
