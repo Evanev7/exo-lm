@@ -1,6 +1,7 @@
-# The third-party wheels uv.lock holds that a macOS arm64 CPython 3.13 can install, each fetched by the lock's URL
-# and sha256, in one folder (a find-links folder for bundle.nix). Every candidate of every package is fetched: which
-# one installs is uv's choice from the constraints bundle.nix exports, not this file's.
+# The third-party wheels uv.lock holds that exo-lm runs with and a macOS arm64 CPython 3.13 can install, each fetched
+# by the lock's URL and sha256, in one folder (a find-links folder for bundle.nix). Every candidate of every such
+# package is fetched: which one installs is uv's choice from the constraints bundle.nix exports, not this file's.
+# What only a dependency group needs (the tests' torch, the linters) is not fetched: bundle.nix installs no group.
 { lib
 , fetchurl
 , linkFarm
@@ -53,11 +54,27 @@ let
       )
       platforms;
 
+  # The names of the packages exo-lm runs with: this tree's dependencies, and theirs. A dependency's marker is not
+  # read, so one for another platform is among them; it has no wheel that installs here.
+  byName = lib.groupBy (package: package.name) lock.package;
+  runsWith = map (item: item.key) (
+    builtins.genericClosure {
+      startSet = map (package: { key = package.name; }) (
+        builtins.filter (package: package.source ? editable || package.source ? virtual) lock.package
+      );
+      operator =
+        item:
+        map (dependency: { key = dependency.name; }) (
+          lib.concatMap (package: package.dependencies or [ ]) (byName.${item.key} or [ ])
+        );
+    }
+  );
+
   # Registry packages only: the editable and git sources (this tree, mlx-lm) are wheels flake.nix builds.
   wheels = lib.concatMap
     (
       package:
-      lib.optionals (package.source ? registry) (
+      lib.optionals (package.source ? registry && lib.elem package.name runsWith) (
         map
           (wheel: {
             name = builtins.replaceStrings [ "%2B" ] [ "+" ] (baseNameOf wheel.url);
