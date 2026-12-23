@@ -13,10 +13,10 @@ check:
     uv run ruff format --check . || failed=1
     uv run ruff check . || failed=1
     uv run zuban check || failed=1
-    uv run pytest -q || failed=1
+    uv run pytest -q -n 8 --dist worksteal || failed=1
     exit $failed
 
-# The tests that start exo-lm on a real model (tests/server.py). EXO_LM_TEST_MODEL names it.
+# The tests that start exo-lm on a real model (tests/server.py). EXO_LM_TEST_MODELS names it, or several with commas between.
 test-server *args:
     uv run pytest -m server -v {{ args }}
 

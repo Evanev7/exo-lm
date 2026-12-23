@@ -36,6 +36,7 @@ dev = [
   # The tests' reference for a vision tower: the model's own torch code, given the weights
   # the MLX port is given. Nothing under src/ imports it.
   "torch>=2.13",
+  "pytest-xdist>=3.9.0",
 ]
 
 [build-system]
