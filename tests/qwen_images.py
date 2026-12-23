@@ -118,7 +118,3 @@ def prompt_embeddings(
 
 def segment_lengths(segments: Segments) -> list[int | ImageLayout]:
     return [s if isinstance(s, ImageLayout) else len(s) for s in segments]
-
-
-def greedy(logprobs: mx.array) -> mx.array:
-    return mx.argmax(logprobs, axis=-1)

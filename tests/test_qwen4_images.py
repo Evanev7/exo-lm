@@ -7,6 +7,8 @@ of a prompt's tokens for as long as the sequence lasts, where Qwen3.5 is done wi
 its keys are rotated. The indexer chooses nothing until a sequence is past its budget, and a
 fault in it shows only from there: every prompt here is past it. The hashed n-gram embedding
 is here too, which hashes an image's tokens as the placeholders they are.
+
+Rows with images in a batch are tests/test_batching.py's, as every architecture's are.
 """
 
 import json
@@ -25,7 +27,6 @@ from transformers.models.qwen4_moe.modeling_qwen4_moe import (
 from exo.engine.models.qwen3.qwen4_exp import QSAKVCache
 from exo.engine.models.qwen3.qwen4_moe import Model, ModelArgs
 from exo.engine.models.qwen3.vision import VisionTower, rope_positions
-from tests.batching import device_tolerance
 from tests.qwen_images import (
     DECODED,
     IMAGE_TOKEN,
@@ -257,75 +258,6 @@ def test_text_keeps_no_positions(models: Models) -> None:
     _, cache, _ = _prefilled(model, tower, [_text(30, 0)], 0)
     kept = [entry for entry in cache if isinstance(entry, QSAKVCache)]
     assert kept and all(entry.index_positions is None for entry in kept)
-
-
-# The rows of a batch: the prompt, the step it joins at and the one it leaves before. The
-# first two have no image: a batch that kept no positions is joined by one that does, and
-# one that does by a row without. The last is under the budget when it joins.
-ROWS: list[tuple[Segments, int, int]] = [
-    ([_text(31, 20)], 0, 14),
-    ([_text(22, 21), WIDE, _text(4, 22)], 2, 10),
-    ([_text(25, 23)], 4, 16),
-    ([_text(3, 24), TALL, _text(9, 25), WIDE, _text(21, 26)], 5, 16),
-    ([_text(2, 27), WIDE, _text(3, 28)], 7, 16),
-]
-
-
-def test_rows_with_and_without_images_decode_in_a_batch_as_they_do_alone(
-    models: Models,
-) -> None:
-    _, model, tower = models
-    fed = [_text(leaves - joins, 40 + joins) for _, joins, leaves in ROWS]
-    alone: list[list[mx.array]] = []
-    for seed, (segments, _, _) in enumerate(ROWS):
-        _, cache, gap = _prefilled(model, tower, segments, seed)
-        alone.append(
-            [
-                model(mx.array([[token]]), cache=cache, position_gap=gap)[0, -1]
-                for token in fed[seed]
-            ]
-        )
-    assert len(image_prompt(ROWS[-1][0], 0)[0]) < BUDGET
-
-    batch: list[Any] = []
-    active: list[int] = []
-    gaps = [0] * len(ROWS)
-    most_rows = 0
-    for step in range(max(leaves for _, _, leaves in ROWS)):
-        keep = [at for at, row in enumerate(active) if ROWS[row][2] > step]
-        if len(keep) < len(active):
-            active = [active[at] for at in keep]
-            for entry in batch:
-                entry.filter(keep)
-        for row, (segments, joins, _) in enumerate(ROWS):
-            if joins != step:
-                continue
-            _, cache, gap = _prefilled(model, tower, segments, row)
-            gaps[row] = gap or 0
-            merged = [entry.merge([entry]) for entry in cache]
-            if batch:
-                for ours, theirs in zip(batch, merged, strict=True):
-                    ours.extend(theirs)
-            else:
-                batch = merged
-            active.append(row)
-        most_rows = max(most_rows, len(active))
-        inputs = mx.array([[fed[row][step - ROWS[row][1]]] for row in active])
-        given = [gaps[row] for row in active]
-        logits = model(
-            inputs, cache=batch, position_gap=mx.array(given) if any(given) else None
-        )
-        for at, row in enumerate(active):
-            expected = alone[row][step - ROWS[row][1]]
-            np.testing.assert_allclose(
-                np.asarray(logits[at, -1]),
-                np.asarray(expected),
-                atol=device_tolerance() * max(1.0, float(mx.abs(expected).max())),
-                rtol=0,
-                err_msg=f"row {row} at step {step}",
-            )
-    assert most_rows == 5
-    assert len({*gaps}) == 3
 
 
 def test_a_batch_gives_a_rows_positions_back(models: Models) -> None:

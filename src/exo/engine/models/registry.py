@@ -258,7 +258,7 @@ class ServedModel:
     # or, for a model rendered through its Jinja chat template, its architecture does
     keeps_think_tags: bool
     # What it does with a request's media (images); None for a model that takes none
-    # (its architecture's load_media, once the model is loaded)
+    # (its architecture's media.load, once the model is loaded)
     media: MediaModel | None = None
 
 

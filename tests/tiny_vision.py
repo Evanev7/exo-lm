@@ -1,8 +1,6 @@
-"""A tiny checkpoint that takes images: Qwen3.5's or Qwen4's text model and the vision tower
-they share, small, with random weights, a tokenizer of single characters and a chat
-template that writes an image's placeholder. As tests/tiny.py's, it says nothing a real
-model would; it has the code an image goes through, in a checkpoint that loads in a moment.
-"""
+"""The tiny checkpoints that take images (tests/tiny.py) as a server is asked about images:
+with a tokenizer that has an image's placeholder, a chat template that writes it, and room
+for a long prompt. And the images they are asked about."""
 
 import base64
 import io
@@ -10,15 +8,13 @@ import json
 from pathlib import Path
 from typing import Any, Literal
 
-import mlx.core as mx
 import numpy as np
-from mlx.utils import tree_flatten, tree_map
-from mlx_lm.utils import save_model
 from PIL import Image
 from tokenizers import Tokenizer, decoders, models
 
-from exo.engine.models.qwen3.vision import VisionArgs, VisionTower
-from exo.engine.models.registry import get_model_classes
+from exo.engine.models.family import Media
+from exo.engine.models.qwen3.family import FAMILY
+from tests.tiny import tiny_checkpoint_config, write_tiny_model, write_tiny_tower
 
 _CHARACTERS = [chr(code) for code in range(32, 127)] + ["\n", "\t"]
 VISION_START = "<|vision_start|>"
@@ -62,107 +58,6 @@ _CHAT_TEMPLATE = (
     f"{{% if add_generation_prompt %}}{_TURN_START}assistant\n{{% endif %}}"
 )
 
-# Three Gated DeltaNet layers, then one of full attention, twice: both attention layers
-# rotate by an image's positions. A head of 64 rotates 16 features, 8 frequencies, 3 of
-# them by the row and 2 by the column.
-TEXT_CONFIG: dict[str, Any] = {
-    "vocab_size": MODEL_VOCABULARY_SIZE,
-    "hidden_size": 32,
-    "num_hidden_layers": 8,
-    "full_attention_interval": 4,
-    "intermediate_size": 64,
-    "num_attention_heads": 2,
-    "num_key_value_heads": 2,
-    "head_dim": 64,
-    "linear_num_value_heads": 4,
-    "linear_num_key_heads": 2,
-    "linear_key_head_dim": 32,
-    "linear_value_head_dim": 32,
-    "linear_conv_kernel_dim": 4,
-    "max_position_embeddings": 4096,
-    "rms_norm_eps": 1e-6,
-    "rope_parameters": {
-        "mrope_interleaved": True,
-        "mrope_section": [3, 3, 2],
-        "partial_rotary_factor": 0.25,
-        "rope_theta": 100.0,
-        "rope_type": "default",
-    },
-}
-# Patches of 4 pixels, merged two by two: a token is 8 pixels by 8. An image is resized to
-# between 2 by 2 and 8 by 8 tokens' worth of pixels.
-VISION_CONFIG: dict[str, Any] = {
-    "deepstack_visual_indexes": [],
-    "depth": 2,
-    "hidden_size": 32,
-    "in_channels": 3,
-    "intermediate_size": 48,
-    "model_type": "qwen3_5",
-    "num_heads": 4,
-    "num_position_embeddings": 25,
-    "out_hidden_size": 32,
-    "patch_size": 4,
-    "spatial_merge_size": 2,
-    "temporal_patch_size": 2,
-}
-PREPROCESSOR: dict[str, Any] = {
-    "size": {"shortest_edge": 16 * 16, "longest_edge": 64 * 64},
-    "patch_size": 4,
-    "temporal_patch_size": 2,
-    "merge_size": 2,
-    "image_mean": [0.5, 0.5, 0.5],
-    "image_std": [0.5, 0.5, 0.5],
-    "processor_class": "Qwen3VLProcessor",
-    "image_processor_type": "Qwen2VLImageProcessorFast",
-}
-CONFIG: dict[str, Any] = {
-    "model_type": "qwen3_5",
-    "image_token_id": IMAGE_TOKEN_ID,
-    "text_config": TEXT_CONFIG,
-    "vision_config": VISION_CONFIG,
-}
-VISION_ARGS = VisionArgs.from_config(CONFIG, PREPROCESSOR)
-# Qwen4's text model with the same layers and rotary sections. Its sparse attention's indexer
-# chooses 16 tokens, in blocks of 4: from a prompt's 20th token on, which is before the end
-# of any image here. An n-gram embedding in each half, so that a split by pipeline has one in
-# each stage. Eight indexer heads, so that few blocks tie at a score of zero
-# (tests/test_qwen4_images.py).
-QWEN4_CONFIG: dict[str, Any] = {
-    **CONFIG,
-    "model_type": "qwen4_moe",
-    "text_config": {
-        **TEXT_CONFIG,
-        "num_attention_heads": 4,
-        "output_gate_type": "sigmoid",
-        "num_experts": 8,
-        "num_experts_per_tok": 2,
-        "moe_intermediate_size": 16,
-        "shared_expert_intermediate_size": 16,
-        "hc_count": 4,
-        "hc_lowrank": 8,
-        "indexer_n_heads": 8,
-        "indexer_kv_heads": 1,
-        "indexer_head_dim": 32,
-        "indexer_budget": 16,
-        "indexer_compress_ratio": 4,
-        "heads_per_ngram": 2,
-        "ngram_vocab_size_base": 128,
-        "ple_layer_ids": [2, 6],
-        "eos_token_id": _VOCABULARY.index(_TURN_END),
-    },
-}
-_CONFIGS = {"qwen3_5": CONFIG, "qwen4_moe": QWEN4_CONFIG}
-
-
-def _randomised(parameter: object) -> object:
-    """As tests/tiny.py's: no parameter is left as it was initialised."""
-    if not isinstance(parameter, mx.array) or not mx.issubdtype(
-        parameter.dtype, mx.floating
-    ):
-        return parameter
-    scale = 0.1 if parameter.ndim < 2 else parameter.shape[-1] ** -0.5
-    return parameter + scale * mx.random.normal(parameter.shape, dtype=parameter.dtype)
-
 
 def _write_tokenizer(directory: Path) -> None:
     vocabulary = {token: index for index, token in enumerate(_VOCABULARY)}
@@ -185,18 +80,40 @@ def _write_tokenizer(directory: Path) -> None:
     )
 
 
-def _write_tower(directory: Path) -> None:
-    """The tower's weights, the same every time, under `vision_tower.` as an MLX
-    conversion has them."""
-    mx.random.seed(1)
-    vision = VisionTower(VISION_ARGS)
-    vision.update(tree_map(_randomised, vision.parameters()))
-    weights = {
-        f"vision_tower.{name}": value
-        for name, value in tree_flatten(vision.parameters())
+def _of(model_type: str) -> tuple[Media, dict[str, Any]]:
+    """How the architecture takes images, and its tiny checkpoint's config.json for the
+    vocabulary here."""
+    architecture = next(
+        architecture
+        for architecture in FAMILY.architectures
+        if architecture.model_type == model_type
+    )
+    assert architecture.media is not None
+    config = tiny_checkpoint_config(architecture)
+    text_config = {
+        **config["text_config"],
+        "vocab_size": MODEL_VOCABULARY_SIZE,
+        "max_position_embeddings": 4096,
+        # Its layers twice, so that each half of a split by pipeline has one of full
+        # attention. On a rank with none, or with nothing else, the prefix cache goes wrong
+        # from the second prompt on, images or not: exo.engine.cache takes how many tokens
+        # an entry holds, and where it can be cut back to, from the rank's own layers, so
+        # the ranks start the prompt from different places.
+        "num_hidden_layers": 8,
     }
-    mx.eval(weights)
-    mx.save_safetensors(str(directory / "model-vision.safetensors"), weights)
+    # As full_attention_interval has them, for as many layers as there are
+    text_config.pop("layer_types", None)
+    if "eos_token_id" in text_config:
+        text_config["eos_token_id"] = _VOCABULARY.index(_TURN_END)
+    if "ple_layer_ids" in text_config:
+        # An n-gram embedding in each half
+        text_config["ple_layer_ids"] = [2, 6]
+    return architecture.media, {
+        **config,
+        "vocab_size": MODEL_VOCABULARY_SIZE,
+        "image_token_id": IMAGE_TOKEN_ID,
+        "text_config": text_config,
+    }
 
 
 def write_tiny_vision_checkpoint(
@@ -212,23 +129,17 @@ def write_tiny_vision_checkpoint(
     it takes images, and no file has the tower. With `text_only_configs` as well, the
     conversion that left out everything of it: no vision_config, no
     preprocessor_config.json."""
-    mx.random.seed(0)
-    config = dict(_CONFIGS[model_type])
-    model_class, model_args_class = get_model_classes(config)
-    # nn.Module's own constructor takes nothing; every model's takes its args
-    model = model_class(model_args_class.from_dict(config))  # type: ignore[call-arg]
-    model.update(tree_map(_randomised, model.parameters()))
-    mx.eval(model.parameters())
-    directory.mkdir(parents=True)
-    save_model(directory, model)
-    if tower:
-        _write_tower(directory)
+    media, config = _of(model_type)
     if text_only_configs:
         assert not tower
         del config["vision_config"]
-    else:
-        (directory / "preprocessor_config.json").write_text(json.dumps(PREPROCESSOR))
-    (directory / "config.json").write_text(json.dumps(config, indent=2))
+    write_tiny_model(config, directory)
+    if tower:
+        write_tiny_tower(media, config, directory)
+    elif not text_only_configs:
+        (directory / "preprocessor_config.json").write_text(
+            json.dumps(media.tiny_preprocessor)
+        )
     _write_tokenizer(directory)
 
 
@@ -236,10 +147,10 @@ def write_tiny_vision_tower(directory: Path) -> None:
     """Write the tower alone into the directory, as `--vision-weights DIRECTORY` takes
     it: the weights write_tiny_vision_checkpoint puts in a checkpoint, and the two
     configs."""
+    media, config = _of("qwen3_5")
     directory.mkdir(parents=True)
-    _write_tower(directory)
-    (directory / "config.json").write_text(json.dumps(CONFIG, indent=2))
-    (directory / "preprocessor_config.json").write_text(json.dumps(PREPROCESSOR))
+    write_tiny_tower(media, config, directory)
+    (directory / "config.json").write_text(json.dumps(config, indent=2))
 
 
 def picture(width: int, height: int, seed: int) -> Image.Image:

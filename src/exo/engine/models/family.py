@@ -123,6 +123,28 @@ class OutputParser:
 
 @final
 @dataclass(frozen=True)
+class Media:
+    """How an architecture takes a request's media (images). Its tiny_config has what a
+    checkpoint's config.json says of them (vision_config, image_token_id), and
+    tests/test_batching.py then has rows with images."""
+
+    # What the loaded (and sharded) model does with a request's media, from its checkpoint
+    # folder, the folder its towers are in if that is another (--vision-weights), and the
+    # group it is split across: None for a checkpoint that serves text alone (one that came
+    # without its vision tower, say).
+    load: Callable[
+        [nn.Module, Path, Path | None, mx.distributed.Group | None],
+        MediaModel | None,
+    ]
+    # Its tower, not loaded, from a checkpoint's config.json and preprocessor_config.json:
+    # the tests give a tiny one random weights, as they do the model.
+    tower: Callable[[dict[str, object], dict[str, object]], nn.Module]
+    # The preprocessor_config.json beside its tiny_config.
+    tiny_preprocessor: Mapping[str, object]
+
+
+@final
+@dataclass(frozen=True)
 class Architecture:
     """One mlx-lm model class, i.e. one config.json model_type after mlx-lm's remapping.
 
@@ -175,18 +197,8 @@ class Architecture:
     # checkpoint folder: for models that need more than their weights to run, e.g. a table
     # built from the tokenizer, or weights read from the checkpoint files at run time.
     post_load: Callable[[nn.Module, Path], None] | None = None
-    # What the loaded (and sharded) model does with a request's media (images), from its
-    # checkpoint folder, the folder its towers are in if that is another
-    # (--vision-weights), and the group it is split across: None for a checkpoint that
-    # serves text alone (one that came without its vision tower, say). An architecture
-    # without it takes no media.
-    load_media: (
-        Callable[
-            [nn.Module, Path, Path | None, mx.distributed.Group | None],
-            MediaModel | None,
-        ]
-        | None
-    ) = None
+    # How it takes a request's media (images); without it, it takes none.
+    media: Media | None = None
     # PromptEncoder.exact_think_tags for a model rendered through its Jinja chat template:
     # its template's think tags are exactly the model's format (e.g. a bare `</think>`
     # that closes thinking when it is off), so exo leaves an unmatched `</think>` as it is.

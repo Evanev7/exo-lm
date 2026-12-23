@@ -73,8 +73,14 @@ QUESTIONS: dict[str, tuple[tuple[str | Image.Image, ...], str | None]] = {
     "a long prompt": (("look: ", WIDE, " what is it?"), SYSTEM),
     "with another image": (("look: ", OTHER_WIDE, " what is it?"), SYSTEM),
 }
-# ... and then the long prompt's next turn: the same messages, the answer, and a question
+# ... and then the long prompt's next turn: the same messages, an answer, and a question.
+# Not the model's own answer: random weights can say an image's placeholder, which is then
+# one more than the prompt's images
 SECOND_TURN = "its second turn"
+SECOND_TURN_MESSAGES = [
+    {"role": "assistant", "content": "a picture"},
+    {"role": "user", "content": "in one word"},
+]
 
 Answers = dict[str, dict[str, Any]]
 
@@ -91,10 +97,7 @@ def _ask(server: ExoServer) -> Answers:
     }
     parts, system = QUESTIONS["a long prompt"]
     second = _request(server.model, *parts, system=system)
-    second["messages"] += [
-        answers["a long prompt"]["choices"][0]["message"],
-        {"role": "user", "content": "in one word"},
-    ]
+    second["messages"] += SECOND_TURN_MESSAGES
     answers[SECOND_TURN] = ok(server.client.post("/v1/chat/completions", json=second))
     return answers
 
@@ -231,10 +234,7 @@ def test_qwen4_answers_a_second_turn_as_it_does_uncached(
     parts, system = QUESTIONS["a long prompt"]
     with ExoServer(qwen4_checkpoint) as fresh:
         second = _request(fresh.model, *parts, system=system)
-        second["messages"] += [
-            qwen4_one_rank["a long prompt"]["choices"][0]["message"],
-            {"role": "user", "content": "in one word"},
-        ]
+        second["messages"] += SECOND_TURN_MESSAGES
         answer = ok(fresh.client.post("/v1/chat/completions", json=second))
     details = answer["usage"].get("prompt_tokens_details") or {}
     assert not details.get("cached_tokens")

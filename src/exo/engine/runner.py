@@ -185,8 +185,8 @@ def load_engine(
         )
     architecture = served.architecture
     media = None
-    if architecture is not None and architecture.load_media is not None:
-        media = architecture.load_media(model, spec.model_path, spec.vision_path, group)
+    if architecture is not None and architecture.media is not None:
+        media = architecture.media.load(model, spec.model_path, spec.vision_path, group)
         served = dataclasses.replace(served, media=media)
         logger.info(f"Images: {media is not None}")
     if spec.vision_path is not None and media is None:
@@ -195,7 +195,7 @@ def load_engine(
             f"--vision-weights {spec.vision_path} gave the model no vision tower: "
             + (
                 "its architecture takes no images."
-                if architecture is None or architecture.load_media is None
+                if architecture is None or architecture.media is None
                 else "the directory lacks the tower's weights, its config.json's "
                 "vision_config and image_token_id, or its preprocessor_config.json."
             )

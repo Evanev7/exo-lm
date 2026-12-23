@@ -29,6 +29,8 @@ from exo.engine.generator.batch_generate import (
     clamp_rotating_caches,
 )
 from exo.engine.generator.decode_batch import DecodeBatch
+from exo.engine.images import decode_image
+from exo.engine.media import RequestMedia
 from exo.engine.models.family import Architecture
 from exo.engine.models.registry import FAMILIES, family_for_model_type, identify
 from exo.engine.models.taps import (
@@ -46,7 +48,7 @@ from exo.engine.utils_mlx import (
     run_post_load,
 )
 from exo.types.common import ModelId
-from exo.types.text_generation import TextGenerationTaskParams
+from exo.types.text_generation import ImageUrl, TextGenerationTaskParams
 from tests.asking import chat_request, completion_request, ok
 from tests.batching import device_tolerance, random_rows
 from tests.server import ExoServer
@@ -56,6 +58,7 @@ from tests.tiny import (
     write_tiny_checkpoint,
     write_tiny_drafter,
 )
+from tests.tiny_vision import data_url, picture
 
 # (prompt length, max_tokens): on either side of the tiny checkpoints' thresholds
 REQUESTS = [(30, 24), (58, 12)]
@@ -389,6 +392,81 @@ def test_exos_generator_shows_a_drafter_the_sequence_it_generates(
     # none, so their prefills start over
     assert checks.sessions[0].start == 0
     assert checks.sessions[1].start == (50 if model_type == "qwen3" else 0)
+
+
+@pytest.mark.parametrize("model_type", ["qwen3_5", "qwen3_5_moe"])
+def test_exos_generator_shows_a_drafter_a_prompt_with_an_image(
+    model_type: str, tmp_path: Path
+) -> None:
+    """A request with an image is drafted for as one without: its session is shown the
+    prompt, the image's tokens among it, with the hidden states the model leaves for them
+    given the image, and then its answer."""
+    model, loaded, hidden_states = _loaded(DFLASH2, model_type, tmp_path)
+    architecture = _architecture(model_type)
+    assert architecture.media is not None
+    media = architecture.media.load(
+        cast(nn.Module, model), tmp_path / "model", None, None
+    )
+    assert media is not None
+    placeholder = cast(int, architecture.tiny_config["image_token_id"])
+    image = data_url(picture(48, 32, 0))
+    written = [5, 6, 7, placeholder, *range(10, 40)]
+    prompt = media.prompt(written, RequestMedia(images=[decode_image(image)]))
+    tokens, max_tokens = list(prompt.tokens), 20
+    answer = _alone(model, tokens, max_tokens, prompt)
+
+    checks = _Checks(loaded)
+    checks.expected = [*tokens, *answer]
+    # In one pass over the prompt, and one over the answer after it
+    cache = make_kv_cache(model)
+    forward = cast(Any, model)
+    parts: list[mx.array] = []
+    for part, given in (
+        (tokens, prompt.model_inputs(0, len(tokens))),
+        (answer, {"position_gap": prompt.position_gap}),
+    ):
+        mx.eval(forward(mx.array([part]), cache=cache, **given))
+        parts.append(hidden_states.last()[0])
+        mx.eval(parts[-1])
+    checks.expected_hidden = mx.concatenate(parts)
+
+    tokenizer = load_checkpoint_tokenizer(tmp_path / "model")
+    served = identify(
+        family_for_model_type(model_type),
+        cast(nn.Module, model),
+        tokenizer,
+        model_type=model_type,
+        model_id=ModelId("tiny"),
+    )
+    generator = ExoBatchGenerator(
+        model=model,
+        tokenizer=tokenizer,
+        served=replace(served, media=media),
+        group=None,
+        kv_prefix_cache=KVPrefixCache(None),
+        drafter=replace(loaded, session=checks.session),
+        hidden_states=hidden_states,
+        draft_tokens=loaded.draft_tokens,
+    )
+    generator.submit(
+        TextGenerationTaskParams(
+            model=ModelId("tiny"),
+            input=[],
+            prompt=written,
+            images=[ImageUrl(image)],
+            max_output_tokens=max_tokens,
+            temperature=0.0,
+        ),
+        written,
+    )
+    generated: list[int] = []
+    while generator.has_work:
+        generated += [response.token for _, response in generator.step()]
+    assert generated == answer
+    [session] = checks.sessions
+    assert session.start == 0
+    assert session.position == len(tokens) + max_tokens - 1
+    assert session.drafted > 0
 
 
 # The config.json of Inferact/Kimi-K3.1-Pro-DSpark (Hugging Face, read 2026-12-23), less

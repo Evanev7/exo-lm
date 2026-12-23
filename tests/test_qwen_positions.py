@@ -4,7 +4,8 @@ after it.
 
 This is the one place the pieces meet a reference together: the tower's rows in place of
 the image tokens' embeddings, the three positions a token is rotated by, and the gap that
-a sequence's positions are behind its cache by from the image on.
+a sequence's positions are behind its cache by from the image on. Rows with images in a
+batch are tests/test_batching.py's.
 """
 
 from typing import Any, cast
@@ -31,7 +32,6 @@ from tests.qwen_images import (
     IMAGE_TOKEN,
     VISION,
     Segments,
-    greedy,
     image_prompt,
     layout_of,
     prompt_embeddings,
@@ -253,6 +253,10 @@ def test_without_positions_the_model_computes_what_mlx_lms_does(
     )
 
 
+def _greedy(logprobs: mx.array) -> mx.array:
+    return mx.argmax(logprobs, axis=-1)
+
+
 def test_a_batch_refuses_a_gap_for_a_model_that_takes_none() -> None:
     theirs = MlxLmModel(
         MlxLmModelArgs.from_dict({"model_type": "qwen3_5", "text_config": TEXT})
@@ -260,109 +264,6 @@ def test_a_batch_refuses_a_gap_for_a_model_that_takes_none() -> None:
     cache: Any = theirs.make_cache()
     mx.eval(theirs(mx.array([[1, 2, 3]]), cache=cache))
     batch = DecodeBatch(cast(Any, theirs), frozenset())
-    batch.add([4, 5], cache, greedy, [], 2, None, position_gap=-3)
+    batch.add([4, 5], cache, _greedy, [], 2, None, position_gap=-3)
     with pytest.raises(TypeError, match="position_gap"):
         batch.step(want_top_k=False)
-
-
-def _prefilled(
-    model: Any, tower: VisionTower, segments: Segments, seed: int
-) -> tuple[list[Any], list[int], int]:
-    """A prompt in a cache but for its last two tokens, as a request has it when it joins
-    the decode batch: the cache, those two tokens, and the gap its positions are behind
-    by."""
-    tokens, _, patches, layouts = image_prompt(segments, seed)
-    cache = model.make_cache()
-    lengths = segment_lengths(segments)
-    if layouts:
-        positions, after = rope_positions(lengths)
-        embeddings = prompt_embeddings(model, tower, tokens, patches, layouts)
-        mx.eval(
-            model(
-                mx.array([tokens[:-2]]),
-                cache=cache,
-                input_embeddings=embeddings[:, :-2],
-                positions=mx.array(positions[:, :-2])[None],
-            )
-        )
-    else:
-        after = len(tokens)
-        mx.eval(model(mx.array([tokens[:-2]]), cache=cache))
-    return cache, tokens[-2:], after - len(tokens)
-
-
-def _decoded_alone(
-    model: Any, tower: VisionTower, segments: Segments, seed: int, max_tokens: int
-) -> list[int]:
-    cache, last, gap = _prefilled(model, tower, segments, seed)
-    generated: list[int] = []
-    fed = list(last)
-    while len(generated) < max_tokens:
-        logits = model(mx.array([fed]), cache=cache, position_gap=gap or None)
-        generated.append(int(mx.argmax(logits[0, -1]).item()))
-        fed = generated[-1:]
-    return generated
-
-
-# (the prompt, the tokens it decodes, the step of the batch it joins at): a row with no
-# image between two whose gaps differ, each joining a batch the others are in and one
-# leaving before the rest
-REQUESTS: list[tuple[Segments, int, int]] = [
-    ([[1, 2, 3], WIDE, [4, 5, 6, 7]], 9, 0),
-    ([[30, 31, 32, 33, 34, 35, 36, 37, 38]], 5, 1),
-    ([[10], WIDE, [11, 12], TALL, [13, 14, 15]], 8, 3),
-]
-
-
-def test_rows_with_and_without_images_decode_in_a_batch_as_they_do_alone(
-    models: tuple[Any, Any, VisionTower],
-) -> None:
-    _, model, tower = models
-    expected = [
-        _decoded_alone(model, tower, segments, seed, max_tokens)
-        for seed, (segments, max_tokens, _) in enumerate(REQUESTS)
-    ]
-
-    batch = DecodeBatch(cast(Any, model), frozenset())
-    generated: dict[int, list[int]] = {}
-    uids: list[int] = []
-    gaps: list[int] = []
-    most_rows = 0
-    step = 0
-    while len(batch) or step <= max(at for _, _, at in REQUESTS):
-        for seed, (segments, max_tokens, at) in enumerate(REQUESTS):
-            if at != step:
-                continue
-            cache, last, gap = _prefilled(model, tower, segments, seed)
-            gaps.append(gap)
-            uids.append(
-                batch.add(last, cache, greedy, [], max_tokens, None, position_gap=gap)
-            )
-            generated[uids[-1]] = []
-        most_rows = max(most_rows, len(batch))
-        for token in batch.step(want_top_k=False):
-            generated[token.uid].append(token.token)
-        step += 1
-
-    assert most_rows == 3
-    # None, and two that differ
-    assert gaps[1] == 0 and len({*gaps}) == 3
-    for uid, tokens in zip(uids, expected, strict=True):
-        assert generated[uid] == tokens
-
-
-def test_a_row_decoded_without_its_gap_is_another_sequence(
-    models: tuple[Any, Any, VisionTower],
-) -> None:
-    """The batch test can tell: the gap changes what is decoded."""
-    _, model, tower = models
-    segments, max_tokens, _ = REQUESTS[2]
-    expected = _decoded_alone(model, tower, segments, 2, max_tokens)
-    cache, last, gap = _prefilled(model, tower, segments, 2)
-    assert gap != 0
-    batch = DecodeBatch(cast(Any, model), frozenset())
-    uid = batch.add(last, cache, greedy, [], max_tokens, None)
-    generated: list[int] = []
-    while len(batch):
-        generated += [t.token for t in batch.step(want_top_k=False) if t.uid == uid]
-    assert generated != expected

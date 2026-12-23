@@ -239,6 +239,14 @@ def _json(path: Path) -> dict[str, object]:
     return cast(dict[str, object], json.loads(path.read_text()))
 
 
+def make_tower(
+    config: dict[str, object], preprocessor: dict[str, object]
+) -> VisionTower:
+    """The tower of a checkpoint's config.json and preprocessor_config.json, without its
+    weights."""
+    return VisionTower(VisionArgs.from_config(config, preprocessor))
+
+
 def load_images(
     model: nn.Module,
     model_path: Path,

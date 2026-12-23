@@ -13,16 +13,25 @@ from typing import Any, cast
 
 import mlx.core as mx
 import pytest
+from mlx import nn
 
 from exo.engine.cache import make_kv_cache
 from exo.engine.drafters.drafter import DraftSession
 from exo.engine.generator.batch_generate import clamp_rotating_caches
 from exo.engine.generator.decode_batch import DecodeBatch
+from exo.engine.generator.media_prefill import media_prefill
 from exo.engine.models.family import Architecture
 from exo.engine.types import Model
 from exo.engine.utils_mlx import load_model_checked, run_post_load
 from tests.batching import random_rows
-from tests.test_batching import LATE_THRESHOLD_MARGIN, _alone, _architectures, _greedy
+from tests.test_batching import (
+    LATE_THRESHOLD_MARGIN,
+    Segments,
+    _alone,
+    _architectures,
+    _greedy,
+    _image_prompt,
+)
 from tests.tiny import MODEL_VOCABULARY_SIZE, write_tiny_checkpoint
 
 # (prompt length, max_tokens): prompts under the thresholds whose answers cross them, and
@@ -317,3 +326,66 @@ def test_a_model_made_rewindable_goes_back_without_a_second_pass(
         assert tokens == answer, f"prompt of {len(prompt)} tokens"
         # No step made a second pass (the step a sequence ends at may make none)
         assert counted.passes <= steps
+
+
+# Prompts with images (tests/test_batching.py) and max_tokens: one whose answer crosses the
+# thresholds, one past them; the text after each is behind its cache by another gap
+IMAGE_REQUESTS: list[tuple[Segments, int]] = [
+    ([3, (48, 32), 4], 30),
+    ([10, (24, 40), 2, (48, 48), 12], 20),
+]
+
+
+def _that_take_images() -> list[Any]:
+    return [
+        param
+        for param in _architectures()
+        if cast(Architecture, param.values[0]).media is not None
+    ]
+
+
+@pytest.mark.parametrize("rewindable", [False, True])
+@pytest.mark.parametrize("takes_images", _that_take_images())
+def test_a_drafted_sequence_after_images_gets_its_own_tokens(
+    takes_images: Architecture, rewindable: bool, tmp_path: Path
+) -> None:
+    """The model checks drafts, and takes again those that stood, at the positions the
+    sequence has after its images, which are not its cache's."""
+    assert takes_images.media is not None
+    directory = tmp_path / "checkpoint"
+    write_tiny_checkpoint(takes_images, directory)
+    loaded: nn.Module = load_model_checked(directory)
+    mx.eval(loaded.parameters())
+    run_post_load(loaded, directory)
+    model = cast(Model, loaded)
+    media = takes_images.media.load(loaded, directory, None, None)
+    assert media is not None
+    if rewindable:
+        if takes_images.make_rewindable is None:
+            pytest.skip("its caches go back by a second pass")
+        takes_images.make_rewindable(loaded)
+    for seed, (segments, max_tokens) in enumerate(IMAGE_REQUESTS):
+        prompt = _image_prompt(takes_images, media, segments, seed)
+        assert prompt.position_gap
+        tokens = list(prompt.tokens)
+        expected = _alone(model, tokens, max_tokens, prompt)
+        for wrong in WRONG.values():
+            drafter = _KnowsTheAnswer(tokens, expected, wrong)
+            batch = DecodeBatch(model, frozenset(), draft_tokens=DRAFT_TOKENS)
+            cache = make_kv_cache(model)
+            media_prefill(model, prompt, 0, len(tokens) - 2, cache, None, None, None)
+            batch.add(
+                tokens[-2:],
+                cache,
+                _greedy,
+                [],
+                max_tokens,
+                None,
+                drafter.session(),
+                prompt.position_gap,
+            )
+            generated: list[int] = []
+            while len(batch):
+                generated += [step.token for step in batch.step(want_top_k=False)]
+            assert generated == expected
+            assert drafter.drafted > 0

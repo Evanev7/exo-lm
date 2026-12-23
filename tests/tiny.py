@@ -18,7 +18,7 @@ from mlx_lm.utils import save_model
 from tokenizers import Tokenizer, decoders, models
 
 from exo.engine.drafters.architecture import DrafterArchitecture
-from exo.engine.models.family import Architecture
+from exo.engine.models.family import Architecture, Media
 from exo.engine.models.registry import get_model_classes
 
 # Printable ASCII, the newline and the tab, each a token of its own: every token decodes to a
@@ -96,9 +96,8 @@ def _write_tokenizer(directory: Path) -> None:
     )
 
 
-def write_tiny_checkpoint(architecture: Architecture, directory: Path) -> None:
-    """Write the architecture's tiny checkpoint into the directory: config.json, weights and
-    tokenizer, as `exo-lm DIRECTORY` loads them. The same weights every time."""
+def tiny_checkpoint_config(architecture: Architecture) -> dict[str, Any]:
+    """The config.json of the architecture's tiny checkpoint."""
     config: dict[str, Any] = {
         "model_type": architecture.model_type,
         "vocab_size": MODEL_VOCABULARY_SIZE,
@@ -109,6 +108,29 @@ def write_tiny_checkpoint(architecture: Architecture, directory: Path) -> None:
     text_config = config.get("text_config")
     if isinstance(text_config, Mapping):
         config["text_config"] = {"vocab_size": MODEL_VOCABULARY_SIZE, **text_config}
+    return config
+
+
+def write_tiny_tower(media: Media, config: dict[str, Any], directory: Path) -> None:
+    """Write the tower of a tiny checkpoint of this config, with random weights, into the
+    directory: under `vision_tower.`, as MLX conversions have it, and with it the
+    preprocessor_config.json. The same weights every time."""
+    preprocessor = dict(media.tiny_preprocessor)
+    mx.random.seed(1)
+    tower = media.tower(config, preprocessor)
+    tower.update(tree_map(_randomised, tower.parameters()))
+    weights = {
+        f"vision_tower.{name}": value
+        for name, value in tree_flatten(tower.parameters())
+    }
+    mx.eval(weights)
+    mx.save_safetensors(str(directory / "model-vision.safetensors"), weights)
+    (directory / "preprocessor_config.json").write_text(json.dumps(preprocessor))
+
+
+def write_tiny_model(config: dict[str, Any], directory: Path) -> None:
+    """Write the text model of a tiny checkpoint of this config, with random weights, and
+    the config, into the directory, which it makes. The same weights every time."""
     model_class, model_args_class = get_model_classes(config)
     # Before the model is made: its own initialisation is random too
     mx.random.seed(0)
@@ -120,6 +142,16 @@ def write_tiny_checkpoint(architecture: Architecture, directory: Path) -> None:
     directory.mkdir(parents=True)
     save_model(directory, model)
     (directory / "config.json").write_text(json.dumps(config, indent=2))
+
+
+def write_tiny_checkpoint(architecture: Architecture, directory: Path) -> None:
+    """Write the architecture's tiny checkpoint into the directory: config.json, weights and
+    tokenizer, as `exo-lm DIRECTORY` loads them, and its tower if it takes images. The same
+    weights every time."""
+    config = tiny_checkpoint_config(architecture)
+    write_tiny_model(config, directory)
+    if architecture.media is not None:
+        write_tiny_tower(architecture.media, config, directory)
     _write_tokenizer(directory)
 
 
