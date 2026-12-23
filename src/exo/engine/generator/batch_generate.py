@@ -45,6 +45,9 @@ from exo.engine.generator.generate import (
     scored_prefill_step,
     split_at_stop,
 )
+from exo.engine.generator.media_prefill import media_prefill
+from exo.engine.images import decode_image
+from exo.engine.media import MediaPrompt, MediaRefusedError, RequestMedia
 from exo.engine.models.registry import ServedModel
 from exo.engine.models.taps import LayerOutputs
 from exo.engine.progress import progress
@@ -222,12 +225,21 @@ class ExoBatchGenerator:
                     all_prompt_tokens, self.tokenizer
                 )
 
+        # A prompt with images is its family's: each placeholder becomes the image's tokens
+        media_prompt = self._media_prompt(task_params, all_prompt_tokens)
+        if media_prompt is not None:
+            all_prompt_tokens = mx.array(list(media_prompt.tokens))
+
         # Before any work on a request the model can't take (and any collective)
         check_context_length(
             len(all_prompt_tokens), task_params.max_output_tokens, self.context_length
         )
 
         if task_params.prompt_logprobs is not None or _generates_nothing(task_params):
+            if media_prompt is not None:
+                raise RequestRefusedError(
+                    InvalidRequest("a prompt with images cannot be scored")
+                )
             return self._submit_scored(
                 task_params,
                 all_prompt_tokens,
@@ -242,12 +254,18 @@ class ExoBatchGenerator:
         matched_index: int | None = None
         is_exact_hit = False
         prompt_tokens = all_prompt_tokens
+        # What the prefix cache knows the prompt by: its tokens, but where an image is
+        cache_key = (
+            all_prompt_tokens
+            if media_prompt is None
+            else mx.array(media_prompt.cache_key)
+        )
 
         if self.kv_prefix_cache is not None and (
             not is_bench or task_params.use_prefix_cache
         ):
             cache, remaining_tokens, matched_index, is_exact_hit = (
-                self.kv_prefix_cache.get_kv_cache(self.model, all_prompt_tokens)
+                self.kv_prefix_cache.get_kv_cache(self.model, cache_key)
             )
             prefix_hit_length = len(all_prompt_tokens) - len(remaining_tokens)
             if prefix_hit_length > 0:
@@ -255,7 +273,7 @@ class ExoBatchGenerator:
                     f"KV cache hit: {prefix_hit_length}/{len(all_prompt_tokens)} tokens "
                     f"cached ({100 * prefix_hit_length / len(all_prompt_tokens):.1f}%)"
                 )
-                prompt_tokens = remaining_tokens
+                prompt_tokens = all_prompt_tokens[prefix_hit_length:]
         else:
             cache = make_kv_cache(self.model)
 
@@ -267,20 +285,37 @@ class ExoBatchGenerator:
                 on_prefill_progress(processed, total, prefix_hit_length)
 
         if self.drafter is not None and self.hidden_states is not None:
-            # The prefill's passes run two tokens past what the cache keeps
+            # The prefill's passes run two tokens past what the cache keeps (but for a
+            # prompt with media's, which stop there)
             history = self.drafter.history
             self.hidden_states.record(None if history is None else history + 2)
+        position_gap = 0
         try:
-            _prefill_tps, _prefill_tokens, cache_snapshots = prefill(
-                self.model,
-                self.tokenizer,
-                sampler,
-                prompt_tokens[:-1],
-                cache,
-                self.group,
-                report_prefill,
-                distributed_prompt_progress_callback,
-            )
+            if media_prompt is None:
+                _prefill_tps, _prefill_tokens, cache_snapshots = prefill(
+                    self.model,
+                    self.tokenizer,
+                    sampler,
+                    prompt_tokens[:-1],
+                    cache,
+                    self.group,
+                    report_prefill,
+                    distributed_prompt_progress_callback,
+                )
+            else:
+                # Up to its last two tokens, which the decode batch feeds as prefill
+                # leaves it to
+                _prefill_tps, cache_snapshots = media_prefill(
+                    self.model,
+                    media_prompt,
+                    prefix_hit_length,
+                    max(prefix_hit_length, len(all_prompt_tokens) - 2),
+                    cache,
+                    self.group,
+                    report_prefill,
+                    distributed_prompt_progress_callback,
+                )
+                position_gap = media_prompt.position_gap
         finally:
             recorded = (
                 (None, 0)
@@ -309,7 +344,7 @@ class ExoBatchGenerator:
                 1000, system_prompt_token_count(task_params, self.tokenizer)
             )
             self._save_prefix_cache(
-                all_prompt_tokens,
+                cache_key,
                 list(cache),
                 cache_snapshots,
                 prefix_hit_length,
@@ -319,7 +354,12 @@ class ExoBatchGenerator:
             )
 
         uid = self._join_batch(
-            task_params, sampler, prompt_tokens[-2:], cache, draft_session
+            task_params,
+            sampler,
+            prompt_tokens[-2:],
+            cache,
+            draft_session,
+            position_gap,
         )
 
         self._active_tasks[uid] = _EngineTask(
@@ -447,6 +487,29 @@ class ExoBatchGenerator:
         """One more than the tokenizer's largest token id"""
         return max(self.tokenizer.get_vocab().values()) + 1
 
+    def _media_prompt(
+        self, task_params: TextGenerationTaskParams, tokens: mx.array
+    ) -> MediaPrompt | None:
+        """The request's prompt with its images, from its template's tokens; None for a
+        request without any. Refuses images the model or the engine does not take."""
+        if not task_params.images:
+            return None
+        media = self.served.media
+        if media is None:
+            raise RequestRefusedError(InvalidRequest("the model does not take images"))
+        try:
+            images = [decode_image(url) for url in task_params.images]
+            prompt = media.prompt(
+                cast(list[int], tokens.tolist()), RequestMedia(images=images)
+            )
+        except MediaRefusedError as error:
+            raise RequestRefusedError(InvalidRequest(str(error))) from None
+        if not prompt.ends_in_text(2):
+            raise RequestRefusedError(
+                InvalidRequest("the prompt ends in an image, with no text after it")
+            )
+        return prompt
+
     def _join_batch(
         self,
         task_params: TextGenerationTaskParams,
@@ -454,6 +517,7 @@ class ExoBatchGenerator:
         last_tokens: mx.array,
         cache: KVCacheType,
         draft_session: DraftSession | None = None,
+        position_gap: int = 0,
     ) -> int:
         """The request joins the decode batch: its cache holds its prompt but for
         `last_tokens`, and its drafter's session, if it has one, was shown what the cache
@@ -495,6 +559,7 @@ class ExoBatchGenerator:
             max_tokens,
             penalty_history,
             draft_session,
+            position_gap,
         )
 
     @staticmethod

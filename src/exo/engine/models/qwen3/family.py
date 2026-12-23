@@ -2,8 +2,6 @@ from pathlib import Path
 
 from mlx import nn
 from mlx_lm.models.qwen3 import Model as Qwen3Model
-from mlx_lm.models.qwen3_5 import Model as Qwen3_5TextModel
-from mlx_lm.models.qwen3_5_moe import Model as Qwen3_5MoeModel
 from mlx_lm.models.qwen3_moe import Model as Qwen3MoeModel
 from mlx_lm.models.qwen3_next import Model as Qwen3NextModel
 from mlx_lm.models.qwen3_vl import Model as Qwen3VLModel
@@ -17,6 +15,11 @@ from exo.engine.models.family import (
 )
 from exo.engine.models.qwen3 import tokenizer
 from exo.engine.models.qwen3.gated_delta import make_rewindable
+from exo.engine.models.qwen3.images import load_images
+from exo.engine.models.qwen3.qwen3_5 import Model as Qwen3_5TextModel
+from exo.engine.models.qwen3.qwen3_5 import ModelArgs as Qwen3_5ModelArgs
+from exo.engine.models.qwen3.qwen3_5 import MoeModel as Qwen3_5MoeModel
+from exo.engine.models.qwen3.qwen3_5 import MoeModelArgs as Qwen3_5MoeModelArgs
 from exo.engine.models.qwen3.qwen4_exp import Model as Qwen4ExpModel
 from exo.engine.models.qwen3.qwen4_exp import (
     ModelArgs as Qwen4ExpModelArgs,
@@ -156,6 +159,7 @@ FAMILY = ModelFamily(
             model_class=Qwen3_5TextModel,
             tensor_parallel=QwenShardingStrategy,
             fix_pipeline_shard=fix_pipeline_shard,
+            load_media=load_images,
             # As qwen3_next's, with dense layers throughout
             tiny_config={
                 "hidden_size": 32,
@@ -181,6 +185,7 @@ FAMILY = ModelFamily(
             model_class=Qwen3_5MoeModel,
             tensor_parallel=QwenShardingStrategy,
             fix_pipeline_shard=fix_pipeline_shard,
+            load_media=load_images,
             # As qwen3_5's, with a mixture of experts in every layer
             tiny_config={
                 "hidden_size": 32,
@@ -339,8 +344,19 @@ FAMILY = ModelFamily(
             post_load=_attach_ngram_table,
         ),
     ),
-    # mlx-lm has no qwen4_exp or qwen4_moe: the model is in this folder's qwen4_exp.py
+    # qwen3_5 and qwen3_5_moe are mlx-lm's with positions that are given to them, in this
+    # folder's qwen3_5.py. mlx-lm has no qwen4_exp or qwen4_moe: the model is in qwen4_exp.py
     model_classes=(
+        ModelClasses(
+            model_type="qwen3_5",
+            model_class=Qwen3_5TextModel,
+            model_args_class=Qwen3_5ModelArgs,
+        ),
+        ModelClasses(
+            model_type="qwen3_5_moe",
+            model_class=Qwen3_5MoeModel,
+            model_args_class=Qwen3_5MoeModelArgs,
+        ),
         ModelClasses(
             model_type="qwen4_exp",
             model_class=Qwen4ExpModel,

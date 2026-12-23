@@ -2,7 +2,8 @@
 
 Provenance:
 - GatedDeltaNet.__call__ is mlx-lm's, `mlx_lm/models/qwen3_5.py` at 6b572ab1, MIT licence,
-  Copyright (c) 2023-2026 Apple Inc. Copied 2026-12-23.
+  Copyright (c) 2023-2026 Apple Inc. Copied 2026-12-23. The class is this folder's copy of
+  the same file (qwen3_5.py), which is what the loaded model's layers are.
 
 Why. The layer keeps no key or value for a token: it keeps one state, which every token
 decays and writes into, and the last few inputs of its convolution. A cache of it cannot be
@@ -26,7 +27,8 @@ from mlx import nn
 from mlx.nn.layers.distributed import sum_gradients
 from mlx_lm.models.cache import ArraysCache
 from mlx_lm.models.gated_delta import gated_delta_update, normalize_qk
-from mlx_lm.models.qwen3_5 import GatedDeltaNet
+
+from exo.engine.models.qwen3.qwen3_5 import GatedDeltaNet
 
 
 @final
@@ -73,7 +75,7 @@ class GatedDeltaPass:
 
 
 class RewindableGatedDeltaNet(GatedDeltaNet):
-    """mlx-lm's GatedDeltaNet, leaving a GatedDeltaPass on its cache at every pass"""
+    """Qwen3.5's GatedDeltaNet, leaving a GatedDeltaPass on its cache at every pass"""
 
     def __call__(
         self,

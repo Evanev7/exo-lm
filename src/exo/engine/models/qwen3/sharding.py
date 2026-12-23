@@ -6,12 +6,7 @@ from mlx import nn
 from mlx.nn.layers.distributed import shard_linear
 from mlx_lm.models.qwen3 import Model as Qwen3Model
 from mlx_lm.models.qwen3 import TransformerBlock as Qwen3TransformerBlock
-from mlx_lm.models.qwen3_5 import DecoderLayer as Qwen3_5DecoderLayer
-from mlx_lm.models.qwen3_5 import GatedDeltaNet as Qwen3_5GatedDeltaNet
-from mlx_lm.models.qwen3_5 import Model as Qwen3_5TextModel
-from mlx_lm.models.qwen3_5 import Qwen3_5TextModel as Qwen3_5TextModelInner
-from mlx_lm.models.qwen3_5 import SparseMoeBlock as Qwen3_5SparseMoeBlock
-from mlx_lm.models.qwen3_5_moe import Model as Qwen3_5MoeModel
+from mlx_lm.models.qwen3_5 import GatedDeltaNet as MlxLmQwen3_5GatedDeltaNet
 from mlx_lm.models.qwen3_moe import Model as Qwen3MoeModel
 from mlx_lm.models.qwen3_moe import Qwen3MoeDecoderLayer, Qwen3MoeSparseMoeBlock
 from mlx_lm.models.qwen3_next import Model as Qwen3NextModel
@@ -23,6 +18,11 @@ from mlx_lm.models.qwen3_next import (
 from mlx_lm.models.qwen3_next import Qwen3NextModel as Qwen3NextInnerModel
 from mlx_lm.models.qwen3_vl import Model as Qwen3VLModel
 
+from exo.engine.models.qwen3.qwen3_5 import DecoderLayer as Qwen3_5DecoderLayer
+from exo.engine.models.qwen3.qwen3_5 import GatedDeltaNet as LocalQwen3_5GatedDeltaNet
+from exo.engine.models.qwen3.qwen3_5 import Model as Qwen3_5TextModel
+from exo.engine.models.qwen3.qwen3_5 import MoeModel as Qwen3_5MoeModel
+from exo.engine.models.qwen3.qwen3_5 import Qwen3_5TextModel as Qwen3_5TextModelInner
 from exo.engine.models.qwen3.qwen4_exp import DecoderLayer as Qwen4ExpDecoderLayer
 from exo.engine.models.qwen3.qwen4_exp import Model as Qwen4ExpModel
 from exo.engine.models.qwen3.qwen4_exp import (
@@ -35,6 +35,12 @@ from exo.engine.sharding.blocks import CustomMlxLayer, ShardedMoE, replace_layer
 from exo.engine.sharding.pipeline import patch_hybrid_cache
 from exo.engine.sharding.tensor import TensorParallelShardingStrategy
 from exo.types.runner_response import ModelLoadingResponse
+
+# Qwen3.5's mixture of experts is mlx-lm's qwen3_next's
+Qwen3_5SparseMoeBlock = Qwen3NextSparseMoeBlock
+
+# Qwen3.5's, in this folder's qwen3_5.py, and mlx-lm's own, which Qwen4's subclasses
+type Qwen3_5GatedDeltaNet = LocalQwen3_5GatedDeltaNet | MlxLmQwen3_5GatedDeltaNet
 
 
 class QwenShardingStrategy(TensorParallelShardingStrategy):

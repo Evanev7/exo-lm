@@ -19,6 +19,7 @@ from mlx_lm.utils import (
     _get_classes as mlx_lm_get_classes,
 )
 
+from exo.engine.media import MediaModel
 from exo.engine.models.deepseek_v3.family import FAMILY as DEEPSEEK_V3
 from exo.engine.models.deepseek_v4.family import FAMILY as DEEPSEEK_V4
 from exo.engine.models.deepseek_v41.family import FAMILY as DEEPSEEK_V41
@@ -256,6 +257,9 @@ class ServedModel:
     # Whether a prompt keeps its think tags exactly as rendered: its prompt encoder says so,
     # or, for a model rendered through its Jinja chat template, its architecture does
     keeps_think_tags: bool
+    # What it does with a request's media (images); None for a model that takes none
+    # (its architecture's load_media, once the model is loaded)
+    media: MediaModel | None = None
 
 
 def chat_template_of(tokenizer: TokenizerWrapper) -> str | None:

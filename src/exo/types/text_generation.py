@@ -96,6 +96,10 @@ class TextGenerationTaskParams(BaseModel, frozen=True):
     stop: str | list[str] | None = None
     seed: int | None = None
     chat_template_messages: list[dict[str, ChatTemplateValue]] | None = None
+    # The images of the messages, as the base64 data URLs they came as, in the order
+    # their parts are in chat_template_messages (each an `{"type": "image"}` part of a
+    # message's content, for the model's chat template to write its placeholder for)
+    images: list[str] | None = None
     reasoning_effort: ReasoningEffort | None = None
     enable_thinking: bool | None = None
     logprobs: bool = False

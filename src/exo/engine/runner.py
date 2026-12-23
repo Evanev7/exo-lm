@@ -5,6 +5,7 @@ All of it runs on one thread, the one that loaded the model (MLX's streams belon
 Requests reach it through the Mailbox; replies leave through the engine's `emit`.
 """
 
+import dataclasses
 import fcntl
 import os
 import sys
@@ -182,6 +183,11 @@ def load_engine(
         logger.info(
             f"Drafter {spec.drafter_path.name}: up to {draft_tokens} tokens a step"
         )
+    architecture = served.architecture
+    if architecture is not None and architecture.load_media is not None:
+        media = architecture.load_media(model, spec.model_path, group)
+        served = dataclasses.replace(served, media=media)
+        logger.info(f"Images: {media is not None}")
     engine = BatchGenerator(
         model=model,
         drafter=drafter,

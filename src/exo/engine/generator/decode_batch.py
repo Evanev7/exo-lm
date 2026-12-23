@@ -55,6 +55,10 @@ class _Row:
     tokens: deque[int]
     # What drafts its next tokens, if anything does: it has observed what its cache holds
     drafter: DraftSession | None = None
+    # What its rotary positions are behind its cache's by: zero, until its prompt has an
+    # image in a model that gives an image's tokens positions of their own
+    # (Qwen: exo.engine.models.qwen3.qwen3_5)
+    position_gap: int = 0
     generated: int = 0
     drafts: DraftCounts = field(default_factory=DraftCounts)
 
@@ -187,13 +191,16 @@ class DecodeBatch:
         max_tokens: int,
         history: int | None,
         drafter: DraftSession | None = None,
+        position_gap: int = 0,
     ) -> int:
         """A sequence joins: its cache holds its prompt but for `last_tokens`, which the
         batch's next steps feed it along with the other rows' sampled tokens, so that joining
         costs no forward pass of its own. Returns the uid its steps will carry.
 
         `history` is how many of its last tokens its logits processors read (None: all).
-        `drafter` has observed the tokens its cache holds."""
+        `drafter` has observed the tokens its cache holds.
+        `position_gap` is added to its cache's positions for the positions its tokens are
+        rotated by, to its end."""
         row = _Row(
             self.new_uid(),
             sampler,
@@ -203,6 +210,7 @@ class DecodeBatch:
             prompt_steps=len(last_tokens),
             tokens=deque(maxlen=history),
             drafter=drafter,
+            position_gap=position_gap,
         )
         merged: list[Any] = []
         for entry in cast(list[Any], cache):
@@ -381,7 +389,7 @@ class DecodeBatch:
         before = copy.deepcopy(self._cache)
         entries = _entries(self._cache)
         trimmable = [entry.is_trimmable() for entry in entries]
-        logits = self.model(mx.array([fed], dtype=inputs.dtype), cache=self._cache)[0]
+        logits = self._run(mx.array([fed], dtype=inputs.dtype), self._cache, [row])[0]
         hidden = self._hidden()
         sampled, logprobs = self._sample_after_each(row, logits, drafts)
         ranked = _top_k(logprobs, sampled) if want_top_k else None
@@ -415,7 +423,7 @@ class DecodeBatch:
                 # Back to before the pass, and through the tokens that stood again
                 self._cache = before
                 again = mx.array([fed[: accepted + 1]], dtype=inputs.dtype)
-                mx.eval(self.model(again, cache=self._cache))
+                mx.eval(self._run(again, self._cache, [row]))
         mx.eval(*_lazy_cache_metadata(self._cache))
 
         self._tokens = sampled[accepted : accepted + 1]
@@ -472,12 +480,24 @@ class DecodeBatch:
         rows = mx.array(keep)
         self._tokens, self._logprobs = self._tokens[rows], self._logprobs[rows]
 
+    def _run(self, tokens: mx.array, cache: list[Any], rows: list[_Row]) -> mx.array:
+        """The model's logits on the rows' next tokens, `[rows, tokens]`, at the positions
+        they have."""
+        # Only when a row has one: a batch of rows without is the call it always was
+        if not any(row.position_gap for row in rows):
+            return self.model(tokens, cache=cache)
+        # Of a model that takes one, as a row can only have a gap in such a model
+        positioned = cast(Any, self.model)
+        gaps = mx.array([row.position_gap for row in rows])
+        logits: mx.array = positioned(tokens, cache=cache, position_gap=gaps)
+        return logits
+
     def _forward(
         self, inputs: mx.array, cache: list[Any], rows: list[_Row]
     ) -> tuple[mx.array, mx.array]:
         """Run the rows' tokens through the model and sample each row's next: the sampled
         tokens and the log-probs they were sampled from, neither evaluated yet."""
-        logits = self.model(inputs[:, None], cache=cache)[:, -1, :]
+        logits = self._run(inputs[:, None], cache, rows)[:, -1, :]
         if any(row.logits_processors for row in rows):
             processed: list[mx.array] = []
             for i, row in enumerate(rows):
