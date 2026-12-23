@@ -58,6 +58,10 @@ class ModelSpec(FrozenModel):
     context_length: int = 0
     trust_remote_code: bool = True
     sampling_defaults: SamplingDefaults = SamplingDefaults()
+    # A drafter for the model (exo.engine.drafters), and the most tokens it is asked for at
+    # a step; None for as many as it was made to draft
+    drafter_path: Path | None = None
+    draft_tokens: int | None = None
 
     # This rank, of the world_size the model is split across
     device_rank: int = 0

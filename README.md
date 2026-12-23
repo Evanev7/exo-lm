@@ -40,6 +40,20 @@ ring, each talking only to rank - 1 and rank + 1, instead of as a mesh. Add
 Over TCP instead, give every rank's address with `--ring-hosts`, and with `--ring-source-ip`
 the local address a rank connects to the next one from, if the OS would pick the wrong one.
 
+With `--drafter`, a drafter made for the model proposes a request's next tokens and the model
+checks several of them in one pass: the same answer, sooner.
+
+```
+exo-lm mlx-community/Qwen3.6-35B-A3B-4bit --drafter mlx-community/Qwen3.6-35B-A3B-DFlash2-4bit
+```
+
+The drafter is a directory or a Hugging Face id already in the cache, as the model is. DFlash
+and DFlash 2 drafters load, beside any model whose layers pass one hidden state a token. The
+model's own sampler picks every token, from the distribution it has without a drafter; on real
+weights a greedy answer can still part from the undrafted one where two tokens are nearly
+tied, as it can between one rank and two. A request drafts while it generates alone, and the
+model must be on one rank. `--draft-tokens` sets how many tokens are drafted at a step.
+
 Start-up and prefill progress is at `<uds>.metrics` (or the port after `--port`):
 
 ```

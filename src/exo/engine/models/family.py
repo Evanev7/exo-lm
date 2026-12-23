@@ -11,6 +11,7 @@ from typing import Any, Literal, final
 from mlx import nn
 from mlx_lm.tokenizer_utils import TokenizerWrapper
 
+from exo.engine.models.taps import Taps
 from exo.engine.sharding.pipeline import (
     PipelineParallel,
     PipelineShardFixup,
@@ -148,6 +149,12 @@ class Architecture:
     # its comment says why. tests/test_batching.py then adds one row that crosses it in
     # the batch, so that only this architecture's tests pay for the longer row.
     tiny_late_threshold: int | None = None
+    # What a drafter may read of a loaded model of it, by name: for each, the getter of that
+    # part of the model (exo.engine.models.taps). Empty for an architecture no drafter is
+    # loaded for. Those whose layers pass several hyper-connection streams between them
+    # offer nothing yet: a drafter for them reads something other than one hidden state a
+    # token, which is a tap still to be named.
+    taps: Taps = field(default_factory=dict[str, Callable[[nn.Module], Any]])
     tensor_parallel: type[TensorParallelShardingStrategy] | None = None
     fix_pipeline_shard: PipelineShardFixup | None = None
     # Replaces the generic pipeline split (PipelineFirstLayer / PipelineLastLayer around the

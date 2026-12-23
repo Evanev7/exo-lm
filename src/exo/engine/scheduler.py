@@ -17,10 +17,12 @@ from mlx_lm.tokenizer_utils import TokenizerWrapper
 
 from exo.engine.cache import KVPrefixCache
 from exo.engine.context_length import RequestRefusedError
+from exo.engine.drafters.drafter import Drafter
 from exo.engine.generator.batch_generate import ExoBatchGenerator, warmup_inference
 from exo.engine.generator.generate import PrefillCancelled
 from exo.engine.model_output_parsers import apply_all_parsers, map_responses_to_chunks
 from exo.engine.models.registry import ServedModel
+from exo.engine.models.taps import LayerOutputs
 from exo.engine.ranks import Mailbox
 from exo.engine.tool_parsers import ToolParser
 from exo.engine.types import Model
@@ -91,6 +93,10 @@ class BatchGenerator:
     check_for_cancel_every: int = 50
     # The most requests generating at once; the rest wait their turn
     max_concurrent: int = 8
+    # What drafts the requests' next tokens, and the most it is asked for at a step
+    drafter: Drafter | None = None
+    hidden_states: LayerOutputs | None = None
+    draft_tokens: int = 0
 
     # Requests every rank has, in the order every rank starts them
     _queue: deque[TextGeneration] = field(default_factory=deque, init=False)
@@ -113,6 +119,9 @@ class BatchGenerator:
             group=self.group,
             kv_prefix_cache=self.kv_prefix_cache,
             context_length=self.context_length,
+            drafter=self.drafter,
+            hidden_states=self.hidden_states,
+            draft_tokens=self.draft_tokens,
         )
 
     @property

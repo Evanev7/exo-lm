@@ -19,6 +19,10 @@ from exo.engine.models.minimax.sharding import (
     MiniMaxM3ShardingStrategy,
     MiniMaxShardingStrategy,
 )
+from exo.engine.models.taps import (
+    DEFAULT_TAPS,
+    LANGUAGE_MODEL_TAPS,
+)
 
 FAMILY = ModelFamily(
     name="minimax",
@@ -29,6 +33,7 @@ FAMILY = ModelFamily(
         # Also minimax_m2, which mlx-lm loads as minimax.
         Architecture(
             model_type="minimax",
+            taps=DEFAULT_TAPS,
             model_class=MiniMaxModel,
             tensor_parallel=MiniMaxShardingStrategy,
             tiny_config={
@@ -53,6 +58,7 @@ FAMILY = ModelFamily(
         # loaded. Every layer keeps its own KV cache, so a pipeline split needs no fixup.
         Architecture(
             model_type="minimax_m3_vl",
+            taps=LANGUAGE_MODEL_TAPS,
             model_class=MiniMaxM3Model,
             tensor_parallel=MiniMaxM3ShardingStrategy,
             # A dense layer before the mixtures of experts, and every other layer's

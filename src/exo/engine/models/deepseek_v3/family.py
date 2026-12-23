@@ -10,6 +10,9 @@ from exo.engine.models.family import (
     OutputParser,
     PromptEncoder,
 )
+from exo.engine.models.taps import (
+    DEFAULT_TAPS,
+)
 
 # DSML tool calls after the thinking block. Only for DeepSeek V3.2's own model_type: GLM-5's
 # mlx-lm class subclasses V3.2's, but GLM-5 writes its tool calls in its own format.
@@ -26,6 +29,7 @@ FAMILY = ModelFamily(
         # Also Kimi K2, whose model_type kimi_k2 mlx-lm loads as deepseek_v3.
         Architecture(
             model_type="deepseek_v3",
+            taps=DEFAULT_TAPS,
             model_class=DeepseekV3Model,
             tensor_parallel=DeepSeekShardingStrategy,
             pipeline_layer_count="num_layers",
@@ -55,6 +59,7 @@ FAMILY = ModelFamily(
         ),
         Architecture(
             model_type="deepseek_v32",
+            taps=DEFAULT_TAPS,
             model_class=DeepseekV32Model,
             tensor_parallel=DeepSeekShardingStrategy,
             pipeline_layer_count="num_layers",

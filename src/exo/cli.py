@@ -76,6 +76,8 @@ class Args(argparse.Namespace):
     repetition_penalty: float | None
     presence_penalty: float | None
     frequency_penalty: float | None
+    drafter: str | None
+    draft_tokens: int | None
     max_concurrent: int
     idle_sync_ms: float
     stall_timeout: float
@@ -178,6 +180,22 @@ def parse_args(argv: list[str]) -> Args:
         action=argparse.BooleanOptionalAction,
         default=True,
         help="let the tokenizer run code from the model's directory (default: yes)",
+    )
+
+    drafting = parser.add_argument_group(
+        "drafting",
+        "A drafter proposes a request's next tokens and the model checks several of them in one pass: the same tokens, sooner. For a request generating alone, on one rank",
+    )
+    drafting.add_argument(
+        "--drafter",
+        metavar="DRAFTER",
+        help="a drafter made for the model (DFlash, DFlash 2): a directory, or a Hugging Face id that is already in the Hugging Face cache",
+    )
+    drafting.add_argument(
+        "--draft-tokens",
+        type=int,
+        metavar="N",
+        help="the most tokens drafted at a step (default: as many as the drafter was made for)",
     )
 
     sampling = parser.add_argument_group(
@@ -336,9 +354,22 @@ def build_spec(args: Args, world_size: int) -> tuple[ModelSpec, dict[str, object
     elif args.layers is not None:
         raise UsageError("--layers is for pipeline sharding across several ranks")
 
+    drafter_path: Path | None = None
+    if args.drafter is not None:
+        if world_size > 1:
+            raise UsageError("--drafter is for a model on one rank")
+        _, drafter_path = resolve_model(args.drafter)
+    if args.draft_tokens is not None:
+        if args.drafter is None:
+            raise UsageError("--draft-tokens needs --drafter")
+        if args.draft_tokens < 1:
+            raise UsageError("--draft-tokens must be at least 1")
+
     spec = ModelSpec(
         model_id=model_id,
         model_path=model_path,
+        drafter_path=drafter_path,
+        draft_tokens=args.draft_tokens,
         n_layers=n_layers,
         storage_size=weights_size(model_path),
         context_length=args.context_length,

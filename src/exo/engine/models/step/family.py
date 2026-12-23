@@ -5,6 +5,9 @@ from exo.engine.models.step.sharding import (
     Step35ShardingStrategy,
     fix_pipeline_shard,
 )
+from exo.engine.models.taps import (
+    DEFAULT_TAPS,
+)
 
 FAMILY = ModelFamily(
     name="step",
@@ -12,6 +15,7 @@ FAMILY = ModelFamily(
     architectures=(
         Architecture(
             model_type="step3p5",
+            taps=DEFAULT_TAPS,
             model_class=Step35Model,
             tensor_parallel=Step35ShardingStrategy,
             fix_pipeline_shard=fix_pipeline_shard,

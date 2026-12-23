@@ -12,6 +12,9 @@ from exo.engine.models.inkling.model import Model as InklingModel
 from exo.engine.models.inkling.model import ModelArgs as InklingModelArgs
 from exo.engine.models.inkling.parser import parse_inkling
 from exo.engine.models.inkling.sharding import InklingShardingStrategy
+from exo.engine.models.taps import (
+    DEFAULT_TAPS,
+)
 
 
 def _keep_messages(_messages: list[dict[str, object]]) -> None:
@@ -30,6 +33,7 @@ FAMILY = ModelFamily(
     architectures=(
         Architecture(
             model_type="inkling_mm_model",
+            taps=DEFAULT_TAPS,
             model_class=InklingModel,
             tensor_parallel=InklingShardingStrategy,
             # A dense layer before the mixtures of experts, and sliding-window layers

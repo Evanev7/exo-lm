@@ -17,6 +17,9 @@ from exo.engine.models.llama.sharding import (
     LlamaShardingStrategy,
     Ministral3ShardingStrategy,
 )
+from exo.engine.models.taps import (
+    DEFAULT_TAPS,
+)
 
 # Llama 3's: the eos_token_id of the checkpoints' config.json and generation_config.json.
 # tokenizer_config.json names only <|eot_id|>. <|eom_id|> ends a message that hands over to
@@ -40,6 +43,7 @@ FAMILY = ModelFamily(
         # Also mistral and iquestcoder, which mlx-lm loads as llama.
         Architecture(
             model_type="llama",
+            taps=DEFAULT_TAPS,
             model_class=LlamaModel,
             tensor_parallel=LlamaShardingStrategy,
             tiny_config={
@@ -69,6 +73,7 @@ FAMILY = ModelFamily(
         ),
         Architecture(
             model_type="ministral3",
+            taps=DEFAULT_TAPS,
             model_class=Ministral3Model,
             tensor_parallel=Ministral3ShardingStrategy,
             tiny_config={

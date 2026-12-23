@@ -20,11 +20,14 @@ from loguru import logger
 
 from exo.engine.cache import KVPrefixCache
 from exo.engine.context_length import read_model_context_length
+from exo.engine.drafters.drafter import Drafter
+from exo.engine.drafters.registry import load_drafter
 from exo.engine.models.registry import (
     checkpoint_model_type,
     family_for_model_type,
     identify,
 )
+from exo.engine.models.taps import LayerOutputs
 from exo.engine.progress import progress
 from exo.engine.ranks import Mailbox
 from exo.engine.scheduler import BatchGenerator, Emit
@@ -161,8 +164,24 @@ def load_engine(
     served = identify(
         family, model, tokenizer, model_type=model_type, model_id=spec.model_id
     )
+    drafter: Drafter | None = None
+    hidden_states: LayerOutputs | None = None
+    draft_tokens = 0
+    if spec.drafter_path is not None:
+        drafter, hidden_states = load_drafter(
+            spec.drafter_path, model, served.architecture
+        )
+        draft_tokens = (
+            drafter.draft_tokens if spec.draft_tokens is None else spec.draft_tokens
+        )
+        logger.info(
+            f"Drafter {spec.drafter_path.name}: up to {draft_tokens} tokens a step"
+        )
     engine = BatchGenerator(
         model=model,
+        drafter=drafter,
+        hidden_states=hidden_states,
+        draft_tokens=draft_tokens,
         tokenizer=tokenizer,
         group=group,
         tool_parser=tool_parser,

@@ -5,6 +5,9 @@ from exo.engine.models.mistral_large4.sharding import (
     MistralLarge4ShardingStrategy,
     pipeline_parallel,
 )
+from exo.engine.models.taps import (
+    DEFAULT_TAPS,
+)
 
 # exo's mlx-lm has no mistral_large4 model: model.py is a port of Hugging Face
 # transformers', laid out as mlx-lm's (unmerged) port is, so that the mlx-community
@@ -21,6 +24,7 @@ FAMILY = ModelFamily(
     architectures=(
         Architecture(
             model_type="mistral_large4",
+            taps=DEFAULT_TAPS,
             model_class=Model,
             tensor_parallel=MistralLarge4ShardingStrategy,
             pipeline_parallel=pipeline_parallel,

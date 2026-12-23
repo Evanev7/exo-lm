@@ -5,6 +5,9 @@ from exo.engine.models.laguna.sharding import (
     LagunaShardingStrategy,
     fix_pipeline_shard,
 )
+from exo.engine.models.taps import (
+    DEFAULT_TAPS,
+)
 
 # Tool calls (<tool_call>name<arg_key>..</arg_key><arg_value>..</arg_value></tool_call>) go
 # through mlx-lm's glm47 parser, which mlx-lm picks from the chat template. Reasoning is
@@ -24,6 +27,7 @@ FAMILY = ModelFamily(
     architectures=(
         Architecture(
             model_type="laguna",
+            taps=DEFAULT_TAPS,
             model_class=LagunaModel,
             tensor_parallel=LagunaShardingStrategy,
             fix_pipeline_shard=fix_pipeline_shard,

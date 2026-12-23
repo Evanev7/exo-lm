@@ -2,6 +2,18 @@ from mlx_lm.models.gemma4 import Model as Gemma4Model
 
 from exo.engine.models.family import Architecture, EosRule, ModelFamily
 from exo.engine.models.gemma.sharding import Gemma4ShardingStrategy, pipeline_parallel
+from exo.engine.models.taps import (
+    EMBEDDING_SCALE,
+    LANGUAGE_MODEL_TAPS,
+    Taps,
+)
+
+# What a drafter may read of the loaded model (exo.engine.models.taps): Gemma scales its
+# embedding
+_TAPS: Taps = {
+    **LANGUAGE_MODEL_TAPS,
+    EMBEDDING_SCALE: lambda m: m.language_model.model.embed_scale,
+}
 
 FAMILY = ModelFamily(
     name="gemma",
@@ -13,6 +25,7 @@ FAMILY = ModelFamily(
     architectures=(
         Architecture(
             model_type="gemma4",
+            taps=_TAPS,
             model_class=Gemma4Model,
             tensor_parallel=Gemma4ShardingStrategy,
             # Refuses a split across ranks (see pipeline_parallel).

@@ -3,8 +3,14 @@
 A request joins once its prompt is in its cache but for its last tokens (exo.engine.generator.
 batch_generate does that, one request at a time), and leaves when it ends. The caches do the
 hard part: mlx-lm's cache classes merge a sequence's cache into a batch's, and filter rows out.
+
+A sequence with a drafter (exo.engine.drafters), while it is alone in the batch, takes several
+tokens a step: the model is run on its next token and the drafter's guesses at those after
+it, and each guess stands for as long as it is the token the sequence's own sampler picks.
+The cache then goes back to the last guess that stood.
 """
 
+import copy
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -12,6 +18,8 @@ from typing import Any, Literal, cast
 
 import mlx.core as mx
 
+from exo.engine.drafters.drafter import DraftSession
+from exo.engine.models.taps import LayerOutputs
 from exo.engine.types import KVCacheType, Model
 
 _TOP_K = 20
@@ -21,6 +29,16 @@ Sampler = Callable[[mx.array], mx.array]
 LogitsProcessor = Callable[[mx.array, mx.array], mx.array]
 # The top _TOP_K token ids and their log-probs, best first, and the sampled token's log-prob
 TopK = tuple[list[int], list[float], float]
+
+
+@dataclass
+class DraftCounts:
+    """How a sequence's drafting went: the steps that checked drafts, the tokens drafted
+    and those of them the model's sampler agreed with."""
+
+    steps: int = 0
+    drafted: int = 0
+    accepted: int = 0
 
 
 @dataclass(eq=False)
@@ -35,7 +53,10 @@ class _Row:
     prompt_steps: int
     # The last tokens in its cache (those the logits processors read), of those it was fed
     tokens: deque[int]
+    # What drafts its next tokens, if anything does: it has observed what its cache holds
+    drafter: DraftSession | None = None
     generated: int = 0
+    drafts: DraftCounts = field(default_factory=DraftCounts)
 
 
 @dataclass(frozen=True)
@@ -69,10 +90,37 @@ def _lazy_cache_metadata(cache: list[object]) -> list[mx.array]:
     return arrays
 
 
+def _top_k(
+    logprobs: mx.array, sampled: mx.array
+) -> tuple[mx.array, mx.array, mx.array]:
+    """For each row of log-probs: its top _TOP_K token ids and their log-probs, best first,
+    and the log-prob of the row's sampled token. Not evaluated."""
+    k = min(_TOP_K, logprobs.shape[1])
+    indices = mx.argpartition(-logprobs, k, axis=1)[:, :k]
+    values = mx.take_along_axis(logprobs, indices, axis=1)
+    order = mx.argsort(-values, axis=1)
+    indices = mx.take_along_axis(indices, order, axis=1)
+    values = mx.take_along_axis(values, order, axis=1)
+    selected = logprobs[mx.arange(logprobs.shape[0]), sampled]
+    return indices, values, selected
+
+
+def _top_k_row(top_k: tuple[object, mx.array, mx.array, mx.array], at: int) -> TopK:
+    return (
+        cast(list[int], top_k[1][at].tolist()),
+        cast(list[float], top_k[2][at].tolist()),
+        float(top_k[3][at].item()),
+    )
+
+
 @dataclass(eq=False)
 class DecodeBatch:
     model: Model
     stop_tokens: frozenset[int]
+    # The most tokens a sequence's drafter is asked for at a step; 0 for no drafting
+    draft_tokens: int = 0
+    # The hidden states the sequences' drafters read of the model's forward passes, if any
+    hidden_states: LayerOutputs | None = None
 
     _rows: list[_Row] = field(default_factory=list, init=False)
     # The rows' caches, batched: mlx-lm's batch cache classes, which have no common type
@@ -86,6 +134,8 @@ class DecodeBatch:
         default=None, init=False
     )
     _cancelled: set[int] = field(default_factory=set, init=False)
+    # By uid, for the sequences in the batch that have a drafter
+    _draft_counts: dict[int, DraftCounts] = field(default_factory=dict, init=False)
     _next_uid: int = field(default=0, init=False)
     _steps: int = field(default=0, init=False)
 
@@ -100,12 +150,14 @@ class DecodeBatch:
         logits_processors: list[LogitsProcessor],
         max_tokens: int,
         history: int | None,
+        drafter: DraftSession | None = None,
     ) -> int:
         """A sequence joins: its cache holds its prompt but for `last_tokens`, which the
         batch's next steps feed it along with the other rows' sampled tokens, so that joining
         costs no forward pass of its own. Returns the uid its steps will carry.
 
-        `history` is how many of its last tokens its logits processors read (None: all)."""
+        `history` is how many of its last tokens its logits processors read (None: all).
+        `drafter` has observed the tokens its cache holds."""
         row = _Row(
             self.new_uid(),
             sampler,
@@ -114,6 +166,7 @@ class DecodeBatch:
             prompt=last_tokens[1:],
             prompt_steps=len(last_tokens),
             tokens=deque(maxlen=history),
+            drafter=drafter,
         )
         merged: list[Any] = []
         for entry in cast(list[Any], cache):
@@ -132,7 +185,14 @@ class DecodeBatch:
                 [self._tokens, first.astype(self._tokens.dtype)]
             )
         self._rows.append(row)
+        if drafter is not None:
+            self._draft_counts[row.uid] = row.drafts
         return row.uid
+
+    def take_draft_counts(self, uid: int) -> DraftCounts | None:
+        """How the sequence's drafting went so far, if it has a drafter. The batch then
+        forgets it: for a sequence that has ended."""
+        return self._draft_counts.pop(uid, None)
 
     def new_uid(self) -> int:
         """A uid no sequence of this batch has or will have: for a request that ends without
@@ -154,7 +214,10 @@ class DecodeBatch:
         if inputs is None:
             return []
         rows = self._rows
+        if self._drafts_this_step():
+            return self._draft_step(rows[0], want_top_k)
         sampled, self._logprobs = self._forward(inputs, self._cache, rows)
+        hidden = self._hidden()
         # A row still in its prompt is fed the prompt's next token, whatever was sampled
         prompted = [i for i, row in enumerate(rows) if row.prompt]
         if prompted:
@@ -165,13 +228,7 @@ class DecodeBatch:
         self._top_k = None
         lazy: list[mx.array] = _lazy_cache_metadata(self._cache)
         if want_top_k:
-            k = min(_TOP_K, self._logprobs.shape[1])
-            indices = mx.argpartition(-self._logprobs, k, axis=1)[:, :k]
-            values = mx.take_along_axis(self._logprobs, indices, axis=1)
-            order = mx.argsort(-values, axis=1)
-            indices = mx.take_along_axis(indices, order, axis=1)
-            values = mx.take_along_axis(values, order, axis=1)
-            selected = self._logprobs[mx.arange(len(rows)), sampled]
+            indices, values, selected = _top_k(self._logprobs, sampled)
             self._top_k = ([row.uid for row in rows], indices, values, selected)
             lazy += [indices, values, selected]
         mx.async_eval(sampled, self._logprobs, *lazy)
@@ -182,33 +239,24 @@ class DecodeBatch:
         for i, (row, token) in enumerate(
             zip(rows, cast(list[int], inputs.tolist()), strict=True)
         ):
-            row.tokens.append(token)
             if row.uid in self._cancelled:
                 self._cancelled.discard(row.uid)
                 continue
+            if row.drafter is not None:
+                row.drafter.observe([token], None if hidden is None else hidden[i])
             if row.prompt_steps:
+                row.tokens.append(token)
                 row.prompt_steps -= 1
                 keep.append(i)
                 continue
             # A row that reports has been through a forward pass: it has log-probs
             assert logprobs is not None
-            row.generated += 1
-            finish_reason: Literal["stop", "length"] | None = None
-            if row.generated >= row.max_tokens:
-                finish_reason = "length"
-            if token in self.stop_tokens:
-                finish_reason = "stop"
-            if finish_reason is None:
-                keep.append(i)
             row_top_k: TopK | None = None
             if top_k is not None and row.uid in top_k[0]:
-                at = top_k[0].index(row.uid)
-                row_top_k = (
-                    cast(list[int], top_k[1][at].tolist()),
-                    cast(list[float], top_k[2][at].tolist()),
-                    float(top_k[3][at].item()),
-                )
-            steps.append(Step(row.uid, token, logprobs[i], row_top_k, finish_reason))
+                row_top_k = _top_k_row(top_k, top_k[0].index(row.uid))
+            steps.append(self._report(row, token, logprobs[i], row_top_k))
+            if steps[-1].finish_reason is None:
+                keep.append(i)
 
         if len(keep) < len(rows):
             self._keep(keep)
@@ -216,6 +264,140 @@ class DecodeBatch:
         if self._steps % _CLEAR_CACHE_EVERY_STEPS == 0:
             mx.clear_cache()
         return steps
+
+    def _report(
+        self, row: _Row, token: int, logprobs: mx.array, top_k: TopK | None
+    ) -> Step:
+        """The row's next generated token, which its cache has taken or is taking: whether
+        it ends the sequence."""
+        row.tokens.append(token)
+        row.generated += 1
+        finish_reason: Literal["stop", "length"] | None = None
+        if row.generated >= row.max_tokens:
+            finish_reason = "length"
+        if token in self.stop_tokens:
+            finish_reason = "stop"
+        return Step(row.uid, token, logprobs, top_k, finish_reason)
+
+    def _hidden(self) -> mx.array | None:
+        """What the layers the drafters read left in the forward pass just made, [rows,
+        tokens, layers, hidden]"""
+        return None if self.hidden_states is None else self.hidden_states.last()
+
+    def _drafts_this_step(self) -> bool:
+        """Whether this step checks a drafter's tokens: for a sequence alone in the batch,
+        past its prompt, that has a drafter."""
+        if self.draft_tokens <= 0 or len(self._rows) != 1:
+            return False
+        row = self._rows[0]
+        return (
+            row.drafter is not None
+            and row.prompt_steps == 0
+            and row.uid not in self._cancelled
+        )
+
+    def _draft_step(self, row: _Row, want_top_k: bool) -> list[Step]:
+        """A step of a sequence with a drafter, alone in the batch: its next token, and as
+        many of the drafter's after it as the row's own sampler agrees with.
+
+        The model takes the next token and the drafts in one pass, which gives the row's
+        distribution after each of them. The row samples from each in turn: while what it
+        samples is the draft that was fed next, that draft is the row's token (it is the
+        token the sampler picked, from the distribution the model gives without a drafter),
+        and the first sample that differs is the row's next token in the draft's place.
+        The cache then holds drafts the row refused, and goes back to before them.
+        """
+        assert self._tokens is not None and self._logprobs is not None
+        assert row.drafter is not None
+        inputs, top_k = self._tokens, self._top_k
+        mx.eval(inputs, self._logprobs)
+        next_token = int(inputs.item())
+        first_top_k: TopK | None = None
+        if top_k is not None and row.uid in top_k[0]:
+            first_top_k = _top_k_row(top_k, top_k[0].index(row.uid))
+        steps = [self._report(row, next_token, self._logprobs[0], first_top_k)]
+        if steps[0].finish_reason is not None:
+            self._keep([])
+            return steps
+
+        drafts = row.drafter.draft(
+            next_token, min(self.draft_tokens, row.max_tokens - row.generated)
+        )
+        fed = [next_token, *drafts]
+        # Before the pass: the caches that cannot go back a few tokens go back to this
+        before = copy.deepcopy(self._cache)
+        trimmable = all(entry.is_trimmable() for entry in self._cache)
+        logits = self.model(mx.array([fed], dtype=inputs.dtype), cache=self._cache)[0]
+        hidden = self._hidden()
+        sampled, logprobs = self._sample_after_each(row, logits, drafts)
+        ranked = _top_k(logprobs, sampled) if want_top_k else None
+        mx.eval(sampled, logprobs, *(ranked or ()))
+        picks = cast(list[int], sampled.tolist())
+        accepted = 0
+        while accepted < len(drafts) and picks[accepted] == drafts[accepted]:
+            accepted += 1
+        row.drafts.steps += 1
+        row.drafts.drafted += len(drafts)
+        row.drafts.accepted += accepted
+
+        row.drafter.observe(
+            fed[: accepted + 1], None if hidden is None else hidden[0, : accepted + 1]
+        )
+        for at in range(accepted):
+            row_top_k = None if ranked is None else _top_k_row((None, *ranked), at)
+            steps.append(self._report(row, drafts[at], logprobs[at], row_top_k))
+            if steps[-1].finish_reason is not None:
+                self._keep([])
+                return steps
+
+        refused = len(drafts) - accepted
+        if refused:
+            if trimmable and all(entry.is_trimmable() for entry in self._cache):
+                for entry in self._cache:
+                    entry.trim(refused)
+            else:
+                # Back to before the pass, and through the tokens that stood again
+                self._cache = before
+                again = mx.array([fed[: accepted + 1]], dtype=inputs.dtype)
+                mx.eval(self.model(again, cache=self._cache))
+        mx.eval(*_lazy_cache_metadata(self._cache))
+
+        self._tokens = sampled[accepted : accepted + 1]
+        self._logprobs = logprobs[accepted : accepted + 1]
+        self._top_k = None
+        if ranked is not None:
+            indices, values, selected = (
+                array[accepted : accepted + 1] for array in ranked
+            )
+            self._top_k = ([row.uid], indices, values, selected)
+        self._steps += 1
+        if self._steps % _CLEAR_CACHE_EVERY_STEPS == 0:
+            mx.clear_cache()
+        return steps
+
+    def _sample_after_each(
+        self, row: _Row, logits: mx.array, drafts: list[int]
+    ) -> tuple[mx.array, mx.array]:
+        """The row's sample after its next token and after each draft, taking the drafts
+        before it as its tokens, and the log-probs each was sampled from; neither
+        evaluated. `logits` is the model's on the next token and the drafts."""
+        processed: list[mx.array] = []
+        for at in range(len(drafts) + 1):
+            position = logits[at : at + 1]
+            if row.logits_processors:
+                # row.tokens ends with the next token: it was reported before the pass
+                tokens = mx.array([*row.tokens, *drafts[:at]])
+                for processor in row.logits_processors:
+                    position = processor(tokens, position)
+            processed.append(position)
+        # In float32, as _forward
+        logits = mx.concatenate(processed, axis=0).astype(mx.float32)
+        logprobs = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
+        sampled = mx.concatenate(
+            [row.sampler(logprobs[at : at + 1]) for at in range(len(drafts) + 1)],
+            axis=0,
+        )
+        return sampled, logprobs
 
     def _keep(self, keep: list[int]) -> None:
         """Only these rows go on."""

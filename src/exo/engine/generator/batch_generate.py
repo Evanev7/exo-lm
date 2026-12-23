@@ -33,6 +33,7 @@ from exo.engine.cache import (
 )
 from exo.engine.constants import DEFAULT_TOP_LOGPROBS, MAX_TOKENS
 from exo.engine.context_length import RequestRefusedError, check_context_length
+from exo.engine.drafters.drafter import Drafter, DraftSession
 from exo.engine.generator.decode_batch import DecodeBatch
 from exo.engine.generator.generate import (
     ban_token_ids,
@@ -45,6 +46,7 @@ from exo.engine.generator.generate import (
     split_at_stop,
 )
 from exo.engine.models.registry import ServedModel
+from exo.engine.models.taps import LayerOutputs
 from exo.engine.progress import progress
 from exo.engine.types import KVCacheType, Model
 from exo.engine.utils_mlx import (
@@ -171,6 +173,12 @@ class ExoBatchGenerator:
     # How many tokens each chunk of a scored prefill takes; None for as many as fit
     # (scored_prefill_step)
     scored_prefill_chunk: int | None = None
+    # What drafts the requests' next tokens, the hidden states it reads of the model's
+    # passes, and the most tokens it is asked for at a step (0 for no drafting): a request
+    # alone in the batch then takes several tokens a step
+    drafter: Drafter | None = None
+    hidden_states: LayerOutputs | None = None
+    draft_tokens: int = 0
 
     _batch: DecodeBatch = field(init=False)
     _active_tasks: dict[int, _EngineTask] = field(default_factory=dict, init=False)
@@ -181,8 +189,13 @@ class ExoBatchGenerator:
     )
 
     def __post_init__(self) -> None:
+        if self.drafter is not None and self.group is not None:
+            raise ValueError("A drafter is for a model on one rank")
         self._batch = DecodeBatch(
-            self.model, frozenset(eos_ids_from_tokenizer(self.tokenizer))
+            self.model,
+            frozenset(eos_ids_from_tokenizer(self.tokenizer)),
+            draft_tokens=self.draft_tokens if self.drafter is not None else 0,
+            hidden_states=self.hidden_states,
         )
 
     @property
@@ -254,16 +267,32 @@ class ExoBatchGenerator:
             if on_prefill_progress is not None:
                 on_prefill_progress(processed, total, prefix_hit_length)
 
-        _prefill_tps, _prefill_tokens, cache_snapshots = prefill(
-            self.model,
-            self.tokenizer,
-            sampler,
-            prompt_tokens[:-1],
-            cache,
-            self.group,
-            report_prefill,
-            distributed_prompt_progress_callback,
-        )
+        if self.drafter is not None and self.hidden_states is not None:
+            # The prefill's passes run two tokens past what the cache keeps
+            history = self.drafter.history
+            self.hidden_states.record(None if history is None else history + 2)
+        try:
+            _prefill_tps, _prefill_tokens, cache_snapshots = prefill(
+                self.model,
+                self.tokenizer,
+                sampler,
+                prompt_tokens[:-1],
+                cache,
+                self.group,
+                report_prefill,
+                distributed_prompt_progress_callback,
+            )
+        finally:
+            recorded = (
+                (None, 0)
+                if self.drafter is None or self.hidden_states is None
+                else self.hidden_states.recorded()
+            )
+        draft_session: DraftSession | None = None
+        if self.drafter is not None:
+            draft_session = self._draft_session(
+                self.drafter, prompt_tokens, prefix_hit_length, *recorded
+            )
 
         prefix_cache_hit: Literal["none", "partial", "exact"] = "none"
         if matched_index is not None and prefix_hit_length > 0:
@@ -290,7 +319,9 @@ class ExoBatchGenerator:
                 prefill_tps=_prefill_tps,
             )
 
-        uid = self._join_batch(task_params, sampler, prompt_tokens[-2:], cache)
+        uid = self._join_batch(
+            task_params, sampler, prompt_tokens[-2:], cache, draft_session
+        )
 
         self._active_tasks[uid] = _EngineTask(
             task_params=task_params,
@@ -423,9 +454,11 @@ class ExoBatchGenerator:
         sampler: Callable[[mx.array], mx.array],
         last_tokens: mx.array,
         cache: KVCacheType,
+        draft_session: DraftSession | None = None,
     ) -> int:
         """The request joins the decode batch: its cache holds its prompt but for
-        `last_tokens`. Returns its uid."""
+        `last_tokens`, and its drafter's session, if it has one, was shown what the cache
+        holds. Returns its uid."""
         repetition_context_size = (
             task_params.repetition_context_size
             if task_params.repetition_context_size is not None
@@ -462,7 +495,34 @@ class ExoBatchGenerator:
             logits_processors,
             max_tokens,
             penalty_history,
+            draft_session,
         )
+
+    @staticmethod
+    def _draft_session(
+        drafter: Drafter,
+        prompt_tokens: mx.array,
+        prefix_hit_length: int,
+        hidden: mx.array | None,
+        skipped: int,
+    ) -> DraftSession:
+        """The request's drafter session after its prefill: it has been shown the tokens
+        the prefill left in the cache (`prompt_tokens`, those the prefix cache did not
+        hold, but for the last two), with what the layers it reads left for them in the
+        prefill's passes (`hidden`, less the first `skipped` tokens; None for a drafter
+        that reads no layer, or if there was no pass). The passes ran past those tokens, to the one before the last and a token
+        of the model's own, which the cache does not keep: neither is shown.
+
+        It is not shown what the prefix cache held: the model made no pass over it."""
+        shown = max(len(prompt_tokens) - 2, 0)
+        skipped = min(skipped, shown)
+        session = drafter.session(prefix_hit_length + skipped)
+        if shown > skipped:
+            tokens = cast(list[int], prompt_tokens[skipped:shown].tolist())
+            session.observe(
+                tokens, None if hidden is None else hidden[0, : shown - skipped]
+            )
+        return session
 
     def step(self) -> list[tuple[int, GenerationResponse]]:
         if not self.has_work:
@@ -475,6 +535,10 @@ class ExoBatchGenerator:
         results, self._finished = self._finished, []
 
         for response in responses:
+            # A step can bring several tokens of one request (checked drafts): those after
+            # the one a stop sequence ended it at are not its tokens
+            if response.uid not in self._active_tasks:
+                continue
             state = self._active_tasks[response.uid]
             now = time.perf_counter()
             if state.first_gen_token_time is None:
@@ -583,12 +647,20 @@ class ExoBatchGenerator:
 
             if is_done:
                 del self._active_tasks[response.uid]
+                drafts = self._batch.take_draft_counts(response.uid)
+                if drafts is not None and drafts.steps:
+                    logger.info(
+                        f"Drafting: the model kept {drafts.accepted} of {drafts.drafted} "
+                        f"drafted tokens over {drafts.steps} steps "
+                        f"({1 + drafts.accepted / drafts.steps:.2f} tokens a step)"
+                    )
 
         return results
 
     def cancel(self, uids: list[int]) -> None:
         for uid in uids:
             self._batch.cancel(uid)
+            self._batch.take_draft_counts(uid)
             self._active_tasks.pop(uid, None)
         self._finished = [(uid, r) for uid, r in self._finished if uid not in uids]
 

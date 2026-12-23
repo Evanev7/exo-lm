@@ -17,6 +17,9 @@ from exo.engine.models.kimi.kimi_k3 import (
     KimiK31ModelArgs,
 )
 from exo.engine.models.kimi.sharding import KimiK3ShardingStrategy, pipeline_parallel
+from exo.engine.models.taps import (
+    LANGUAGE_MODEL_TAPS,
+)
 
 # Kimi K3's text model: KDA linear attention and gated NoPE MLA by turns, a dense layer
 # before the latent mixtures of experts (shared experts, an RMS norm in the latent), and
@@ -86,6 +89,7 @@ FAMILY = ModelFamily(
     architectures=(
         Architecture(
             model_type="kimi_k25",
+            taps=LANGUAGE_MODEL_TAPS,
             model_class=KimiK25Model,
             tensor_parallel=DeepSeekShardingStrategy,
             pipeline_layer_count="num_layers",
@@ -118,6 +122,7 @@ FAMILY = ModelFamily(
         # (kimi_k3.py in this folder).
         Architecture(
             model_type="kimi_k3",
+            taps=LANGUAGE_MODEL_TAPS,
             model_class=KimiK3Model,
             tensor_parallel=KimiK3ShardingStrategy,
             pipeline_parallel=pipeline_parallel,
@@ -128,6 +133,7 @@ FAMILY = ModelFamily(
         # decode step to its selection. Each pipeline half has one such layer.
         Architecture(
             model_type="kimi_k31",
+            taps=LANGUAGE_MODEL_TAPS,
             model_class=KimiK31Model,
             tensor_parallel=KimiK3ShardingStrategy,
             pipeline_parallel=pipeline_parallel,

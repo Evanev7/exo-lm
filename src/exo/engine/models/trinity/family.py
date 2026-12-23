@@ -1,6 +1,9 @@
 from mlx_lm.models.afmoe import Model as AfmoeModel
 
 from exo.engine.models.family import Architecture, ModelFamily
+from exo.engine.models.taps import (
+    DEFAULT_TAPS,
+)
 from exo.engine.models.trinity.sharding import (
     TrinityShardingStrategy,
     fix_pipeline_shard,
@@ -14,6 +17,7 @@ FAMILY = ModelFamily(
     architectures=(
         Architecture(
             model_type="afmoe",
+            taps=DEFAULT_TAPS,
             model_class=AfmoeModel,
             tensor_parallel=TrinityShardingStrategy,
             fix_pipeline_shard=fix_pipeline_shard,

@@ -29,6 +29,10 @@ from exo.engine.models.qwen3.sharding import (
     fix_pipeline_shard,
     fix_qwen4_exp_pipeline_shard,
 )
+from exo.engine.models.taps import (
+    DEFAULT_TAPS,
+    LANGUAGE_MODEL_TAPS,
+)
 
 
 def _attach_ngram_table(model: nn.Module, model_path: Path) -> None:
@@ -63,6 +67,7 @@ FAMILY = ModelFamily(
     architectures=(
         Architecture(
             model_type="qwen3",
+            taps=DEFAULT_TAPS,
             model_class=Qwen3Model,
             tensor_parallel=QwenShardingStrategy,
             tiny_config={
@@ -80,6 +85,7 @@ FAMILY = ModelFamily(
         ),
         Architecture(
             model_type="qwen3_moe",
+            taps=DEFAULT_TAPS,
             model_class=Qwen3MoeModel,
             tensor_parallel=QwenShardingStrategy,
             pipeline_layer_count="num_hidden_layers",
@@ -106,6 +112,7 @@ FAMILY = ModelFamily(
         # The hybrid (Gated DeltaNet + full attention) models.
         Architecture(
             model_type="qwen3_next",
+            taps=DEFAULT_TAPS,
             model_class=Qwen3NextModel,
             tensor_parallel=QwenShardingStrategy,
             fix_pipeline_shard=fix_pipeline_shard,
@@ -143,6 +150,7 @@ FAMILY = ModelFamily(
         ),
         Architecture(
             model_type="qwen3_5",
+            taps=LANGUAGE_MODEL_TAPS,
             model_class=Qwen3_5TextModel,
             tensor_parallel=QwenShardingStrategy,
             fix_pipeline_shard=fix_pipeline_shard,
@@ -166,6 +174,7 @@ FAMILY = ModelFamily(
         ),
         Architecture(
             model_type="qwen3_5_moe",
+            taps=LANGUAGE_MODEL_TAPS,
             model_class=Qwen3_5MoeModel,
             tensor_parallel=QwenShardingStrategy,
             fix_pipeline_shard=fix_pipeline_shard,
@@ -195,6 +204,7 @@ FAMILY = ModelFamily(
         ),
         Architecture(
             model_type="qwen3_vl",
+            taps=LANGUAGE_MODEL_TAPS,
             model_class=Qwen3VLModel,
             tensor_parallel=QwenShardingStrategy,
             # The text model is qwen3's; no vision tower is loaded

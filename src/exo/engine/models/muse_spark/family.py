@@ -21,6 +21,21 @@ from exo.engine.models.muse_spark.sharding import (
     MuseSparkShardingStrategy,
     pipeline_parallel,
 )
+from exo.engine.models.taps import (
+    DEFAULT_TAPS,
+    EMBEDDING,
+    HEAD,
+    LAYERS,
+    Taps,
+    head_or_tied,
+)
+
+# What a drafter may read of the loaded model (exo.engine.models.taps)
+_SPARK_TAPS: Taps = {
+    EMBEDDING: lambda m: m.model.language_model.embed_tokens,
+    HEAD: lambda m: head_or_tied(m, m.model.language_model.embed_tokens),
+    LAYERS: lambda m: m.model.language_model.layers,
+}
 
 # Messages with recipients (reasoning to=self, answers to=user) and ATEM XML tool calls,
 # whose values are text: typed against the request's schemas. Muse Spark's and both Muse
@@ -50,6 +65,7 @@ FAMILY = ModelFamily(
         # serves the model as text only); the audio tower isn't loaded.
         Architecture(
             model_type="muse_spark",
+            taps=_SPARK_TAPS,
             model_class=MuseSparkModel,
             tensor_parallel=MuseSparkShardingStrategy,
             pipeline_parallel=pipeline_parallel,
@@ -93,6 +109,7 @@ FAMILY = ModelFamily(
         # between stages, and every layer norms its own input.
         Architecture(
             model_type="muse_glimmer",
+            taps=DEFAULT_TAPS,
             model_class=MuseGlimmerModel,
             tensor_parallel=MuseGlimmerShardingStrategy,
             # The checkpoints' pattern of three sliding-window layers with RoPE and a

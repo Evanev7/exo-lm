@@ -12,6 +12,20 @@ from exo.engine.models.nemotron_h.sharding import (
     NemotronHShardingStrategy,
     fix_pipeline_shard,
 )
+from exo.engine.models.taps import (
+    EMBEDDING,
+    HEAD,
+    LAYERS,
+    Taps,
+    head_or_tied,
+)
+
+# What a drafter may read of the loaded model (exo.engine.models.taps)
+_TAPS: Taps = {
+    EMBEDDING: lambda m: m.backbone.embeddings,
+    HEAD: lambda m: head_or_tied(m, m.backbone.embeddings),
+    LAYERS: lambda m: m.backbone.layers,
+}
 
 FAMILY = ModelFamily(
     name="nemotron_h",
@@ -19,6 +33,7 @@ FAMILY = ModelFamily(
     architectures=(
         Architecture(
             model_type="nemotron_h",
+            taps=_TAPS,
             model_class=NemotronHModel,
             tensor_parallel=NemotronHShardingStrategy,
             fix_pipeline_shard=fix_pipeline_shard,

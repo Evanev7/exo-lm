@@ -9,6 +9,9 @@ from exo.engine.models.mimo import tokenizer
 from exo.engine.models.mimo.model import Model as MiMoV2Model
 from exo.engine.models.mimo.model import ModelArgs as MiMoV2ModelArgs
 from exo.engine.models.mimo.sharding import MiMoV2ShardingStrategy
+from exo.engine.models.taps import (
+    DEFAULT_TAPS,
+)
 
 # exo's mlx-lm has no mimo_v2 model: model.py is a port of the checkpoint's remote code.
 # MiMo-V2-Flash (mimo_v2_flash) is the same text model with q, k and v stored apart, and
@@ -27,6 +30,7 @@ FAMILY = ModelFamily(
     architectures=(
         Architecture(
             model_type="mimo_v2",
+            taps=DEFAULT_TAPS,
             model_class=MiMoV2Model,
             tensor_parallel=MiMoV2ShardingStrategy,
             # A dense layer, then mixtures of experts; one full-attention layer, then

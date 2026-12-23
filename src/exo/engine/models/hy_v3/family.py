@@ -9,6 +9,9 @@ from exo.engine.models.hy_v3.model import Model as HyV3Model
 from exo.engine.models.hy_v3.model import ModelArgs as HyV3ModelArgs
 from exo.engine.models.hy_v3.reasoning import HOOK as REASONING_EFFORT_HOOK
 from exo.engine.models.hy_v3.sharding import HyV3ShardingStrategy
+from exo.engine.models.taps import (
+    DEFAULT_TAPS,
+)
 
 # exo's mlx-lm has no hy_v3 model: model.py is a port of Hugging Face transformers'.
 # Pipeline parallelism needs no fixup: every layer is full attention with its own KV cache.
@@ -20,6 +23,7 @@ FAMILY = ModelFamily(
     architectures=(
         Architecture(
             model_type="hy_v3",
+            taps=DEFAULT_TAPS,
             model_class=HyV3Model,
             tensor_parallel=HyV3ShardingStrategy,
             # A dense layer before the mixtures of experts

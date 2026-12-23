@@ -18,6 +18,9 @@ from exo.engine.models.glm.sharding import (
     Glm5NextShardingStrategy,
     forward_shared_topk,
 )
+from exo.engine.models.taps import (
+    DEFAULT_TAPS,
+)
 
 FAMILY = ModelFamily(
     name="glm",
@@ -32,6 +35,7 @@ FAMILY = ModelFamily(
         # Also solar_open, whose mlx-lm module reuses this class.
         Architecture(
             model_type="glm4_moe",
+            taps=DEFAULT_TAPS,
             model_class=Glm4MoeModel,
             tensor_parallel=Glm4MoeShardingStrategy,
             pipeline_layer_count="num_layers",
@@ -64,6 +68,7 @@ FAMILY = ModelFamily(
         ),
         Architecture(
             model_type="glm4_moe_lite",
+            taps=DEFAULT_TAPS,
             model_class=GLM4MoeLiteModel,
             tensor_parallel=GLM4MoeLiteShardingStrategy,
             # A dense layer before the mixtures of experts
@@ -94,6 +99,7 @@ FAMILY = ModelFamily(
         # GLM-5 doesn't write V3.2's DSML tool calls.
         Architecture(
             model_type="glm_moe_dsa",
+            taps=DEFAULT_TAPS,
             model_class=GlmMoeDsaModel,
             tensor_parallel=DeepSeekShardingStrategy,
             fix_pipeline_shard=forward_shared_topk,

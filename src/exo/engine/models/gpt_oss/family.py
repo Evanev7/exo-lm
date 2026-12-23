@@ -13,6 +13,9 @@ from exo.engine.models.gpt_oss.sharding import (
     GptOssShardingStrategy,
     fix_pipeline_shard,
 )
+from exo.engine.models.taps import (
+    DEFAULT_TAPS,
+)
 
 FAMILY = ModelFamily(
     name="gpt_oss",
@@ -22,6 +25,7 @@ FAMILY = ModelFamily(
     architectures=(
         Architecture(
             model_type="gpt_oss",
+            taps=DEFAULT_TAPS,
             model_class=GptOssModel,
             tensor_parallel=GptOssShardingStrategy,
             fix_pipeline_shard=fix_pipeline_shard,

@@ -13,10 +13,11 @@ from typing import Any
 
 import mlx.core as mx
 import pytest
-from mlx.utils import tree_map
+from mlx.utils import tree_flatten, tree_map
 from mlx_lm.utils import save_model
 from tokenizers import Tokenizer, decoders, models
 
+from exo.engine.drafters.architecture import DrafterArchitecture
 from exo.engine.models.family import Architecture
 from exo.engine.models.registry import get_model_classes
 
@@ -120,3 +121,22 @@ def write_tiny_checkpoint(architecture: Architecture, directory: Path) -> None:
     save_model(directory, model)
     (directory / "config.json").write_text(json.dumps(config, indent=2))
     _write_tokenizer(directory)
+
+
+def write_tiny_drafter(
+    architecture: DrafterArchitecture, hidden_size: int, layers: int, directory: Path
+) -> None:
+    """Write the drafter architecture's tiny checkpoint for a model of this hidden size and
+    number of layers into the directory: config.json and weights, as `exo-lm --drafter
+    DIRECTORY` loads them. The same weights every time."""
+    config = architecture.tiny_config(hidden_size, layers, MODEL_VOCABULARY_SIZE)
+    mx.random.seed(1)
+    drafter = architecture.build(config)
+    drafter.update(tree_map(_randomised, drafter.parameters()))
+    mx.eval(drafter.parameters())
+    directory.mkdir(parents=True)
+    mx.save_safetensors(
+        str(directory / "model.safetensors"),
+        dict(tree_flatten(drafter.parameters())),
+    )
+    (directory / "config.json").write_text(json.dumps(config, indent=2))
