@@ -1,4 +1,4 @@
-"""Images in the prompts of Qwen3.5, Qwen3.6 and Qwen3.8 (exo.engine.media): the
+"""Images in the prompts of Qwen3.5, Qwen3.6, Qwen3.8 and Qwen4 (exo.engine.media): the
 tower loaded from a checkpoint, and a request's prompt made of its template's tokens and
 its images.
 

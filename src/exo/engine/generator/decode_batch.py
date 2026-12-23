@@ -86,8 +86,15 @@ def _lazy_cache_metadata(cache: list[object]) -> list[mx.array]:
         if sub_caches is not None:
             arrays.extend(_lazy_cache_metadata(sub_caches))
             continue
-        # index_keys: Qwen Sparse Attention's, which it reads only past its budget
-        for name in ("left_padding", "lengths", "offset", "index_keys"):
+        # index_keys, index_positions: Qwen Sparse Attention's, which it reads only past
+        # its budget
+        for name in (
+            "left_padding",
+            "lengths",
+            "offset",
+            "index_keys",
+            "index_positions",
+        ):
             value = cast(object, getattr(entry, name, None))
             if isinstance(value, mx.array):
                 arrays.append(value)

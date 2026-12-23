@@ -1,4 +1,4 @@
-"""Qwen3.8-Flash-Next (config model_type ``qwen4_exp``), text only: MLX model definition.
+"""Qwen3.8-Flash-Next (config model_type ``qwen4_exp``): MLX definition of its text model.
 
 Provenance:
 - Ported from ``mlx_lm/models/qwen4_exp.py`` in rltakashige/mlx-lm at commit
@@ -52,6 +52,13 @@ Local changes against the fork's file:
   BatchQSAKVCache, and the indexer takes each row's own position. The n-gram context is
   cached relative to the EOS id, so that the zeros ArraysCache gives a row with no state
   are an empty context.
+- ``positions`` and ``position_gap``, two arguments of the model's call, as qwen3_5.py's: the
+  rotary positions of a prompt with an image, and how far the positions of the tokens after
+  it are behind the cache's. They reach the attention and its indexer. The indexer rotates
+  its blocks of keys again at every call, each to the position of its first token, so the
+  caches keep the tokens' positions beside the indexer's keys once a row has had an image.
+  The n-gram embedding hashes an image's tokens as the placeholder id they are, as the
+  reference does.
 - Strict typing.
 """
 
@@ -82,9 +89,14 @@ from mlx_lm.models.qwen3_5 import TextModelArgs as Qwen3_5TextModelArgs
 from mlx_lm.models.qwen3_next import Qwen3NextMLP, Qwen3NextRMSNormGated
 from mlx_lm.models.switch_layers import SwitchGLU
 
+from exo.engine.models.qwen3.positions import rotate
+
 IntArray = npt.NDArray[np.int64]
 FloatArray = npt.NDArray[np.float32]
 AttentionMask = mx.array | Literal["causal"] | None
+# What a row's rotary positions are ahead of its cache's by (behind: negative), for every
+# row or each its own ([rows]); None where they are the cache's
+PositionGap = int | mx.array | None
 
 
 @dataclass
@@ -176,6 +188,12 @@ class TextArgs(BaseModelArgs):
     def eos_id(self) -> int:
         eos = self.eos_token_id
         return eos[0] if isinstance(eos, list) else eos
+
+    @property
+    def mrope_section(self) -> list[int]:
+        """How many frequencies turn with a token's frame, its row and its column."""
+        sections = (self.rope_parameters or {}).get("mrope_section", [11, 11, 10])
+        return cast(list[int], sections)
 
     @property
     def ple_dim(self) -> int:
@@ -771,12 +789,26 @@ class PLELayer(nn.Module):
 # -------------------------------------------------------------------------- attention
 
 
+def _counted_positions(
+    offset: int | mx.array, length: int, gap: PositionGap = None
+) -> mx.array:
+    """The three positions, all the same, of each of ``length`` tokens of text from
+    ``offset`` on: (B, length, 3), or (1, length, 3) for one offset."""
+    first = offset if gap is None else offset + gap
+    starts = first[:, None] if isinstance(first, mx.array) else mx.array([[first]])
+    counted = (starts + mx.arange(length)[None]).astype(mx.int32)
+    return mx.broadcast_to(counted[..., None], (*counted.shape, 3))
+
+
 class QSAKVCache(KVCache):
-    """A KVCache that also keeps the indexer's raw keys (B, L, index_head_dim)."""
+    """A KVCache that also keeps the indexer's raw keys (B, L, index_head_dim) and, once the
+    sequence has had an image, its tokens' rotary positions (B, L, 3). Without them a
+    token's position is its place in the cache."""
 
     def __init__(self) -> None:
         super().__init__()
         self.index_keys: mx.array | None = None
+        self.index_positions: mx.array | None = None
 
     def update_index(self, keys: mx.array) -> mx.array:
         """Store ``keys`` (B, S, D) at the current offset (the attention keys of the same
@@ -794,10 +826,35 @@ class QSAKVCache(KVCache):
         self.index_keys[:, previous : previous + length] = keys
         return self.index_keys[:, : previous + length]
 
+    def update_positions(
+        self, batch: int, length: int, positions: mx.array | None, gap: PositionGap
+    ) -> mx.array | None:
+        """Store the positions of the next ``length`` tokens, which are ``positions``
+        (B, S, 3) or else the cache's and ``gap``, and return every token's so far; None
+        while they are all the cache's. Before the attention keys are, as update_index."""
+        previous = self.offset
+        kept = self.index_positions
+        if kept is None:
+            if positions is None and gap is None:
+                return None
+            kept = _counted_positions(0, previous)
+        if positions is None:
+            positions = _counted_positions(previous, length, gap)
+        shape = (batch, length, 3)
+        # Grown by what is added: 12 bytes a token
+        self.index_positions = mx.concatenate(
+            [
+                mx.broadcast_to(kept[:, :previous], (batch, previous, 3)),
+                mx.broadcast_to(positions.astype(mx.int32), shape),
+            ],
+            axis=1,
+        )
+        return self.index_positions
+
     @property
     def nbytes(self) -> int:
-        extra = 0 if self.index_keys is None else self.index_keys.nbytes
-        return super().nbytes + extra
+        kept = (self.index_keys, self.index_positions)
+        return super().nbytes + sum(a.nbytes for a in kept if a is not None)
 
     def to_quantized(self, group_size: int = 64, bits: int = 4) -> QuantizedKVCache:
         # A quantized cache would drop the indexer's keys and silently attend densely
@@ -813,11 +870,13 @@ class BatchQSAKVCache(BatchKVCache):
     and values are left-padded, as BatchKVCache keeps them. The indexer's keys (B, L,
     index_head_dim) are left-aligned instead (a row's token i is at column i, whatever
     follows its last token is unused), so that every row's blocks start at the same
-    columns; `to_key_columns` takes a selection made there to the attention keys."""
+    columns; `to_key_columns` takes a selection made there to the attention keys. So are the
+    tokens' positions (B, L, 3), kept for every row once one has had an image."""
 
     def __init__(self, left_padding: list[int]) -> None:
         super().__init__(left_padding)
         self.index_keys: mx.array | None = None
+        self.index_positions: mx.array | None = None
 
     def update_index(self, keys: mx.array) -> mx.array:
         """Store ``keys`` (B, S, D) after each row's last token (the attention keys of the
@@ -836,6 +895,26 @@ class BatchQSAKVCache(BatchKVCache):
         self.index_keys[rows, columns] = keys
         return self.index_keys[:, :end]
 
+    def update_positions(
+        self, batch: int, length: int, positions: mx.array | None, gap: PositionGap
+    ) -> mx.array | None:
+        """As QSAKVCache's, each row's after its own last token."""
+        end = self._idx + length
+        kept = self.index_positions
+        if kept is None:
+            if positions is None and gap is None:
+                return None
+            kept = mx.broadcast_to(_counted_positions(0, end), (batch, end, 3))
+        if positions is None:
+            positions = _counted_positions(self.offset, length, gap)
+        if end > kept.shape[1]:
+            kept = mx.pad(kept, [(0, 0), (0, end + self.step - kept.shape[1]), (0, 0)])
+        rows = mx.arange(batch)[:, None]
+        columns = self.offset[:, None] + mx.arange(length)[None]
+        kept[rows, columns] = positions.astype(mx.int32)
+        self.index_positions = kept
+        return kept[:, :end]
+
     def to_key_columns(self, selected: mx.array) -> mx.array:
         """``selected`` (B, S, L), a flag for each of a row's tokens, as flags for the
         columns of the attention keys: shifted right by the row's padding, which is not
@@ -850,19 +929,27 @@ class BatchQSAKVCache(BatchKVCache):
 
     @property
     def nbytes(self) -> int:
-        extra = 0 if self.index_keys is None else self.index_keys.nbytes
-        return int(super().nbytes) + extra
+        kept = (self.index_keys, self.index_positions)
+        return int(super().nbytes) + sum(a.nbytes for a in kept if a is not None)
 
     def filter(self, batch_indices: list[int]) -> None:
-        index_keys = self.index_keys
+        index_keys, positions = self.index_keys, self.index_positions
         super().filter(batch_indices)
+        rows = mx.array(batch_indices)
+        # No wider than the longest row left
         if index_keys is not None:
-            # No wider than the longest row left
-            self.index_keys = index_keys[mx.array(batch_indices), : self._idx]
+            self.index_keys = index_keys[rows, : self._idx]
+        if positions is not None:
+            self.index_positions = positions[rows, : self._idx]
 
     def extend(self, other: "BatchQSAKVCache") -> None:
         ours, theirs = self._index_keys_and_rows(), other._index_keys_and_rows()
+        positions = [
+            (cache.index_positions, cache._idx, cache.offset.shape[0])
+            for cache in (self, other)
+        ]
         super().extend(other)
+        self.index_positions = self._joined_positions(positions)
         like = next((keys for keys, _ in (ours, theirs) if keys is not None), None)
         if like is None:
             return
@@ -876,6 +963,26 @@ class BatchQSAKVCache(BatchKVCache):
                 mx.pad(part, [(0, 0), (0, self._idx - part.shape[1]), (0, 0)])
             )
         self.index_keys = mx.concatenate(padded)
+
+    def _joined_positions(
+        self, parts: list[tuple[mx.array | None, int, int]]
+    ) -> mx.array | None:
+        """The positions of batches of rows (each its positions, its longest row's length
+        and how many rows it has) as one batch's, as wide as its longest row; None when no
+        batch has any. A batch without has its rows' places."""
+        if all(positions is None for positions, _, _ in parts):
+            return None
+        joined: list[mx.array] = []
+        for positions, longest, rows in parts:
+            kept = (
+                mx.broadcast_to(_counted_positions(0, longest), (rows, longest, 3))
+                if positions is None
+                else positions[:, :longest]
+            )
+            joined.append(
+                mx.pad(kept, [(0, 0), (0, self._idx - kept.shape[1]), (0, 0)])
+            )
+        return mx.concatenate(joined)
 
     def _index_keys_and_rows(self) -> tuple[mx.array | None, int]:
         index_keys = self.index_keys
@@ -891,6 +998,10 @@ class BatchQSAKVCache(BatchKVCache):
         if self.index_keys is not None:
             cache.index_keys = mx.contiguous(
                 self.index_keys[idx : idx + 1, : cache.offset]
+            )
+        if self.index_positions is not None:
+            cache.index_positions = mx.contiguous(
+                self.index_positions[idx : idx + 1, : cache.offset]
             )
         return cache
 
@@ -909,6 +1020,9 @@ class BatchQSAKVCache(BatchKVCache):
                 assert cache.index_keys is not None
                 index_keys[row : row + 1, :length] = cache.index_keys[:, :length]
         merged.index_keys = index_keys
+        merged.index_positions = merged._joined_positions(
+            [(cache.index_positions, cache.offset, 1) for cache in caches]
+        )
         return merged
 
 
@@ -930,6 +1044,7 @@ class QSAIndexer(nn.Module):
         self.block_topk = args.indexer_budget // self.ratio
         self.rotary_dims = rotary_dims
         self.rope_theta = args.rope_theta
+        self.mrope_section = args.mrope_section
         self.index_qk_proj = nn.Linear(
             args.hidden_size,
             (self.n_heads + args.indexer_kv_heads) * self.head_dim,
@@ -950,9 +1065,22 @@ class QSAIndexer(nn.Module):
             offset=offset,
         )
 
+    def _rotate(self, x: mx.array, positions: mx.array) -> mx.array:
+        """``x`` (B, heads, S, D) rotated to ``positions`` (B, 3, S)."""
+        return rotate(
+            x, positions, self.rotary_dims, self.rope_theta, self.mrope_section
+        )
+
     def select(
-        self, x: mx.array, cache: QSAKVCache | BatchQSAKVCache | None
+        self,
+        x: mx.array,
+        cache: QSAKVCache | BatchQSAKVCache | None,
+        positions: mx.array | None = None,
+        position_gap: PositionGap = None,
     ) -> mx.array | None:
+        """``positions`` (B, 3, S) or ``position_gap`` as the attention's. They say only
+        what queries and blocks are rotated by: which tokens a block has, and which blocks
+        a query can see, go by the tokens' places in the cache."""
         batch, length, _ = x.shape
         qk = self.index_qk_proj(x)
         split = self.n_heads * self.head_dim
@@ -960,9 +1088,17 @@ class QSAIndexer(nn.Module):
         raw_keys = qk[..., split:].reshape(batch, length, self.head_dim)
         # Where the rows are: one position for all of them, or (in a batch) one each
         offset: int | mx.array = 0
+        given = None if positions is None else positions.swapaxes(1, 2)
+        # Every token's position, (B, L, 3); None while they are all their places
+        all_positions: mx.array | None
         if cache is not None:
             offset = cache.offset
             raw_keys = cache.update_index(raw_keys)
+            all_positions = cache.update_positions(batch, length, given, position_gap)
+        elif given is None and position_gap is not None:
+            all_positions = _counted_positions(0, length, position_gap)
+        else:
+            all_positions = given
         # In a batch, the longest row's: a shorter row's keys end before
         kv_len = raw_keys.shape[1]
         n_blocks = kv_len // self.ratio
@@ -970,14 +1106,23 @@ class QSAIndexer(nn.Module):
             return None
 
         # Blocks of `ratio` keys, mean-pooled in float32, normed, and rotated to the
-        # position of their first token (block i starts at i * ratio).
+        # position of their first token: i * ratio for block i, unless an image came before
         pooled = raw_keys[:, : n_blocks * self.ratio].reshape(
             batch, n_blocks, self.ratio, self.head_dim
         )
         pooled = pooled.astype(mx.float32).mean(axis=2).astype(raw_keys.dtype)
-        pooled = self._rope(self.k_layernorm(pooled)[:, None], scale=float(self.ratio))
+        pooled = self.k_layernorm(pooled)[:, None]
+        if all_positions is None:
+            pooled = self._rope(pooled, scale=float(self.ratio))
+        else:
+            firsts = all_positions[:, : n_blocks * self.ratio : self.ratio]
+            pooled = self._rotate(pooled, firsts.swapaxes(1, 2))
         queries = self.q_layernorm(queries).transpose(0, 2, 1, 3)
-        queries = self._rope(queries, offset=offset)
+        if positions is not None:
+            queries = self._rotate(queries, positions)
+        else:
+            gap = 0 if position_gap is None else position_gap
+            queries = self._rope(queries, offset=offset + gap)
         scores = queries.astype(mx.float32) @ pooled.astype(mx.float32).swapaxes(-1, -2)
         scores = mx.maximum(scores, 0).sum(axis=1) / math.sqrt(self.head_dim)
 
@@ -1029,6 +1174,7 @@ class Attention(nn.Module):
         self.scale = 1.0 / math.sqrt(self.head_dim)
         self.rotary_dims = int(self.head_dim * args.partial_rotary_factor)
         self.rope_theta = args.rope_theta
+        self.mrope_section = args.mrope_section
         dims = args.hidden_size
         # The query projection carries each head's output gate after its query
         self.q_proj = nn.Linear(dims, 2 * self.n_heads * self.head_dim, bias=False)
@@ -1054,9 +1200,11 @@ class Attention(nn.Module):
         x: mx.array,
         mask: AttentionMask,
         cache: QSAKVCache | BatchQSAKVCache | None,
+        positions: mx.array | None = None,
+        position_gap: PositionGap = None,
     ) -> mx.array:
         batch, length, _ = x.shape
-        selected = self.indexer.select(x, cache)
+        selected = self.indexer.select(x, cache, positions, position_gap)
         # One position for every row, or (in a batch) each row's own
         offset: int | mx.array = cache.offset if cache is not None else 0
 
@@ -1073,8 +1221,16 @@ class Attention(nn.Module):
             .reshape(batch, length, self.n_kv_heads, -1)
             .transpose(0, 2, 1, 3)
         )
-        queries = self._rope(queries, offset)
-        keys = self._rope(keys, offset)
+        if positions is not None:
+            # Every token's own positions, in place of the cache's
+            rope = (self.rotary_dims, self.rope_theta, self.mrope_section)
+            queries = rotate(queries, positions, *rope)
+            keys = rotate(keys, positions, *rope)
+        else:
+            if position_gap is not None:
+                offset = offset + position_gap
+            queries = self._rope(queries, offset)
+            keys = self._rope(keys, offset)
         if cache is not None:
             keys, values = cache.update_and_fetch(keys, values)
 
@@ -1169,6 +1325,8 @@ class DecoderLayer(nn.Module):
         mask: AttentionMask = None,
         cache: LayerCache | None = None,
         ids: IntArray | None = None,
+        positions: mx.array | None = None,
+        position_gap: PositionGap = None,
     ) -> mx.array:
         if self.ple is not None:
             if ids is None:
@@ -1184,7 +1342,7 @@ class DecoderLayer(nn.Module):
             x = self.linear_attn(x, linear_mask, cache)
         else:
             assert cache is None or isinstance(cache, (QSAKVCache, BatchQSAKVCache))
-            x = self.self_attn(x, mask, cache)
+            x = self.self_attn(x, mask, cache, positions, position_gap)
         h = add_to_streams(h, x, inject)
 
         x, inject = self.mlp_hyper_connection.mix(h)
@@ -1214,7 +1372,13 @@ class Qwen4ExpModel(nn.Module):
         inputs: mx.array,
         cache: Sequence[LayerCache | None] | None = None,
         input_embeddings: mx.array | None = None,
+        positions: mx.array | None = None,
+        position_gap: PositionGap = None,
     ) -> mx.array:
+        """``input_embeddings`` (B, L, hidden) are read in place of the embeddings of
+        ``inputs``, which the n-gram embedding still hashes. ``positions`` (B, 3, L) are the
+        tokens' rotary positions, for a call that takes an image's tokens; ``position_gap``
+        ([B], or one number) is added to the cache's, for every call after it."""
         h = self.embed_tokens(inputs) if input_embeddings is None else input_embeddings
         layer_caches: Sequence[LayerCache | None] = (
             cache if cache is not None else [None] * len(self.layers)
@@ -1233,7 +1397,7 @@ class Qwen4ExpModel(nn.Module):
         h = mx.tile(h, (1, 1, self.args.hc_count))
         for layer, layer_cache in zip(self.layers, layer_caches, strict=True):
             mask = ssm_mask if layer.is_linear else fa_mask
-            h = layer(h, mask, layer_cache, ids)
+            h = layer(h, mask, layer_cache, ids, positions, position_gap)
         if self.tensor_group is not None and ids is not None:
             # The n-gram rows are read on the host while the graph is built, which can
             # take one rank much longer than the other (a cold page cache). Let every rank
@@ -1264,8 +1428,10 @@ class TextModel(nn.Module):
         inputs: mx.array,
         cache: Sequence[LayerCache | None] | None = None,
         input_embeddings: mx.array | None = None,
+        positions: mx.array | None = None,
+        position_gap: PositionGap = None,
     ) -> mx.array:
-        out = self.model(inputs, cache, input_embeddings)
+        out = self.model(inputs, cache, input_embeddings, positions, position_gap)
         if self.args.tie_word_embeddings:
             return self.model.embed_tokens.as_linear(out)
         return self.lm_head(out)
@@ -1312,7 +1478,8 @@ _FUSED_MIX_DOWN = re.compile(
 
 
 def _is_dropped(key: str) -> bool:
-    """Vision and MTP tensors, which the text model does not load."""
+    """Vision and MTP tensors, which the text model does not load (images.py loads the
+    vision tower)."""
     return key.startswith(_DROPPED_PREFIXES) or ".mtp." in key
 
 
@@ -1380,8 +1547,12 @@ class Model(nn.Module):
         inputs: mx.array,
         cache: Sequence[LayerCache | None] | None = None,
         input_embeddings: mx.array | None = None,
+        positions: mx.array | None = None,
+        position_gap: PositionGap = None,
     ) -> mx.array:
-        return self.language_model(inputs, cache, input_embeddings)
+        return self.language_model(
+            inputs, cache, input_embeddings, positions, position_gap
+        )
 
     @property
     def model(self) -> Qwen4ExpModel:

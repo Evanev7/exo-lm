@@ -6,8 +6,9 @@ only a trained model says it arrives the right way up. A word drawn in an image 
 a colour is named, and two pictures in one prompt are told apart in order: patches in another
 order, rows taken for columns or positions that are off by an image leave a model unable to.
 
-mlx-community/Qwen3.8-27B-4bit passes every one of them on one rank of an M4 (e13,
-2026-12-23).
+mlx-community/Qwen4-35B-A3B-4bit passes every one of them on two M4s by tensor (e13 and e14,
+over TCP, 2026-12-23). mlx-community/Qwen3.8-27B-4bit passed them on one (e13, 2026-12-23)
+before there were long prompts, and with two smaller images to tell apart.
 
 EXO_LM_TEST_VISION_MODEL names the checkpoint (an id in the Hugging Face cache or a
 directory); without it these are skipped. They are `server` tests: not part of `just check`.
@@ -164,23 +165,48 @@ def test_top_and_bottom_are_told_apart(server: ExoServer) -> None:
 
 
 def test_two_images_are_told_apart_in_order(server: ExoServer) -> None:
+    """Not at 512 by 192, where mlx-community/Qwen4-35B-A3B-4bit misspells three words in
+    ten, of one image alone ("LAINTER"), and at the sizes on either side none. Its patches,
+    tower rows, positions and rotations there are transformers' own, so it is taken for the
+    model's doing."""
     answer = ask(
         server,
         "Image one: ",
-        written("ANCHOR", 512, 192),
+        written("ANCHOR", 640, 240),
         " Image two: ",
-        written("LANTERN", 512, 192),
+        written("LANTERN", 640, 240),
         " What word is in image two? Answer with the word alone.",
     )
     assert "lantern" in answer and "anchor" not in answer, answer
     # ... and the text after two images still follows them: the first, asked last
     answer = ask(
         server,
-        written("ANCHOR", 512, 192),
-        written("LANTERN", 512, 192),
+        written("ANCHOR", 640, 240),
+        written("LANTERN", 640, 240),
         "What word is in the first image? Answer with the word alone.",
     )
     assert "anchor" in answer and "lantern" not in answer, answer
+
+
+@pytest.mark.parametrize("image_first", [True, False])
+def test_an_image_in_a_long_prompt_is_read(
+    server: ExoServer, image_first: bool
+) -> None:
+    """Qwen4's sparse attention chooses what a token attends to only past 2,048 tokens,
+    which none of the prompts above reach: here the image has to be chosen from a distance,
+    or among what came before it."""
+    filler = "".join(
+        f"Entry {number}: the shelf holds {number * 7 % 50} books.\n"
+        for number in range(400)
+    )
+    image = written("TELESCOPE", 640, 240)
+    parts = [image, filler] if image_first else [filler, image]
+    answer = ask(
+        server,
+        *parts,
+        "What word is written in the image? Answer with the word alone.",
+    )
+    assert "telescope" in answer, answer
 
 
 def test_a_second_turn_still_sees_the_image(server: ExoServer) -> None:

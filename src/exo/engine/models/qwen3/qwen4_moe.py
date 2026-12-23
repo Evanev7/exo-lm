@@ -1,5 +1,5 @@
-"""Qwen4-35B-A3B (config model_type ``qwen4_moe``, text_config ``qwen4_moe_text``), text
-only: qwen4_exp.py's model under its own class.
+"""Qwen4-35B-A3B (config model_type ``qwen4_moe``, text_config ``qwen4_moe_text``):
+qwen4_exp.py's text model under its own class. Its vision tower is vision.py's.
 
 Hugging Face transformers 5.27.1's ``qwen4_moe`` is a subclass of its ``qwen4_exp``: every
 module is the same (modeling_qwen4_moe.py differs from modeling_qwen4_exp.py, definition by

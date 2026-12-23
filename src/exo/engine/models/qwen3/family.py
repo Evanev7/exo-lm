@@ -235,6 +235,7 @@ FAMILY = ModelFamily(
             model_class=Qwen4ExpModel,
             tensor_parallel=Qwen4ExpShardingStrategy,
             fix_pipeline_shard=fix_qwen4_exp_pipeline_shard,
+            load_media=load_images,
             # Three Gated DeltaNet layers, then one of full attention whose indexer keeps
             # fewer blocks of keys than a prompt has: split in two by pipeline, the first
             # half has no attention layer. The second and third have the hashed n-gram
@@ -286,12 +287,13 @@ FAMILY = ModelFamily(
             model_class=Qwen4MoeModel,
             tensor_parallel=Qwen4ExpShardingStrategy,
             fix_pipeline_shard=fix_qwen4_exp_pipeline_shard,
+            load_media=load_images,
             # As qwen4_exp's, at Qwen4-35B-A3B's ratios: 8 query heads to 2 KV heads,
             # twice the Gated DeltaNet value heads to key heads, equal routed and shared
             # expert widths, an indexer head half the attention head, a quarter of each
             # head rotated. The config carries the release's rope_parameters (with the
-            # mrope fields text never uses) and MTP fields (MTP is not loaded). The
-            # hashed n-gram embedding and its thresholds are qwen4_exp's.
+            # mrope fields only an image's tokens use) and MTP fields (MTP is not loaded).
+            # The hashed n-gram embedding and its thresholds are qwen4_exp's.
             tiny_config={
                 "text_config": {
                     "hidden_size": 32,

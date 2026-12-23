@@ -25,23 +25,20 @@ from transformers.models.qwen3_5.modeling_qwen3_5 import (
 from exo.engine.generator.decode_batch import DecodeBatch
 from exo.engine.models.qwen3.positions import frequency_axes, rotate
 from exo.engine.models.qwen3.qwen3_5 import Model, ModelArgs
-from exo.engine.models.qwen3.vision import (
-    ImageLayout,
-    VisionArgs,
-    VisionTower,
-    rope_positions,
+from exo.engine.models.qwen3.vision import VisionTower, rope_positions
+from tests.qwen_images import (
+    DECODED,
+    IMAGE_TOKEN,
+    VISION,
+    Segments,
+    greedy,
+    image_prompt,
+    layout_of,
+    prompt_embeddings,
+    reference_logits,
+    segment_lengths,
 )
 
-IMAGE_TOKEN = 60
-VISION = VisionArgs(
-    depth=2,
-    hidden_size=32,
-    num_heads=4,
-    intermediate_size=48,
-    patch_size=4,
-    out_hidden_size=32,
-    num_position_embeddings=25,
-)
 # Three Gated DeltaNet layers, then one of full attention, twice: the positions reach the
 # two attention layers. A head of 64 rotates 16 features, 8 frequencies, of which the
 # sections below give 3 to the rows and 2 to the columns.
@@ -68,17 +65,6 @@ TEXT: dict[str, object] = {
         "rope_type": "default",
     },
 }
-
-
-def _layout(grid_h: int, grid_w: int) -> ImageLayout:
-    return ImageLayout(
-        height=grid_h * VISION.patch_size,
-        width=grid_w * VISION.patch_size,
-        grid_h=grid_h,
-        grid_w=grid_w,
-        llm_h=grid_h // VISION.spatial_merge_size,
-        llm_w=grid_w // VISION.spatial_merge_size,
-    )
 
 
 def test_the_frequencies_take_the_axes_the_reference_gives_them() -> None:
@@ -183,103 +169,16 @@ def models() -> tuple[Any, Any, VisionTower]:
     return (reference, *_ours(reference))
 
 
-Segments = list[list[int] | ImageLayout]
-
 # Text on both sides of an image wider than tall, an image taller than wide first, and
 # two images: the gap after each is another. Each image has more than one row and more
 # than one column of tokens: one of a single row or column moves the positions on by as
 # many as its tokens, and leaves no gap.
-WIDE, TALL = _layout(4, 8), _layout(6, 4)
+WIDE, TALL = layout_of(4, 8), layout_of(6, 4)
 PROMPTS: list[Segments] = [
     [[1, 2, 3], WIDE, [4, 5, 6, 7]],
     [TALL, [8, 9]],
     [[10], WIDE, [11, 12], TALL, [13, 14, 15]],
 ]
-DECODED = [20, 21, 22, 23]
-
-
-def _prompt(
-    segments: Segments, seed: int
-) -> tuple[list[int], list[int], list[np.ndarray], list[ImageLayout]]:
-    """A prompt's tokens and token types (1: an image's), and its images' patches."""
-    rng = np.random.default_rng(seed)
-    tokens: list[int] = []
-    types: list[int] = []
-    patches: list[np.ndarray] = []
-    layouts: list[ImageLayout] = []
-    patch_dims = VISION.in_channels * VISION.temporal_patch_size * VISION.patch_size**2
-    for segment in segments:
-        if isinstance(segment, ImageLayout):
-            tokens += [IMAGE_TOKEN] * segment.n_tokens
-            types += [1] * segment.n_tokens
-            layouts.append(segment)
-            patches.append(
-                rng.standard_normal(
-                    (segment.grid_h * segment.grid_w, patch_dims), np.float32
-                )
-            )
-        else:
-            tokens += segment
-            types += [0] * len(segment)
-    return tokens, types, patches, layouts
-
-
-def _reference_logits(
-    reference: Any,
-    tokens: list[int],
-    types: list[int],
-    patches: list[np.ndarray],
-    layouts: list[ImageLayout],
-) -> tuple[np.ndarray, list[np.ndarray]]:
-    """The reference's logits at every position of the prompt, and after each of DECODED
-    fed to it one at a time."""
-    with torch.inference_mode():
-        out = reference(
-            input_ids=torch.tensor([tokens]),
-            pixel_values=torch.from_numpy(np.concatenate(patches)),
-            image_grid_thw=torch.tensor(
-                [[1, layout.grid_h, layout.grid_w] for layout in layouts]
-            ),
-            mm_token_type_ids=torch.tensor([types]),
-            use_cache=True,
-        )
-        prompt_logits = out.logits[0].numpy()
-        decoded: list[np.ndarray] = []
-        cache = out.cache
-        for token in DECODED:
-            out = reference(
-                input_ids=torch.tensor([[token]]),
-                cache=cache,
-                use_cache=True,
-            )
-            cache = out.cache
-            decoded.append(out.logits[0, -1].numpy())
-    return prompt_logits, decoded
-
-
-def _embeddings(
-    model: Any,
-    tower: VisionTower,
-    tokens: list[int],
-    patches: list[np.ndarray],
-    layouts: list[ImageLayout],
-) -> mx.array:
-    """The prompt's embeddings, `[1, tokens, hidden]`: an image token's is the tower's row
-    for it, in order."""
-    embedded = model.model.embed_tokens(mx.array(tokens))
-    rows = mx.concatenate(
-        [
-            tower(mx.array(image), layout)
-            for image, layout in zip(patches, layouts, strict=True)
-        ]
-    )
-    is_image = np.array(tokens) == IMAGE_TOKEN
-    index = mx.array(np.cumsum(is_image) - 1)
-    return mx.where(mx.array(is_image)[:, None], rows[index], embedded)[None]
-
-
-def _segment_lengths(segments: Segments) -> list[int | ImageLayout]:
-    return [s if isinstance(s, ImageLayout) else len(s) for s in segments]
 
 
 @pytest.mark.parametrize("segments", PROMPTS)
@@ -287,17 +186,17 @@ def test_a_prompt_with_images_gives_the_references_logits(
     models: tuple[Any, Any, VisionTower], segments: Segments
 ) -> None:
     reference, model, tower = models
-    tokens, types, patches, layouts = _prompt(segments, seed=len(segments))
-    their_prompt, their_decoded = _reference_logits(
+    tokens, types, patches, layouts = image_prompt(segments, seed=len(segments))
+    their_prompt, their_decoded = reference_logits(
         reference, tokens, types, patches, layouts
     )
 
-    positions, after = rope_positions(_segment_lengths(segments))
+    positions, after = rope_positions(segment_lengths(segments))
     cache = model.make_cache()
     ours = model(
         mx.array([tokens]),
         cache=cache,
-        input_embeddings=_embeddings(model, tower, tokens, patches, layouts),
+        input_embeddings=prompt_embeddings(model, tower, tokens, patches, layouts),
         positions=mx.array(positions)[None],
     )
     np.testing.assert_allclose(np.asarray(ours[0]), their_prompt, rtol=2e-3, atol=2e-3)
@@ -320,14 +219,14 @@ def test_without_the_gap_the_decoded_tokens_are_not_the_references(
     image is another sequence."""
     reference, model, tower = models
     segments = PROMPTS[0]
-    tokens, types, patches, layouts = _prompt(segments, seed=len(segments))
-    _, their_decoded = _reference_logits(reference, tokens, types, patches, layouts)
-    positions, _ = rope_positions(_segment_lengths(segments))
+    tokens, types, patches, layouts = image_prompt(segments, seed=len(segments))
+    _, their_decoded = reference_logits(reference, tokens, types, patches, layouts)
+    positions, _ = rope_positions(segment_lengths(segments))
     cache = model.make_cache()
     model(
         mx.array([tokens]),
         cache=cache,
-        input_embeddings=_embeddings(model, tower, tokens, patches, layouts),
+        input_embeddings=prompt_embeddings(model, tower, tokens, patches, layouts),
         positions=mx.array(positions)[None],
     )
     step = model(mx.array([[DECODED[0]]]), cache=cache)
@@ -361,13 +260,9 @@ def test_a_batch_refuses_a_gap_for_a_model_that_takes_none() -> None:
     cache: Any = theirs.make_cache()
     mx.eval(theirs(mx.array([[1, 2, 3]]), cache=cache))
     batch = DecodeBatch(cast(Any, theirs), frozenset())
-    batch.add([4, 5], cache, _greedy, [], 2, None, position_gap=-3)
+    batch.add([4, 5], cache, greedy, [], 2, None, position_gap=-3)
     with pytest.raises(TypeError, match="position_gap"):
         batch.step(want_top_k=False)
-
-
-def _greedy(logprobs: mx.array) -> mx.array:
-    return mx.argmax(logprobs, axis=-1)
 
 
 def _prefilled(
@@ -376,12 +271,12 @@ def _prefilled(
     """A prompt in a cache but for its last two tokens, as a request has it when it joins
     the decode batch: the cache, those two tokens, and the gap its positions are behind
     by."""
-    tokens, _, patches, layouts = _prompt(segments, seed)
+    tokens, _, patches, layouts = image_prompt(segments, seed)
     cache = model.make_cache()
-    lengths = _segment_lengths(segments)
+    lengths = segment_lengths(segments)
     if layouts:
         positions, after = rope_positions(lengths)
-        embeddings = _embeddings(model, tower, tokens, patches, layouts)
+        embeddings = prompt_embeddings(model, tower, tokens, patches, layouts)
         mx.eval(
             model(
                 mx.array([tokens[:-2]]),
@@ -441,7 +336,7 @@ def test_rows_with_and_without_images_decode_in_a_batch_as_they_do_alone(
             cache, last, gap = _prefilled(model, tower, segments, seed)
             gaps.append(gap)
             uids.append(
-                batch.add(last, cache, _greedy, [], max_tokens, None, position_gap=gap)
+                batch.add(last, cache, greedy, [], max_tokens, None, position_gap=gap)
             )
             generated[uids[-1]] = []
         most_rows = max(most_rows, len(batch))
@@ -466,7 +361,7 @@ def test_a_row_decoded_without_its_gap_is_another_sequence(
     cache, last, gap = _prefilled(model, tower, segments, 2)
     assert gap != 0
     batch = DecodeBatch(cast(Any, model), frozenset())
-    uid = batch.add(last, cache, _greedy, [], max_tokens, None)
+    uid = batch.add(last, cache, greedy, [], max_tokens, None)
     generated: list[int] = []
     while len(batch):
         generated += [t.token for t in batch.step(want_top_k=False) if t.uid == uid]

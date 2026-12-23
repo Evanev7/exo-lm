@@ -146,8 +146,7 @@ def test_the_image_decides_the_answer(one_rank: Answers) -> None:
     assert _differ(one_rank["one image"], one_rank["another of its size"])
 
 
-@pytest.mark.parametrize("sharding", ["tensor", "pipeline"])
-def test_two_ranks_answer_what_one_does(
+def _assert_two_ranks_answer(
     checkpoint: str, one_rank: Answers, sharding: Literal["tensor", "pipeline"]
 ) -> None:
     with ExoServer(checkpoint, ranks=2, sharding=sharding) as two_ranks:
@@ -165,7 +164,14 @@ def test_two_ranks_answer_what_one_does(
     assert _differ(answers["one image"], answers["another of its size"])
 
 
-def test_a_second_turn_takes_its_image_from_the_prefix_cache(one_rank: Answers) -> None:
+@pytest.mark.parametrize("sharding", ["tensor", "pipeline"])
+def test_two_ranks_answer_what_one_does(
+    checkpoint: str, one_rank: Answers, sharding: Literal["tensor", "pipeline"]
+) -> None:
+    _assert_two_ranks_answer(checkpoint, one_rank, sharding)
+
+
+def _assert_second_turn_is_cached(one_rank: Answers) -> None:
     """The second turn's prompt starts as the first's, image and all, and is taken from
     the cache up to where the first ended. Another image of the same size makes the same
     tokens, and nothing of that prompt is taken: the model's state cannot be cut back to
@@ -180,6 +186,59 @@ def test_a_second_turn_takes_its_image_from_the_prefix_cache(one_rank: Answers) 
     assert cached("a long prompt") == 0
     assert cached("with another image") == 0
     assert first - 2 <= cached(SECOND_TURN) <= first
+
+
+def test_a_second_turn_takes_its_image_from_the_prefix_cache(one_rank: Answers) -> None:
+    _assert_second_turn_is_cached(one_rank)
+
+
+@pytest.fixture(scope="module")
+def qwen4_checkpoint(tmp_path_factory: pytest.TempPathFactory) -> str:
+    directory = tmp_path_factory.mktemp("qwen4") / "checkpoint"
+    write_tiny_vision_checkpoint(directory, model_type="qwen4_moe")
+    return str(directory)
+
+
+@pytest.fixture(scope="module")
+def qwen4_one_rank(qwen4_checkpoint: str) -> Answers:
+    with ExoServer(qwen4_checkpoint) as running:
+        return _ask(running)
+
+
+def test_qwen4_answers_a_chat_with_images(qwen4_one_rank: Answers) -> None:
+    for name, answer in qwen4_one_rank.items():
+        assert len(_tokens(answer)) == MAX_TOKENS, name
+    assert _differ(qwen4_one_rank["one image"], qwen4_one_rank["another of its size"])
+    _assert_second_turn_is_cached(qwen4_one_rank)
+
+
+@pytest.mark.parametrize("sharding", ["tensor", "pipeline"])
+def test_two_ranks_of_qwen4_answer_what_one_does(
+    qwen4_checkpoint: str,
+    qwen4_one_rank: Answers,
+    sharding: Literal["tensor", "pipeline"],
+) -> None:
+    """Its indexer's positions are each rank's own, and its n-gram embedding hashes the
+    prompt's tokens on every stage that has one."""
+    _assert_two_ranks_answer(qwen4_checkpoint, qwen4_one_rank, sharding)
+
+
+def test_qwen4_answers_a_second_turn_as_it_does_uncached(
+    qwen4_checkpoint: str, qwen4_one_rank: Answers
+) -> None:
+    """The positions of the first turn's tokens come out of the prefix cache with it: a
+    server that has seen nothing before gives the second turn the same answer."""
+    parts, system = QUESTIONS["a long prompt"]
+    with ExoServer(qwen4_checkpoint) as fresh:
+        second = _request(fresh.model, *parts, system=system)
+        second["messages"] += [
+            qwen4_one_rank["a long prompt"]["choices"][0]["message"],
+            {"role": "user", "content": "in one word"},
+        ]
+        answer = ok(fresh.client.post("/v1/chat/completions", json=second))
+    details = answer["usage"].get("prompt_tokens_details") or {}
+    assert not details.get("cached_tokens")
+    assert not _differ(answer, qwen4_one_rank[SECOND_TURN])
 
 
 @pytest.mark.parametrize(

@@ -1,14 +1,14 @@
-"""A tiny checkpoint that takes images: Qwen3.5's text model and vision tower, small, with
-random weights, a tokenizer of single characters and a chat template that writes an
-image's placeholder. As tests/tiny.py's, it says nothing a real model would; it has the
-code an image goes through, in a checkpoint that loads in a moment.
+"""A tiny checkpoint that takes images: Qwen3.5's or Qwen4's text model and the vision tower
+they share, small, with random weights, a tokenizer of single characters and a chat
+template that writes an image's placeholder. As tests/tiny.py's, it says nothing a real
+model would; it has the code an image goes through, in a checkpoint that loads in a moment.
 """
 
 import base64
 import io
 import json
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import mlx.core as mx
 import numpy as np
@@ -17,8 +17,8 @@ from mlx_lm.utils import save_model
 from PIL import Image
 from tokenizers import Tokenizer, decoders, models
 
-from exo.engine.models.qwen3.qwen3_5 import Model, ModelArgs
 from exo.engine.models.qwen3.vision import VisionArgs, VisionTower
+from exo.engine.models.registry import get_model_classes
 
 _CHARACTERS = [chr(code) for code in range(32, 127)] + ["\n", "\t"]
 VISION_START = "<|vision_start|>"
@@ -122,6 +122,36 @@ CONFIG: dict[str, Any] = {
     "vision_config": VISION_CONFIG,
 }
 VISION_ARGS = VisionArgs.from_config(CONFIG, PREPROCESSOR)
+# Qwen4's text model with the same layers and rotary sections. Its sparse attention's indexer
+# chooses 16 tokens, in blocks of 4: from a prompt's 20th token on, which is before the end
+# of any image here. An n-gram embedding in each half, so that a split by pipeline has one in
+# each stage. Eight indexer heads, so that few blocks tie at a score of zero
+# (tests/test_qwen4_images.py).
+QWEN4_CONFIG: dict[str, Any] = {
+    **CONFIG,
+    "model_type": "qwen4_moe",
+    "text_config": {
+        **TEXT_CONFIG,
+        "num_attention_heads": 4,
+        "output_gate_type": "sigmoid",
+        "num_experts": 8,
+        "num_experts_per_tok": 2,
+        "moe_intermediate_size": 16,
+        "shared_expert_intermediate_size": 16,
+        "hc_count": 4,
+        "hc_lowrank": 8,
+        "indexer_n_heads": 8,
+        "indexer_kv_heads": 1,
+        "indexer_head_dim": 32,
+        "indexer_budget": 16,
+        "indexer_compress_ratio": 4,
+        "heads_per_ngram": 2,
+        "ngram_vocab_size_base": 128,
+        "ple_layer_ids": [2, 6],
+        "eos_token_id": _VOCABULARY.index(_TURN_END),
+    },
+}
+_CONFIGS = {"qwen3_5": CONFIG, "qwen4_moe": QWEN4_CONFIG}
 
 
 def _randomised(parameter: object) -> object:
@@ -170,7 +200,11 @@ def _write_tower(directory: Path) -> None:
 
 
 def write_tiny_vision_checkpoint(
-    directory: Path, *, tower: bool = True, text_only_configs: bool = False
+    directory: Path,
+    *,
+    model_type: Literal["qwen3_5", "qwen4_moe"] = "qwen3_5",
+    tower: bool = True,
+    text_only_configs: bool = False,
 ) -> None:
     """Write the checkpoint into the directory, as `exo-lm DIRECTORY` loads it: the text
     model's weights, the tower's beside them, both configs and the tokenizer. The same
@@ -179,14 +213,16 @@ def write_tiny_vision_checkpoint(
     conversion that left out everything of it: no vision_config, no
     preprocessor_config.json."""
     mx.random.seed(0)
-    model: Any = Model(ModelArgs.from_dict(CONFIG))
+    config = dict(_CONFIGS[model_type])
+    model_class, model_args_class = get_model_classes(config)
+    # nn.Module's own constructor takes nothing; every model's takes its args
+    model = model_class(model_args_class.from_dict(config))  # type: ignore[call-arg]
     model.update(tree_map(_randomised, model.parameters()))
     mx.eval(model.parameters())
     directory.mkdir(parents=True)
     save_model(directory, model)
     if tower:
         _write_tower(directory)
-    config = dict(CONFIG)
     if text_only_configs:
         assert not tower
         del config["vision_config"]
