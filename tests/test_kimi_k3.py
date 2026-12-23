@@ -1,6 +1,7 @@
 """Kimi K3.1 (kimi/kimi_k3.py): its DSA indexer and sparse attention against a dense
 reference. Its caches in a batch are tests/test_batching.py's."""
 
+import json
 import re
 from pathlib import Path
 from typing import Any, cast
@@ -133,3 +134,37 @@ def test_a_pipeline_rank_loads_from_its_own_layers_weights(tmp_path: Path) -> No
         load_model_checked(directory, layers=range(n_layers // 2, n_layers))
     with pytest.raises(MissingWeightsError):
         load_model_checked(directory, layers=range(n_layers // 2 + 1))
+
+
+def test_a_checkpoint_loads_in_its_configs_dtype(tmp_path: Path) -> None:
+    """K3.1 Pro as Moonshot published it: bfloat16, but for the KDA layers' convolution, in
+    float32. Loaded so, the convolution's output and every activation after it were float32,
+    and each bfloat16 Linear made a float32 copy of its weight at every call. The loader
+    casts it as mlx_lm.convert would have, and leaves what the model keeps in float32."""
+    architecture = next(a for a in FAMILY.architectures if a.model_type == "kimi_k31")
+    directory = tmp_path / "checkpoint"
+    write_tiny_checkpoint(architecture, directory)
+    kept_float32 = ("conv.weight", "A_log", "dt_bias", "e_score_correction_bias")
+    weights_path = directory / "model.safetensors"
+    weights = cast(dict[str, mx.array], mx.load(str(weights_path)))
+    stored = {
+        name: weight
+        if name.endswith(kept_float32) or not mx.issubdtype(weight.dtype, mx.floating)
+        else weight.astype(mx.bfloat16)
+        for name, weight in weights.items()
+    }
+    assert any(name.endswith("conv.weight") for name in stored)
+    mx.save_safetensors(str(weights_path), stored, metadata={"format": "mlx"})
+    config_path = directory / "config.json"
+    config = json.loads(config_path.read_text())
+    config_path.write_text(json.dumps({**config, "dtype": "bfloat16"}))
+
+    model = load_model_checked(directory)
+    dtypes = {name: p.dtype for name, p in tree_flatten(model.parameters())}
+    for name, dtype in dtypes.items():
+        if name.endswith(("A_log", "dt_bias", "e_score_correction_bias")):
+            assert dtype == mx.float32, name
+        elif mx.issubdtype(dtype, mx.floating):
+            assert dtype == mx.bfloat16, name
+    hidden = model.language_model.model(mx.array([[1, 2, 3, 4]]))
+    assert hidden.dtype == mx.bfloat16

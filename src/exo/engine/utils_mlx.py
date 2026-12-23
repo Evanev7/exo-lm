@@ -1,7 +1,7 @@
 import json
 import re
 import time
-from collections.abc import Generator, Mapping
+from collections.abc import Callable, Generator, Mapping
 from pathlib import Path
 from typing import Any, Protocol, cast
 
@@ -22,7 +22,7 @@ import contextlib
 import mlx.core as mx
 from loguru import logger
 from mlx import nn
-from mlx.utils import tree_flatten
+from mlx.utils import tree_flatten, tree_map_with_path
 from mlx_lm.generate import generation_stream
 from mlx_lm.tokenizer_utils import TokenizerWrapper
 from mlx_lm.tokenizer_utils import load as load_tokenizer
@@ -87,10 +87,13 @@ def load_model_checked(model_path: Path, layers: range | None = None) -> nn.Modu
     `layers` is the run of layers a pipeline rank keeps. The other layers' parameters may
     then be absent: the rank drops those layers without evaluating them, so a machine can
     hold only the weight files of its own layers (a checkpoint too big for one disk).
+
+    The parameters come out in the type config.json says the model computes in
+    (_cast_to_config_dtype).
     """
     loaded_names: set[str] = set()
     with _record_loaded_weight_names(loaded_names):
-        model, _ = load_model(
+        model, config = load_model(
             model_path,
             lazy=True,
             strict=False,
@@ -112,7 +115,68 @@ def load_model_checked(model_path: Path, layers: range | None = None) -> nn.Modu
             f"model's parameters (e.g. {preview}); they would run randomly initialised. "
             "The model's architecture is probably not supported."
         )
+    _cast_to_config_dtype(model, config, dropped)
     return model
+
+
+# The 16-bit types a config.json names (dtype, or torch_dtype before transformers 4.56)
+_CONFIG_DTYPES = {"bfloat16": mx.bfloat16, "float16": mx.float16}
+
+
+def _config_dtype(config: Mapping[str, object]) -> mx.Dtype | None:
+    """The 16-bit floating-point type the checkpoint's config says its model computes in:
+    its own, or its text model's. None for any other type, and for a config that names none."""
+    text_config = config.get("text_config")
+    for source in (config, text_config if isinstance(text_config, Mapping) else {}):
+        for key in ("dtype", "torch_dtype"):
+            name = cast(Mapping[str, object], source).get(key)
+            if isinstance(name, str) and name in _CONFIG_DTYPES:
+                return _CONFIG_DTYPES[name]
+    return None
+
+
+def _cast_to_config_dtype(
+    model: nn.Module, config: Mapping[str, object], dropped: set[int]
+) -> None:
+    """Cast the floating-point parameters a checkpoint stores wider than its config's 16-bit
+    type to that type, but for those the model's cast_predicate keeps as they are: what
+    mlx_lm.convert does to a checkpoint, for one that is loaded as its authors published it.
+
+    One float32 parameter in the residual stream's path makes every activation after it
+    float32, and a float32 activation through a 16-bit Linear costs a float32 copy of the
+    Linear's whole weight at every call. Kimi K3.1 Pro's official checkpoint stores its KDA
+    layers' convolution in float32: it generated 1 token/s so, and 3.7 cast.
+
+    `dropped` are the parameters (by identity) of layers a pipeline rank doesn't keep.
+    """
+    dtype = _config_dtype(config)
+    if dtype is None:
+        return
+    predicate = cast(
+        Callable[[str], bool], getattr(model, "cast_predicate", lambda _path: True)
+    )
+    cast_names: list[str] = []
+
+    def to_config_dtype(path: str, parameter: object) -> object:
+        if (
+            not isinstance(parameter, mx.array)
+            or id(parameter) in dropped
+            or not mx.issubdtype(parameter.dtype, mx.floating)
+            or parameter.dtype.size <= dtype.size
+            # An nvfp4 layer's global scale stays float32 for gather_qmm, as in mlx_lm.convert
+            or path.endswith("global_scale")
+            or not predicate(path)
+        ):
+            return parameter
+        cast_names.append(path)
+        return parameter.astype(dtype)
+
+    model.update(tree_map_with_path(to_config_dtype, model.parameters()))
+    if cast_names:
+        kinds = sorted({name.rsplit(".", 2)[-2] for name in cast_names if "." in name})
+        logger.info(
+            f"Cast {len(cast_names)} parameters to the config's {dtype}: {', '.join(kinds)}"
+        )
 
 
 def _parameters_outside(model: nn.Module, layers: range) -> set[int]:
