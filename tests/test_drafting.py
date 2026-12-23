@@ -8,7 +8,8 @@ on either side of the tiny checkpoints' thresholds (tests/test_batching.py).
 """
 
 from collections.abc import Callable
-from typing import cast
+from pathlib import Path
+from typing import Any, cast
 
 import mlx.core as mx
 import pytest
@@ -249,3 +250,70 @@ def test_a_drafted_sequence_reports_what_it_reports_alone(model: Model) -> None:
         if ours.top_k is not None and theirs.top_k is not None:
             assert ours.top_k[0][0] == theirs.top_k[0][0] == ours.token
             assert abs(ours.top_k[2] - theirs.top_k[2]) < 1e-2
+
+
+def _rewindable() -> list[Any]:
+    return [
+        param
+        for param in _architectures()
+        if cast(Architecture, param.values[0]).make_rewindable is not None
+    ]
+
+
+class _CountsPasses:
+    """The model, counting its forward passes"""
+
+    def __init__(self, model: Model) -> None:
+        self.model = model
+        self.passes = 0
+
+    def __call__(self, *args: Any, **kwargs: Any) -> mx.array:
+        self.passes += 1
+        return self.model(*args, **kwargs)
+
+
+@pytest.mark.parametrize("rewindable", _rewindable())
+@pytest.mark.parametrize("wrong", WRONG)
+def test_a_model_made_rewindable_goes_back_without_a_second_pass(
+    rewindable: Architecture, wrong: str, tmp_path: Path
+) -> None:
+    """An architecture whose caches cannot all trim, made rewindable as it is when a
+    drafter is loaded for it: a drafted sequence still gets its own tokens, and every step
+    is one pass of the model, whatever was refused."""
+    assert rewindable.make_rewindable is not None
+    directory = tmp_path / "checkpoint"
+    write_tiny_checkpoint(rewindable, directory)
+    model = cast(Model, load_model_checked(directory))
+    mx.eval(model.parameters())
+    run_post_load(model, directory)
+    prompts = [
+        row.tokens
+        for row in random_rows(
+            MODEL_VOCABULARY_SIZE, [(length, 0, 0) for length, _ in REQUESTS]
+        )
+    ]
+    expected = [
+        _alone(model, prompt, max_tokens)
+        for prompt, (_, max_tokens) in zip(prompts, REQUESTS, strict=True)
+    ]
+    rewindable.make_rewindable(model)
+    for prompt, (_, max_tokens), answer in zip(
+        prompts, REQUESTS, expected, strict=True
+    ):
+        drafter = _KnowsTheAnswer(prompt, answer, WRONG[wrong])
+        counted = _CountsPasses(model)
+        batch = DecodeBatch(
+            cast(Model, counted), frozenset(), draft_tokens=DRAFT_TOKENS
+        )
+        cache = make_kv_cache(model)
+        mx.eval(model(mx.array([prompt[:-2]]), cache=cache))
+        clamp_rotating_caches(cache)
+        batch.add(prompt[-2:], cache, _greedy, [], max_tokens, None, drafter.session())
+        tokens: list[int] = []
+        steps = 0
+        while len(batch):
+            tokens += [step.token for step in batch.step(want_top_k=False)]
+            steps += 1
+        assert tokens == answer, f"prompt of {len(prompt)} tokens"
+        # No step made a second pass (the step a sequence ends at may make none)
+        assert counted.passes <= steps

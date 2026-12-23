@@ -90,6 +90,36 @@ def _lazy_cache_metadata(cache: list[object]) -> list[mx.array]:
     return arrays
 
 
+def _entries(cache: list[Any]) -> list[Any]:
+    """The cache's entries, those of its lists of caches among them"""
+    entries: list[Any] = []
+    for entry in cache:
+        inner = cast(list[Any] | None, getattr(entry, "caches", None))
+        entries += [entry] if inner is None else _entries(list(inner))
+    return entries
+
+
+def _go_back(
+    entries: list[Any], trimmable: list[bool], kept: int, refused: int
+) -> bool:
+    """Take the caches back past the last `refused` tokens of the pass they just took,
+    of which the first `kept` stand, if every one of them can go: one that kept what its
+    pass was (`last_pass`) to where its first tokens left it, the others by trimming, if
+    they could trim before the pass and still can. Otherwise none is touched."""
+    passes = [cast(Any, getattr(entry, "last_pass", None)) for entry in entries]
+    if not all(
+        last_pass is not None or (could and entry.is_trimmable())
+        for entry, last_pass, could in zip(entries, passes, trimmable, strict=True)
+    ):
+        return False
+    for entry, last_pass in zip(entries, passes, strict=True):
+        if last_pass is not None:
+            last_pass.keep_first(entry, kept)
+        else:
+            entry.trim(refused)
+    return True
+
+
 def _top_k(
     logprobs: mx.array, sampled: mx.array
 ) -> tuple[mx.array, mx.array, mx.array]:
@@ -326,7 +356,8 @@ class DecodeBatch:
         fed = [next_token, *drafts]
         # Before the pass: the caches that cannot go back a few tokens go back to this
         before = copy.deepcopy(self._cache)
-        trimmable = all(entry.is_trimmable() for entry in self._cache)
+        entries = _entries(self._cache)
+        trimmable = [entry.is_trimmable() for entry in entries]
         logits = self.model(mx.array([fed], dtype=inputs.dtype), cache=self._cache)[0]
         hidden = self._hidden()
         sampled, logprobs = self._sample_after_each(row, logits, drafts)
@@ -351,15 +382,11 @@ class DecodeBatch:
                 return steps
 
         refused = len(drafts) - accepted
-        if refused:
-            if trimmable and all(entry.is_trimmable() for entry in self._cache):
-                for entry in self._cache:
-                    entry.trim(refused)
-            else:
-                # Back to before the pass, and through the tokens that stood again
-                self._cache = before
-                again = mx.array([fed[: accepted + 1]], dtype=inputs.dtype)
-                mx.eval(self.model(again, cache=self._cache))
+        if refused and not _go_back(entries, trimmable, accepted + 1, refused):
+            # Back to before the pass, and through the tokens that stood again
+            self._cache = before
+            again = mx.array([fed[: accepted + 1]], dtype=inputs.dtype)
+            mx.eval(self.model(again, cache=self._cache))
         mx.eval(*_lazy_cache_metadata(self._cache))
 
         self._tokens = sampled[accepted : accepted + 1]

@@ -33,3 +33,6 @@ def gated_delta_kernel(
     state: mx.array,
     mask: Optional[mx.array] = ...,
 ) -> tuple[mx.array, mx.array]: ...
+def normalize_qk(
+    q: mx.array, k: mx.array, *, inv_scale: float, eps: float
+) -> tuple[mx.array, mx.array]: ...

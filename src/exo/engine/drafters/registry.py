@@ -43,6 +43,8 @@ def load_drafter(
     taps = {} if architecture is None else architecture.taps
     parts = tapped(model, taps, kind.needs)
     drafter = kind.load(path, config, parts)
+    if architecture is not None and architecture.make_rewindable is not None:
+        architecture.make_rewindable(model)
     if not drafter.layers:
         return drafter, None
     return drafter, LayerOutputs(parts[LAYERS], drafter.layers)

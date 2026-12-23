@@ -16,6 +16,7 @@ from exo.engine.models.family import (
     TokenizerLoader,
 )
 from exo.engine.models.qwen3 import tokenizer
+from exo.engine.models.qwen3.gated_delta import make_rewindable
 from exo.engine.models.qwen3.qwen4_exp import Model as Qwen4ExpModel
 from exo.engine.models.qwen3.qwen4_exp import (
     ModelArgs as Qwen4ExpModelArgs,
@@ -150,6 +151,7 @@ FAMILY = ModelFamily(
         ),
         Architecture(
             model_type="qwen3_5",
+            make_rewindable=make_rewindable,
             taps=LANGUAGE_MODEL_TAPS,
             model_class=Qwen3_5TextModel,
             tensor_parallel=QwenShardingStrategy,
@@ -174,6 +176,7 @@ FAMILY = ModelFamily(
         ),
         Architecture(
             model_type="qwen3_5_moe",
+            make_rewindable=make_rewindable,
             taps=LANGUAGE_MODEL_TAPS,
             model_class=Qwen3_5MoeModel,
             tensor_parallel=QwenShardingStrategy,
