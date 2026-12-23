@@ -75,7 +75,7 @@ def _record_loaded_weight_names(names: set[str]) -> Generator[None]:
         nn.Module.load_weights = original  # type: ignore[method-assign]
 
 
-def load_model_checked(model_path: Path) -> nn.Module:
+def load_model_checked(model_path: Path, layers: range | None = None) -> nn.Module:
     """mlx-lm's load_model(lazy=True, strict=False), refusing checkpoints that leave
     model parameters unset.
 
@@ -83,6 +83,10 @@ def load_model_checked(model_path: Path) -> nn.Module:
     towers), but it also silently keeps any parameter the checkpoint lacks at its random
     initialisation. That is how GLM-5.2/5.3 ran with 57 randomly initialised DSA indexers
     on an mlx-lm without cross-layer indexer sharing.
+
+    `layers` is the run of layers a pipeline rank keeps. The other layers' parameters may
+    then be absent: the rank drops those layers without evaluating them, so a machine can
+    hold only the weight files of its own layers (a checkpoint too big for one disk).
     """
     loaded_names: set[str] = set()
     with _record_loaded_weight_names(loaded_names):
@@ -95,8 +99,12 @@ def load_model_checked(model_path: Path) -> nn.Module:
             model_config={"model_file": None},
             get_model_classes=get_model_classes,
         )
-    parameter_names = {name for name, _ in tree_flatten(model.parameters())}
-    missing = sorted(parameter_names - loaded_names)
+    dropped = _parameters_outside(model, layers) if layers is not None else set()
+    missing = sorted(
+        name
+        for name, parameter in tree_flatten(model.parameters())
+        if name not in loaded_names and id(parameter) not in dropped
+    )
     if missing:
         preview = ", ".join(missing[:8])
         raise MissingWeightsError(
@@ -105,6 +113,18 @@ def load_model_checked(model_path: Path) -> nn.Module:
             "The model's architecture is probably not supported."
         )
     return model
+
+
+def _parameters_outside(model: nn.Module, layers: range) -> set[int]:
+    """The parameters (by identity: the model still holds them) of the layers a pipeline
+    rank keeping `layers` drops."""
+    all_layers = get_layers(get_inner_model(model))
+    return {
+        id(parameter)
+        for i, layer in enumerate(all_layers)
+        if i not in layers
+        for _, parameter in tree_flatten(layer.parameters())
+    }
 
 
 def load_mlx_items(
@@ -156,7 +176,13 @@ def shard_and_load(
 ) -> Generator[ModelLoadingResponse, None, tuple[nn.Module, TokenizerWrapper]]:
     model_path = spec.model_path
 
-    model = load_model_checked(model_path)
+    # A pipeline rank needs the weights of its own layers only
+    model = load_model_checked(
+        model_path,
+        layers=range(spec.start_layer, spec.end_layer)
+        if spec.sharding == "pipeline"
+        else None,
+    )
     logger.debug(model)
     assert isinstance(model, nn.Module)
 

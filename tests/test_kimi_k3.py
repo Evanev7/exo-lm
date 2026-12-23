@@ -1,6 +1,8 @@
 """Kimi K3.1 (kimi/kimi_k3.py): its DSA indexer and sparse attention against a dense
 reference. Its caches in a batch are tests/test_batching.py's."""
 
+import re
+from pathlib import Path
 from typing import Any, cast
 
 import mlx.core as mx
@@ -11,6 +13,8 @@ from mlx_lm.models.base import create_causal_mask
 from exo.engine.models.kimi.family import FAMILY
 from exo.engine.models.kimi.kimi_k3 import KimiK3Model
 from exo.engine.models.registry import get_model_classes
+from exo.engine.utils_mlx import MissingWeightsError, load_model_checked
+from tests.tiny import write_tiny_checkpoint
 
 VOCAB = 64
 # The tiny K3.1's indexer keeps 16 keys: sparse from the 17th token on
@@ -94,3 +98,38 @@ def test_sparse_attention_is_dense_attention_over_the_chosen_keys(
     out = out.transpose(0, 2, 1, 3).reshape(1, length, -1)
     dense = attention.o_proj(out * mx.sigmoid(attention.g_proj(x)))
     assert mx.abs(sparse - dense).max().item() < 1e-5
+
+
+def _keep_layers(directory: Path, layers: range) -> None:
+    """Leave the checkpoint the weights of these layers alone, and what belongs to no layer:
+    what a pipeline rank's disk holds of a checkpoint too big for it."""
+    weights_path = directory / "model.safetensors"
+    weights = cast(dict[str, mx.array], mx.load(str(weights_path)))
+    layer_of = re.compile(r"\.layers\.(\d+)\.")
+    kept = {
+        name: weight
+        for name, weight in weights.items()
+        if (match := layer_of.search(name)) is None or int(match.group(1)) in layers
+    }
+    assert len(kept) < len(weights)
+    mx.save_safetensors(str(weights_path), kept, metadata={"format": "mlx"})
+
+
+def test_a_pipeline_rank_loads_from_its_own_layers_weights(tmp_path: Path) -> None:
+    """K3.1 Pro is bigger than a disk: each rank holds its own layers' files. The loader
+    takes that for the rank's layers, and still refuses it for any others."""
+    architecture = next(a for a in FAMILY.architectures if a.model_type == "kimi_k31")
+    directory = tmp_path / "checkpoint"
+    write_tiny_checkpoint(architecture, directory)
+    n_layers = len(load_model_checked(directory).layers)
+    half = range(n_layers // 2)
+    _keep_layers(directory, half)
+
+    model = load_model_checked(directory, layers=half)
+    mx.eval([model.layers[i].parameters() for i in half])
+    with pytest.raises(MissingWeightsError):
+        load_model_checked(directory)
+    with pytest.raises(MissingWeightsError):
+        load_model_checked(directory, layers=range(n_layers // 2, n_layers))
+    with pytest.raises(MissingWeightsError):
+        load_model_checked(directory, layers=range(n_layers // 2 + 1))
