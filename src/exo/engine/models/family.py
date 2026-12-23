@@ -176,11 +176,15 @@ class Architecture:
     # built from the tokenizer, or weights read from the checkpoint files at run time.
     post_load: Callable[[nn.Module, Path], None] | None = None
     # What the loaded (and sharded) model does with a request's media (images), from its
-    # checkpoint folder and the group it is split across: None for a checkpoint that
+    # checkpoint folder, the folder its towers are in if that is another
+    # (--vision-weights), and the group it is split across: None for a checkpoint that
     # serves text alone (one that came without its vision tower, say). An architecture
     # without it takes no media.
     load_media: (
-        Callable[[nn.Module, Path, mx.distributed.Group | None], MediaModel | None]
+        Callable[
+            [nn.Module, Path, Path | None, mx.distributed.Group | None],
+            MediaModel | None,
+        ]
         | None
     ) = None
     # PromptEncoder.exact_think_tags for a model rendered through its Jinja chat template:

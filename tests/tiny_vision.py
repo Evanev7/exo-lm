@@ -155,12 +155,29 @@ def _write_tokenizer(directory: Path) -> None:
     )
 
 
-def write_tiny_vision_checkpoint(directory: Path, *, tower: bool = True) -> None:
+def _write_tower(directory: Path) -> None:
+    """The tower's weights, the same every time, under `vision_tower.` as an MLX
+    conversion has them."""
+    mx.random.seed(1)
+    vision = VisionTower(VISION_ARGS)
+    vision.update(tree_map(_randomised, vision.parameters()))
+    weights = {
+        f"vision_tower.{name}": value
+        for name, value in tree_flatten(vision.parameters())
+    }
+    mx.eval(weights)
+    mx.save_safetensors(str(directory / "model-vision.safetensors"), weights)
+
+
+def write_tiny_vision_checkpoint(
+    directory: Path, *, tower: bool = True, text_only_configs: bool = False
+) -> None:
     """Write the checkpoint into the directory, as `exo-lm DIRECTORY` loads it: the text
-    model's weights, the tower's beside them under `vision_tower.` (as an MLX conversion
-    has them), both configs and the tokenizer. The same weights every time. Without
-    `tower`, the conversion that left it out: the configs say it takes images, and no
-    file has the tower."""
+    model's weights, the tower's beside them, both configs and the tokenizer. The same
+    weights every time. Without `tower`, the conversion that left it out: the configs say
+    it takes images, and no file has the tower. With `text_only_configs` as well, the
+    conversion that left out everything of it: no vision_config, no
+    preprocessor_config.json."""
     mx.random.seed(0)
     model: Any = Model(ModelArgs.from_dict(CONFIG))
     model.update(tree_map(_randomised, model.parameters()))
@@ -168,17 +185,25 @@ def write_tiny_vision_checkpoint(directory: Path, *, tower: bool = True) -> None
     directory.mkdir(parents=True)
     save_model(directory, model)
     if tower:
-        vision = VisionTower(VISION_ARGS)
-        vision.update(tree_map(_randomised, vision.parameters()))
-        weights = {
-            f"vision_tower.{name}": value
-            for name, value in tree_flatten(vision.parameters())
-        }
-        mx.eval(weights)
-        mx.save_safetensors(str(directory / "model-vision.safetensors"), weights)
+        _write_tower(directory)
+    config = dict(CONFIG)
+    if text_only_configs:
+        assert not tower
+        del config["vision_config"]
+    else:
+        (directory / "preprocessor_config.json").write_text(json.dumps(PREPROCESSOR))
+    (directory / "config.json").write_text(json.dumps(config, indent=2))
+    _write_tokenizer(directory)
+
+
+def write_tiny_vision_tower(directory: Path) -> None:
+    """Write the tower alone into the directory, as `--vision-weights DIRECTORY` takes
+    it: the weights write_tiny_vision_checkpoint puts in a checkpoint, and the two
+    configs."""
+    directory.mkdir(parents=True)
+    _write_tower(directory)
     (directory / "config.json").write_text(json.dumps(CONFIG, indent=2))
     (directory / "preprocessor_config.json").write_text(json.dumps(PREPROCESSOR))
-    _write_tokenizer(directory)
 
 
 def picture(width: int, height: int, seed: int) -> Image.Image:

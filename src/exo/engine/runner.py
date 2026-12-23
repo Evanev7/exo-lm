@@ -184,10 +184,22 @@ def load_engine(
             f"Drafter {spec.drafter_path.name}: up to {draft_tokens} tokens a step"
         )
     architecture = served.architecture
+    media = None
     if architecture is not None and architecture.load_media is not None:
-        media = architecture.load_media(model, spec.model_path, group)
+        media = architecture.load_media(model, spec.model_path, spec.vision_path, group)
         served = dataclasses.replace(served, media=media)
         logger.info(f"Images: {media is not None}")
+    if spec.vision_path is not None and media is None:
+        # Asked for by name: serving text alone would be a surprise at the first image
+        raise ValueError(
+            f"--vision-weights {spec.vision_path} gave the model no vision tower: "
+            + (
+                "its architecture takes no images."
+                if architecture is None or architecture.load_media is None
+                else "the directory lacks the tower's weights, its config.json's "
+                "vision_config and image_token_id, or its preprocessor_config.json."
+            )
+        )
     engine = BatchGenerator(
         model=model,
         drafter=drafter,

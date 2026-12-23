@@ -3,6 +3,7 @@ from .api import BenchChatCompletionResponse as BenchChatCompletionResponse
 from .api import CancelCommandResponse as CancelCommandResponse
 from .api import ChatCompletionChoice as ChatCompletionChoice
 from .api import ChatCompletionMessage as ChatCompletionMessage
+from .api import ChatCompletionMessageImage as ChatCompletionMessageImage
 from .api import ChatCompletionMessageText as ChatCompletionMessageText
 from .api import ChatCompletionRequest as ChatCompletionRequest
 from .api import ChatCompletionResponse as ChatCompletionResponse

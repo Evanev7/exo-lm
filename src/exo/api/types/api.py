@@ -50,6 +50,23 @@ class ChatCompletionMessageText(BaseModel):
     text: str
 
 
+class ImageUrlObject(BaseModel):
+    url: str
+    # OpenAI's hint of how closely to look: accepted, and not used
+    detail: str | None = None
+
+
+class ChatCompletionMessageImage(BaseModel):
+    type: Literal["image_url"]
+    # A base64 data URL: the server fetches nothing
+    image_url: ImageUrlObject | str
+
+    @property
+    def url(self) -> str:
+        image_url = self.image_url
+        return image_url if isinstance(image_url, str) else image_url.url
+
+
 class ToolCallItem(BaseModel):
     id: str = Field(default_factory=lambda: str(uuid4()))
     name: str
@@ -79,9 +96,12 @@ class ToolCall(BaseModel):
 
 class ChatCompletionMessage(BaseModel):
     role: Literal["system", "user", "assistant", "developer", "tool", "function"]
-    # Text only: a part of any other type fails validation
+    # Text and images: a part of any other type fails validation
     content: (
-        str | ChatCompletionMessageText | list[ChatCompletionMessageText] | None
+        str
+        | ChatCompletionMessageText
+        | list[ChatCompletionMessageText | ChatCompletionMessageImage]
+        | None
     ) = None
     reasoning_content: str | None = None
     name: str | None = None

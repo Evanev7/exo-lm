@@ -51,6 +51,10 @@ class ModelSpec(FrozenModel):
     # is (its family is its config.json model_type's).
     model_id: ModelId
     model_path: Path
+    # Where the model's vision tower is, for a checkpoint that came without it
+    # (--vision-weights): a directory with the tower's weights and its configs. None for
+    # the model's own, if it has one.
+    vision_path: Path | None = None
     n_layers: int
     # Bytes of weights in model_path
     storage_size: int

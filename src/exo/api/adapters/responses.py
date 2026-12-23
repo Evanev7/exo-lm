@@ -7,6 +7,7 @@ from typing import Any
 
 from fastapi import HTTPException
 
+from exo.api.adapters.media import image_url, message_content
 from exo.api.collected_response import GenerationFailedError
 from exo.api.types import ToolCallItem, Usage
 from exo.api.types.openai_responses import (
@@ -29,6 +30,7 @@ from exo.api.types.openai_responses import (
     ResponseFunctionCallItem,
     ResponseIncompleteDetails,
     ResponseInProgressEvent,
+    ResponseInputImagePart,
     ResponseInputMessage,
     ResponseItem,
     ResponseMessageItem,
@@ -57,6 +59,7 @@ from exo.types.chunks import (
 )
 from exo.types.common import CommandId
 from exo.types.text_generation import (
+    ImageUrl,
     InputMessage,
     InputMessageContent,
     TextGenerationTaskParams,
@@ -109,11 +112,21 @@ def _format_sse(event: ResponsesStreamEvent) -> str:
     return f"event: {event.type}\ndata: {event.model_dump_json(exclude_none=True)}\n\n"
 
 
-def _extract_content(content: str | list[ResponseContentPart]) -> str:
-    """Extract plain text from a content field that may be a string or list of parts."""
+def _content_parts(content: str | list[ResponseContentPart]) -> list[str | ImageUrl]:
+    """A content field, a string or a list of parts, as its text and images in order."""
     if isinstance(content, str):
-        return content
-    return "".join(part.text for part in content)
+        return [content]
+    parts: list[str | ImageUrl] = []
+    for part in content:
+        if not isinstance(part, ResponseInputImagePart):
+            parts.append(part.text)
+        elif part.image_url is None:
+            raise _refuse(
+                "This server keeps no files: an input_image needs its image_url, a base64 data URL"
+            )
+        else:
+            parts.append(image_url(part.image_url))
+    return parts
 
 
 def _append_tool_call(
@@ -182,6 +195,7 @@ def responses_request_to_text_generation(
         )
     input_value: list[InputMessage]
     built_chat_template: list[dict[str, Any]] | None = None
+    images: list[ImageUrl] = []
     if isinstance(request.input, str):
         input_value = [
             InputMessage(role="user", content=InputMessageContent(request.input))
@@ -206,14 +220,20 @@ def responses_request_to_text_generation(
         for item in request.input:
             match item:
                 case ResponseInputMessage():
-                    content = _extract_content(item.content)
+                    template_content, content, message_images = message_content(
+                        _content_parts(item.content), item.role, joined_by=""
+                    )
+                    images += message_images
                     if item.role in ("user", "assistant", "developer"):
                         input_messages.append(
                             InputMessage(
                                 role=item.role, content=InputMessageContent(content)
                             )
                         )
-                    turn: dict[str, Any] = {"role": item.role, "content": content}
+                    turn: dict[str, Any] = {
+                        "role": item.role,
+                        "content": template_content,
+                    }
                     if item.role == "assistant":
                         take_reasoning(turn)
                     chat_template_messages.append(turn)
@@ -282,6 +302,7 @@ def responses_request_to_text_generation(
         stop=request.stop,
         seed=request.seed,
         chat_template_messages=built_chat_template,
+        images=images or None,
         reasoning_effort=resolved_effort,
         enable_thinking=resolved_thinking,
     )

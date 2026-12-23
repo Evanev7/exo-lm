@@ -53,6 +53,7 @@ from exo.types.model import (
 class Args(argparse.Namespace):
     model: str
     revision: str | None
+    vision_weights: str | None
     served_model_name: list[str] | None
     host: str
     port: int | None
@@ -96,6 +97,11 @@ def parse_args(argv: list[str]) -> Args:
     )
     parser.add_argument(
         "--revision", help="revision of the model in the Hugging Face cache"
+    )
+    parser.add_argument(
+        "--vision-weights",
+        metavar="MODEL",
+        help="where the model's vision tower is, for a checkpoint that came without it: a directory, or a Hugging Face id that is already in the Hugging Face cache, with the tower's weights, config.json and preprocessor_config.json (default: the model's own, and a model without one takes text alone). On several machines, every rank is given it",
     )
     parser.add_argument(
         "--served-model-name",
@@ -367,11 +373,16 @@ def build_spec(args: Args, world_size: int) -> tuple[ModelSpec, dict[str, object
         if args.draft_tokens < 1:
             raise UsageError("--draft-tokens must be at least 1")
 
+    vision_path = None
+    if args.vision_weights is not None:
+        _, vision_path = resolve_model(args.vision_weights)
+
     spec = ModelSpec(
         model_id=model_id,
         model_path=model_path,
         drafter_path=drafter_path,
         draft_tokens=args.draft_tokens,
+        vision_path=vision_path,
         n_layers=n_layers,
         storage_size=weights_size(model_path),
         context_length=args.context_length,

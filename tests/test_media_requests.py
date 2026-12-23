@@ -43,7 +43,7 @@ from exo.engine.utils_mlx import (
     run_post_load,
 )
 from exo.types.common import ModelId
-from exo.types.text_generation import TextGenerationTaskParams
+from exo.types.text_generation import ImageUrl, TextGenerationTaskParams
 from tests.tiny_vision import (
     IMAGE_TOKEN_ID,
     data_url,
@@ -71,7 +71,7 @@ class Engine:
             model_type=model_type,
             model_id=ModelId("tiny"),
         )
-        self.media = load_images(loaded, directory, None)
+        self.media = load_images(loaded, directory, None, None)
         self.served: ServedModel = dataclasses.replace(served, media=self.media)
         self.new_generator()
 
@@ -165,7 +165,8 @@ def request_of(
         model=ModelId("tiny"),
         input=[],
         chat_template_messages=messages,
-        images=[data_url(part) for part in parts if not isinstance(part, str)] or None,
+        images=[ImageUrl(data_url(part)) for part in parts if not isinstance(part, str)]
+        or None,
         max_output_tokens=MAX_TOKENS,
         temperature=0.0,
     )
@@ -389,13 +390,13 @@ def test_an_image_is_resized_to_at_most_the_engines_limit(
     directory = tmp_path / "checkpoint"
     write_tiny_vision_checkpoint(directory)
     loaded = load_model_checked(directory)
-    theirs = load_images(loaded, directory, None)
+    theirs = load_images(loaded, directory, None, None)
     assert theirs is not None
     # The tiny checkpoint's own: 64 by 64 pixels, 8 tokens by 8
     assert theirs.args.max_pixels == 64 * 64
 
     monkeypatch.setattr(images_module, "_MAX_PIXELS", 32 * 32)
-    limited = load_images(loaded, directory, None)
+    limited = load_images(loaded, directory, None, None)
     assert limited is not None
     assert limited.args.max_pixels == 32 * 32
     large = decode_image(data_url(picture(200, 200, 0)))

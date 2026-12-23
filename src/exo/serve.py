@@ -206,6 +206,7 @@ def run(
                 spec,
                 served_names,
                 context_length=engine.context_length,
+                takes_images=engine.served.media is not None,
                 # Not a flag: a command line is there for every user of the machine to read
                 api_key=os.environ.get("EXO_LM_API_KEY") or None,
             )

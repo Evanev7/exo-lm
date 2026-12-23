@@ -68,6 +68,9 @@ def _render_prompt(
     request is at fault, not the model."""
     if params.prompt is not None:
         return params.prompt
+    if params.images and served.media is None:
+        # Before the template is asked to render parts it was not written for
+        raise RequestRefusedError(InvalidRequest("the model does not take images"))
     try:
         return apply_chat_template(tokenizer, params, served)
     except TemplateError as error:

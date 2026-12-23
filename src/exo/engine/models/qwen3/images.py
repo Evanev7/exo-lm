@@ -235,27 +235,52 @@ def _tower_weights(model_path: Path) -> dict[str, mx.array]:
     return weights
 
 
+def _json(path: Path) -> dict[str, object]:
+    return cast(dict[str, object], json.loads(path.read_text()))
+
+
 def load_images(
-    model: nn.Module, model_path: Path, group: mx.distributed.Group | None
+    model: nn.Module,
+    model_path: Path,
+    vision_path: Path | None,
+    group: mx.distributed.Group | None,
 ) -> QwenImages | None:
     """What the checkpoint has for images, or None for one that serves text alone: one
     whose config has no vision_config, or that came without its tower or without its
-    preprocessor_config.json (conversions leave them out)."""
-    config = cast(
-        dict[str, object], json.loads((model_path / "config.json").read_text())
-    )
+    preprocessor_config.json (conversions leave them out).
+
+    With a `vision_path` the tower's weights are read from there, whatever the
+    checkpoint has, and so is whatever of the two configs the checkpoint lacks."""
+    tower_path = vision_path or model_path
+    config = _json(model_path / "config.json")
+    if vision_path is not None and "vision_config" not in config:
+        theirs = _json(vision_path / "config.json")
+        config = {
+            **config,
+            **{
+                name: theirs[name]
+                for name in ("vision_config", "image_token_id")
+                if name in theirs and name not in config
+            },
+        }
     image_token_id = config.get("image_token_id")
     if "vision_config" not in config or not isinstance(image_token_id, int):
         return None
-    preprocessor_path = model_path / "preprocessor_config.json"
-    if not preprocessor_path.exists():
+    preprocessor_path = next(
+        (
+            folder / "preprocessor_config.json"
+            for folder in (model_path, tower_path)
+            if (folder / "preprocessor_config.json").exists()
+        ),
+        None,
+    )
+    if preprocessor_path is None:
         logger.warning(
             f"{model_path} has a vision_config and no preprocessor_config.json: "
             "serving text alone"
         )
         return None
-    preprocessor = cast(dict[str, object], json.loads(preprocessor_path.read_text()))
-    args = VisionArgs.from_config(config, preprocessor)
+    args = VisionArgs.from_config(config, _json(preprocessor_path))
     if args.max_pixels > _MAX_PIXELS:
         logger.info(
             f"Images are resized to at most {_MAX_PIXELS} pixels, not the checkpoint's "
@@ -265,18 +290,18 @@ def load_images(
     if group is not None and group.rank() != 0:
         has_tower = any(
             name.startswith(_WEIGHT_PREFIXES)
-            for path in model_path.glob("*.safetensors")
+            for path in tower_path.glob("*.safetensors")
             for name in _tensor_names(path)
         )
         if not has_tower:
             return None
         return QwenImages(model, args, image_token_id, None, group)
-    weights = _tower_weights(model_path)
+    weights = _tower_weights(tower_path)
     if not weights:
-        logger.info(f"{model_path} has no vision tower: serving text alone")
+        logger.info(f"{tower_path} has no vision tower: serving text alone")
         return None
     tower = VisionTower(args)
     tower.load_weights(list(tower.sanitize(weights).items()), strict=True)
     mx.eval(tower.parameters())
-    logger.info(f"Vision tower loaded: {len(weights)} tensors")
+    logger.info(f"Vision tower loaded from {tower_path}: {len(weights)} tensors")
     return QwenImages(model, args, image_token_id, tower, group)

@@ -34,8 +34,20 @@ class ResponseOutputTextPart(BaseModel, frozen=True):
     text: str
 
 
-# Text only: a part of any other type (an image, a file) fails validation
-ResponseContentPart = ResponseInputTextPart | ResponseOutputTextPart
+class ResponseInputImagePart(BaseModel, frozen=True):
+    """Image content part in a Responses API input message."""
+
+    type: Literal["input_image"]
+    # A base64 data URL: the server fetches nothing, and keeps no files (file_id)
+    image_url: str | None = None
+    file_id: str | None = None
+    detail: str | None = None
+
+
+# Text and images: a part of any other type (a file) fails validation
+ResponseContentPart = (
+    ResponseInputTextPart | ResponseOutputTextPart | ResponseInputImagePart
+)
 
 
 # Request input item types

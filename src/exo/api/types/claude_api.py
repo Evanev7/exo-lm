@@ -48,22 +48,45 @@ class ClaudeToolUseBlock(BaseModel, frozen=True):
     input: dict[str, Any]
 
 
+class ClaudeImageSource(BaseModel, frozen=True):
+    """Where an image block's image is: its base64 and media type. A url is declared so
+    that it can be refused for what it is (the server fetches nothing), unless it is a
+    data URL."""
+
+    type: Literal["base64", "url"]
+    media_type: str | None = None
+    data: str | None = None
+    url: str | None = None
+
+
+class ClaudeImageBlock(BaseModel, frozen=True):
+    """Image content block in Claude Messages API request."""
+
+    type: Literal["image"]
+    source: ClaudeImageSource
+    cache_control: dict[str, str] | None = None
+
+
 class ClaudeToolResultBlock(BaseModel, frozen=True):
     """Tool result content block in Claude Messages API request."""
 
     type: Literal["tool_result"] = "tool_result"
     tool_use_id: str
-    content: str | list[ClaudeTextBlock] | None = None
+    content: str | list[ClaudeTextBlock | ClaudeImageBlock] | None = None
     is_error: bool | None = None
     cache_control: dict[str, str] | None = None
 
 
 ClaudeContentBlock = ClaudeTextBlock | ClaudeThinkingBlock | ClaudeToolUseBlock
 
-# Input content blocks can also include tool_result (sent by user after tool_use). Text
-# only: a block of any other type (an image) fails validation.
+# Input content blocks can also include tool_result (sent by user after tool_use) and
+# images: a block of any other type (a document) fails validation.
 ClaudeInputContentBlock = (
-    ClaudeTextBlock | ClaudeThinkingBlock | ClaudeToolUseBlock | ClaudeToolResultBlock
+    ClaudeTextBlock
+    | ClaudeImageBlock
+    | ClaudeThinkingBlock
+    | ClaudeToolUseBlock
+    | ClaudeToolResultBlock
 )
 
 

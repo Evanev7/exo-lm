@@ -150,10 +150,13 @@ def create_app(
     served_names: list[str],
     *,
     context_length: int,
+    takes_images: bool = False,
     api_key: str | None = None,
 ) -> FastAPI:
     """The API for the model `spec`, which requests name by any of `served_names`, and which
-    answers only requests that carry `api_key`, if there is one."""
+    answers only requests that carry `api_key`, if there is one. `takes_images` is whether
+    the loaded model does, which the model lists say (a request with images is refused by
+    the model's rank otherwise)."""
     app = FastAPI(title="exo")
     # Added before CORS, so inside it: a refusal has the CORS headers a browser needs to read it
     if api_key is not None:
@@ -235,7 +238,7 @@ def create_app(
                     name=spec.model_id.short(),
                     context_length=context_length,
                     storage_size_megabytes=round(spec.storage_size / 1024**2),
-                    capabilities=["text"],
+                    capabilities=["text", "vision"] if takes_images else ["text"],
                 )
                 for served_name in served_names
             ]
@@ -473,6 +476,8 @@ def create_app(
                 detail=f"Model not found: {model_name}",
             )
         capabilities: list[OllamaCapability] = ["completion", "tools"]
+        if takes_images:
+            capabilities.append("vision")
         model_info: dict[str, Any] = {
             "general.architecture": "unknown",
             "general.basename": str(spec.model_id),

@@ -2,11 +2,9 @@ from __future__ import annotations
 
 import json
 from collections.abc import AsyncGenerator
-from http import HTTPStatus
 from typing import Any
 
-from fastapi import HTTPException
-
+from exo.api.adapters.media import base64_image, message_content
 from exo.api.collected_response import GenerationFailedError
 from exo.api.types.ollama_api import (
     OllamaChatRequest,
@@ -26,6 +24,7 @@ from exo.types.chunks import (
     ToolCallChunk,
 )
 from exo.types.text_generation import (
+    ImageUrl,
     InputMessage,
     InputMessageContent,
     TextGenerationTaskParams,
@@ -74,11 +73,17 @@ def _get_usage(
     return (None, None)
 
 
-def _refuse_images() -> HTTPException:
-    return HTTPException(
-        status_code=HTTPStatus.BAD_REQUEST,
-        detail="This server takes text only: the request has images",
-    )
+def _with_images(
+    images: list[str] | None, text: str, role: str
+) -> tuple[str | list[dict[str, Any]], list[ImageUrl]]:
+    """A message's content for the chat template, and its images: Ollama's come beside
+    the text, as their base64 alone, and are shown before it."""
+    parts: list[str | ImageUrl] = [
+        *(base64_image(data, "application/octet-stream") for data in images or []),
+        text,
+    ]
+    content, _, urls = message_content(parts, role)
+    return content, urls
 
 
 def _error_line(chunk: ErrorChunk) -> str:
@@ -95,10 +100,12 @@ def ollama_request_to_text_generation(
     chat_template_messages: list[dict[str, Any]] = []
     tool_message_index = 0
 
+    images: list[ImageUrl] = []
+
     for msg in request.messages:
-        if msg.images:
-            raise _refuse_images()
         content = msg.content or ""
+        template_content, message_images = _with_images(msg.images, content, msg.role)
+        images += message_images
 
         if msg.role == "system":
             if instructions is None:
@@ -115,7 +122,7 @@ def ollama_request_to_text_generation(
                 InputMessage(role=msg.role, content=InputMessageContent(content))
             )
 
-        dumped: dict[str, Any] = {"role": msg.role, "content": content}
+        dumped: dict[str, Any] = {"role": msg.role, "content": template_content}
         if msg.thinking is not None:
             dumped["thinking"] = msg.thinking
         if msg.tool_calls is not None:
@@ -168,6 +175,7 @@ def ollama_request_to_text_generation(
         tools=request.tools,
         enable_thinking=request.think,
         chat_template_messages=chat_template_messages or None,
+        images=images or None,
     )
 
 
@@ -306,12 +314,11 @@ def ollama_generate_request_to_text_generation(
     request: OllamaGenerateRequest,
 ) -> TextGenerationTaskParams:
     """Convert Ollama generate request to exo's internal text generation format."""
-    if request.images:
-        raise _refuse_images()
     chat_template_messages: list[dict[str, Any]] = []
     if request.system:
         chat_template_messages.append({"role": "system", "content": request.system})
-    chat_template_messages.append({"role": "user", "content": request.prompt})
+    template_content, images = _with_images(request.images, request.prompt, "user")
+    chat_template_messages.append({"role": "user", "content": template_content})
 
     options = request.options
     return TextGenerationTaskParams(
@@ -331,6 +338,7 @@ def ollama_generate_request_to_text_generation(
         stream=request.stream,
         enable_thinking=request.think,
         chat_template_messages=chat_template_messages or None,
+        images=images or None,
     )
 
 

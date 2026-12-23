@@ -3,8 +3,12 @@
 import json
 import re
 from collections.abc import AsyncGenerator
+from http import HTTPStatus
 from typing import Any, Literal
 
+from fastapi import HTTPException
+
+from exo.api.adapters.media import base64_image, image_url, message_content
 from exo.api.collected_response import GenerationFailedError, request_error
 from exo.api.types import FinishReason, Usage
 from exo.api.types.claude_api import (
@@ -14,6 +18,7 @@ from exo.api.types.claude_api import (
     ClaudeContentBlockStopEvent,
     ClaudeErrorDetail,
     ClaudeErrorEvent,
+    ClaudeImageBlock,
     ClaudeInputJsonDelta,
     ClaudeMessageDelta,
     ClaudeMessageDeltaEvent,
@@ -41,6 +46,7 @@ from exo.types.chunks import (
 from exo.types.common import CommandId
 from exo.types.text_generation import (
     ChatTemplateValue,
+    ImageUrl,
     InputMessage,
     InputMessageContent,
     TextGenerationTaskParams,
@@ -63,16 +69,33 @@ def finish_reason_to_claude_stop_reason(
     return mapping.get(finish_reason, "end_turn")
 
 
-def _extract_tool_result_text(block: ClaudeToolResultBlock) -> str:
-    """The text of a tool_result, marked as an error where the tool failed: chat templates
-    have no field for that."""
+def _image(block: ClaudeImageBlock) -> ImageUrl:
+    """An image block's image, as the data URL every API's images become."""
+    source = block.source
+    if source.type == "url":
+        return image_url(source.url or "")
+    if source.data is None:
+        raise HTTPException(
+            status_code=HTTPStatus.BAD_REQUEST,
+            detail="An image block's base64 source needs its data",
+        )
+    return base64_image(source.data, source.media_type or "image/png")
+
+
+def _tool_result_parts(block: ClaudeToolResultBlock) -> list[str | ImageUrl]:
+    """The text and images of a tool_result in order, marked as an error where the tool
+    failed: chat templates have no field for that."""
+    parts: list[str | ImageUrl]
     if block.content is None:
-        text = ""
+        parts = [""]
     elif isinstance(block.content, str):
-        text = block.content
+        parts = [block.content]
     else:
-        text = "".join(sub.text for sub in block.content)
-    return f"Error: {text}" if block.is_error else text
+        parts = [
+            sub.text if isinstance(sub, ClaudeTextBlock) else _image(sub)
+            for sub in block.content
+        ]
+    return ["Error: ", *parts] if block.is_error else parts
 
 
 # Matches "x-anthropic-billing-header: ...;" (with optional trailing newline)
@@ -111,6 +134,7 @@ def claude_request_to_text_generation(
 
     # Convert messages to input
     input_messages: list[InputMessage] = []
+    images: list[ImageUrl] = []
     for msg in request.messages:
         if isinstance(msg.content, str):
             input_messages.append(
@@ -123,6 +147,8 @@ def claude_request_to_text_generation(
 
         # Process structured content blocks
         text_parts: list[str] = []
+        # The message's text and images, in order
+        parts: list[str | ImageUrl] = []
         thinking_parts: list[str] = []
         tool_calls: list[dict[str, Any]] = []
         tool_results: list[ClaudeToolResultBlock] = []
@@ -130,6 +156,9 @@ def claude_request_to_text_generation(
         for block in msg.content:
             if isinstance(block, ClaudeTextBlock):
                 text_parts.append(block.text)
+                parts.append(block.text)
+            elif isinstance(block, ClaudeImageBlock):
+                parts.append(_image(block))
             elif isinstance(block, ClaudeThinkingBlock):
                 thinking_parts.append(block.thinking)
             elif isinstance(block, ClaudeToolUseBlock):
@@ -148,6 +177,13 @@ def claude_request_to_text_generation(
 
         content = "".join(text_parts)
         reasoning_content = "".join(thinking_parts) if thinking_parts else None
+        # For the chat template: the same text, or the parts when one is an image. With
+        # tool results the message's own images follow them, as its text does.
+        template_content, _, message_images = message_content(
+            parts, msg.role, joined_by=""
+        )
+        if not tool_results:
+            images += message_images
 
         # Build InputMessage from text content
         if msg.role in ("user", "assistant"):
@@ -159,7 +195,7 @@ def claude_request_to_text_generation(
         if tool_calls:
             chat_msg: dict[str, Any] = {
                 "role": "assistant",
-                "content": content,
+                "content": template_content,
                 "tool_calls": tool_calls,
             }
             if reasoning_content:
@@ -167,18 +203,26 @@ def claude_request_to_text_generation(
             chat_template_messages.append(chat_msg)
         elif tool_results:
             for tr in tool_results:
-                chat_template_messages.append(
-                    {
-                        "role": "tool",
-                        "tool_call_id": tr.tool_use_id,
-                        "content": _extract_tool_result_text(tr),
-                    }
+                result_content, _, result_images = message_content(
+                    _tool_result_parts(tr), "tool", joined_by=""
                 )
-            # Text sent beside the results follows them, as the user's
-            if content:
-                chat_template_messages.append({"role": msg.role, "content": content})
+                images += result_images
+                tool_msg: dict[str, Any] = {
+                    "role": "tool",
+                    "tool_call_id": tr.tool_use_id,
+                    "content": result_content,
+                }
+                chat_template_messages.append(tool_msg)
+            # Text and images sent beside the results follow them, as the user's
+            if parts:
+                images += message_images
+                beside: dict[str, Any] = {
+                    "role": msg.role,
+                    "content": template_content,
+                }
+                chat_template_messages.append(beside)
         else:
-            chat_msg = {"role": msg.role, "content": content}
+            chat_msg = {"role": msg.role, "content": template_content}
             if reasoning_content:
                 chat_msg["reasoning_content"] = reasoning_content
             chat_template_messages.append(chat_msg)
@@ -219,6 +263,7 @@ def claude_request_to_text_generation(
         tools=tools,
         enable_thinking=enable_thinking,
         chat_template_messages=chat_template_messages or None,
+        images=images or None,
     )
 
 

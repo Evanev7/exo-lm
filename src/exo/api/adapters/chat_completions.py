@@ -8,6 +8,7 @@ from typing import Any
 
 from fastapi import HTTPException
 
+from exo.api.adapters.media import image_url, message_content
 from exo.api.collected_response import GenerationFailedError, request_error
 from exo.api.types import (
     ChatCompletionChoice,
@@ -32,6 +33,7 @@ from exo.types.chunks import (
 )
 from exo.types.common import CommandId
 from exo.types.text_generation import (
+    ImageUrl,
     InputMessage,
     InputMessageContent,
     TextGenerationTaskParams,
@@ -51,17 +53,30 @@ def chat_request_to_text_generation(
     input_messages: list[InputMessage] = []
     chat_template_messages: list[dict[str, Any]] = []
 
+    images: list[ImageUrl] = []
+
     for msg in request.messages:
-        # Normalize content to string
+        # A message's content as text, and for the chat template: the same string, or
+        # its parts when one of them is an image
         content: str
+        template_content: str | list[dict[str, Any]]
         if msg.content is None:
-            content = ""
+            content = template_content = ""
         elif isinstance(msg.content, str):
-            content = msg.content
+            content = template_content = msg.content
         elif isinstance(msg.content, ChatCompletionMessageText):
-            content = msg.content.text
+            content = template_content = msg.content.text
         else:
-            content = "\n".join(part.text for part in msg.content)
+            template_content, content, message_images = message_content(
+                [
+                    part.text
+                    if isinstance(part, ChatCompletionMessageText)
+                    else image_url(part.url)
+                    for part in msg.content
+                ],
+                msg.role,
+            )
+            images += message_images
 
         # Extract system message as instructions
         if msg.role == "system":
@@ -88,6 +103,7 @@ def chat_request_to_text_generation(
             # Build full message dict for chat template (preserves tool_calls etc.)
             msg_copy = msg.model_copy(update={"content": content})
             dumped: dict[str, Any] = msg_copy.model_dump(exclude_none=True)
+            dumped["content"] = template_content
             chat_template_messages.append(dumped)
 
     resolved_effort, resolved_thinking = resolve_reasoning_params(
@@ -113,6 +129,7 @@ def chat_request_to_text_generation(
         reasoning_effort=resolved_effort,
         enable_thinking=resolved_thinking,
         chat_template_messages=chat_template_messages or None,
+        images=images or None,
         logprobs=request.logprobs or False,
         top_logprobs=request.top_logprobs,
         min_p=request.min_p,

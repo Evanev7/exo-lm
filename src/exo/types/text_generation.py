@@ -43,6 +43,13 @@ class InputMessageContent(TruncatingString):
     truncate_length = 100
 
 
+class ImageUrl(TruncatingString):
+    """An image as it came: a base64 data URL, megabytes long, of which a log shows the
+    start."""
+
+    truncate_length = 48
+
+
 class InputMessage(BaseModel, frozen=True):
     """Internal message for text generation pipelines."""
 
@@ -99,7 +106,7 @@ class TextGenerationTaskParams(BaseModel, frozen=True):
     # The images of the messages, as the base64 data URLs they came as, in the order
     # their parts are in chat_template_messages (each an `{"type": "image"}` part of a
     # message's content, for the model's chat template to write its placeholder for)
-    images: list[str] | None = None
+    images: list[ImageUrl] | None = None
     reasoning_effort: ReasoningEffort | None = None
     enable_thinking: bool | None = None
     logprobs: bool = False

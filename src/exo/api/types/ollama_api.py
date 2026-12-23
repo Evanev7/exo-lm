@@ -42,7 +42,7 @@ class OllamaMessage(BaseModel, frozen=True):
     tool_calls: list[OllamaToolCall] | None = None
     name: str | None = None
     tool_name: str | None = None
-    # Declared only so that a message with images is refused, not answered without them
+    # Each an image's base64: shown to the model before the message's text
     images: list[str] | None = None
 
 
@@ -80,7 +80,7 @@ class OllamaGenerateRequest(BaseModel, frozen=True):
     keep_alive: str | int | None = None
     think: bool | None = None
     raw: bool = False
-    # Declared only so that a request with images is refused, not answered without them
+    # Each an image's base64: shown to the model before the prompt
     images: list[str] | None = None
 
 
