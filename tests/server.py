@@ -33,7 +33,7 @@ class ServerStartError(Exception):
     pass
 
 
-def _free_port() -> int:
+def free_port() -> int:
     """A TCP port nothing is listening on now. Nothing holds it until the rank binds it."""
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
@@ -68,7 +68,7 @@ class ExoServer:
         self.socket = self._directory / "api.sock"
         group: list[str] = []
         if ranks > 1:
-            hosts = ",".join(f"127.0.0.1:{_free_port()}" for _ in range(ranks))
+            hosts = ",".join(f"127.0.0.1:{free_port()}" for _ in range(ranks))
             group = ["--sharding", sharding, "--ring-hosts", hosts]
         # Each rank's own flags, after the ones they share
         self._commands = [

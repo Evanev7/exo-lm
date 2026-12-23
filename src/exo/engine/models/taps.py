@@ -127,7 +127,8 @@ class LayerOutputs:
     alone (the run from `first_layer`, or the whole model's list with None elsewhere), and
     the rank sees what its own layers leave; what the other ranks' leave reaches it over
     `group`, in a collective every rank makes at the same points: where `last` is evaluated
-    and in `recorded`."""
+    and in `recorded`. A rank of a model split by tensor has every layer, each of which
+    leaves the whole hidden state on every rank: there is nothing to bring together."""
 
     def __init__(
         self,
@@ -152,7 +153,9 @@ class LayerOutputs:
             if 0 <= index - offset < len(layers) and layers[index - offset] is not None
         }
         assert here, "a rank with no layers"
-        self._group = group
+        # A rank that has every layer has all they leave: the only one, or one of those a
+        # model is split across by tensor. Summed, they would come out as many times too large.
+        self._group = None if len(here) == layer_count else group
         self._outputs: list[mx.array | None] = [None] * len(layer_ids)
         self._local = [index - offset in here for index in layer_ids]
         # What the rank's last layer left: a pass is over, and this is its shape

@@ -52,11 +52,12 @@ DFlash 2 and DSpark drafters load (DSpark as vLLM's speculators library writes i
 model whose layers pass one hidden state a token. The model's own sampler picks every token,
 from the distribution it has without a drafter; on real weights a greedy answer can still part
 from the undrafted one where two tokens are nearly tied, as it can between one rank and two.
-A request drafts while it generates alone. `--draft-tokens` sets how many tokens are drafted
-at a step.
+Requests generating together are drafted for together. `--draft-tokens` sets how many tokens
+are drafted for each at a step.
 
-A model split across ranks by `--sharding pipeline` takes `--drafter` on every rank. Rank 0
-holds the drafter and drafts for them all; the other ranks need its `config.json` alone.
+A model split across ranks takes `--drafter` on every rank. Rank 0 holds the drafter and drafts
+for them all; the other ranks need its `config.json` alone. (Not Muse Spark by `--sharding
+tensor`, which splits the head the drafter reads.)
 
 Start-up and prefill progress is at `<uds>.metrics` (or the port after `--port`):
 

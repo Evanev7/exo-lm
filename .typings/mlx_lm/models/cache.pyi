@@ -274,7 +274,7 @@ class CacheList(_BaseCache):
     @state.setter
     def state(self, v):  # -> None:
         ...
-    def filter(self, batch_indices):  # -> None:
+    def filter(self, batch_indices: array | List[int]) -> None:
         """
         In-place filter to keep just the given indices in the cache.
         """
@@ -303,6 +303,7 @@ class BatchKVCache(_BaseCache):
     @state.setter
     def state(self, v):  # -> None:
         ...
+    def keys_and_values(self) -> tuple[array, array]: ...
     def is_trimmable(self):  # -> Literal[True]:
         ...
     def trim(self, n: int) -> int: ...

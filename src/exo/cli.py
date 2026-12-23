@@ -190,18 +190,18 @@ def parse_args(argv: list[str]) -> Args:
 
     drafting = parser.add_argument_group(
         "drafting",
-        "A drafter proposes a request's next tokens and the model checks several of them in one pass: the same tokens, sooner. For a request generating alone, on one rank",
+        "A drafter proposes a request's next tokens and the model checks several of them in one pass: the same tokens, sooner. A model split across ranks takes --drafter on each",
     )
     drafting.add_argument(
         "--drafter",
         metavar="DRAFTER",
-        help="a drafter made for the model (DFlash, DFlash 2): a directory, or a Hugging Face id that is already in the Hugging Face cache",
+        help="a drafter made for the model (DFlash, DFlash 2, DSpark): a directory, or a Hugging Face id that is already in the Hugging Face cache",
     )
     drafting.add_argument(
         "--draft-tokens",
         type=int,
         metavar="N",
-        help="the most tokens drafted at a step (default: as many as the drafter was made for)",
+        help="the most tokens drafted for a request at a step (default: as many as the drafter was made for)",
     )
 
     sampling = parser.add_argument_group(
@@ -362,10 +362,6 @@ def build_spec(args: Args, world_size: int) -> tuple[ModelSpec, dict[str, object
 
     drafter_path: Path | None = None
     if args.drafter is not None:
-        if world_size > 1 and args.sharding != "pipeline":
-            raise UsageError(
-                "--drafter is for a model on one rank, or split by pipeline (--sharding pipeline)"
-            )
         _, drafter_path = resolve_model(args.drafter)
     if args.draft_tokens is not None:
         if args.drafter is None:

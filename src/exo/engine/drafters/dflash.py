@@ -24,9 +24,10 @@ Apache-2.0) and DeepSeek's DeepSpec, deepspec/eval/dspark/draft_ops.py
 (https://github.com/deepseek-ai/DeepSpec at 005e03b, MIT). Read 2026-12-23.
 
 Local changes against z-lab's file:
-- The context a layer keeps is its own class here, in the order of the tokens. z-lab's keeps
-  it in mlx-lm's RotatingKVCache, a ring once it is full, and masks by index in the ring,
-  which is then no longer by age.
+- It drafts for several sequences in one pass. The context a layer keeps of them is a batch's
+  cache (exo.engine.caches.batch), which keeps of the model's last pass what each row does,
+  and is read in the order of the tokens. z-lab's is mlx-lm's RotatingKVCache, a ring once it
+  is full, and masks by index in the ring, which is then no longer by age.
 - A checkpoint's sliding window is read from either config schema: Inco AI's
   (`layer_types`, `sliding_window`) or mlx-community's (`dflash_config.use_swa`,
   `swa_window_size`).
@@ -44,15 +45,18 @@ from typing import Any, cast
 
 import mlx.core as mx
 from mlx import nn
-from mlx_lm.models.base import create_causal_mask
 from mlx_lm.models.qwen3 import MLP
 from mlx_lm.models.rope_utils import initialize_rope
 
+from exo.engine.caches.batch import BatchKV, BatchList, BatchWindow
 from exo.engine.drafters.architecture import DrafterArchitecture
-from exo.engine.drafters.drafter import Drafter, DraftSession
+from exo.engine.drafters.drafter import Drafter, DraftPrompt
 from exo.engine.models.taps import EMBEDDING, EMBEDDING_SCALE, HEAD, LAYERS
 
 Embed = Callable[[mx.array], mx.array]
+# A drafter layer's cache: a key and a value for each token the target model has taken, of all
+# of them or, for a layer with a window, the last
+LayerCache = BatchKV | BatchWindow
 
 
 @dataclass(frozen=True)
@@ -248,32 +252,6 @@ class DFlashArgs:
         )
 
 
-class LayerContext:
-    """What one drafter layer keeps of the model's tokens: a key and a value for each, in
-    the tokens' order, the last `window - 1` of them for a layer with a window (a block's
-    first position sees that many tokens before it)."""
-
-    def __init__(self, window: int | None):
-        self.keep = None if window is None else window - 1
-        self.keys: mx.array | None = None
-        self.values: mx.array | None = None
-
-    def extend(self, keys: mx.array, values: mx.array) -> tuple[mx.array, mx.array]:
-        """Take the keys and values of the tokens after those it has ([1, heads, tokens,
-        head_dim]), and return all it keeps."""
-        if self.keys is not None and self.values is not None:
-            keys = mx.concatenate([self.keys, keys], axis=2)
-            values = mx.concatenate([self.values, values], axis=2)
-        if self.keep is not None:
-            keys, values = keys[:, :, -self.keep :], values[:, :, -self.keep :]
-        self.keys, self.values = keys, values
-        return keys, values
-
-    @property
-    def state(self) -> list[mx.array]:
-        return [a for a in (self.keys, self.values) if a is not None]
-
-
 class DFlashAttention(nn.Module):
     def __init__(self, args: DFlashArgs, layer: int):
         super().__init__()
@@ -293,66 +271,88 @@ class DFlashAttention(nn.Module):
     def _heads(self, x: mx.array, heads: int) -> mx.array:
         return x.reshape(x.shape[0], x.shape[1], heads, -1).transpose(0, 2, 1, 3)
 
-    def __call__(
+    def prefill(
+        self, target_hidden: mx.array, start: int, rope: nn.Module
+    ) -> LayerCache:
+        """A cache of one row, of a sequence that joins: of the target's hidden states of its
+        tokens ([1, tokens, hidden]) from position `start` on."""
+        cache: LayerCache = BatchKV([0])
+        if self.window is not None:
+            cache = BatchWindow(self.window, [0])
+            start += max(target_hidden.shape[1] - self.window, 0)
+            target_hidden = target_hidden[:, -self.window :]
+        if target_hidden.shape[1] > 0:
+            self.update_cache(target_hidden, mx.array([start]), rope, cache)
+        return cache
+
+    def update_cache(
         self,
-        x: mx.array,
-        new_context: mx.array,
-        position: int,
+        target_hidden: mx.array,
+        positions: mx.array,
         rope: nn.Module,
-        context: LayerContext,
+        cache: LayerCache,
+    ) -> None:
+        """The cache takes the target's hidden states of its last pass ([rows, tokens,
+        hidden]), each row's from its position on."""
+        rotate = cast(Callable[..., mx.array], rope)
+        keys = self.k_norm(self._heads(self.k_proj(target_hidden), self.n_kv_heads))
+        cache.update_and_fetch(
+            rotate(keys, offset=positions),
+            self._heads(self.v_proj(target_hidden), self.n_kv_heads),
+        )
+
+    def __call__(
+        self, x: mx.array, positions: mx.array, rope: nn.Module, cache: LayerCache
     ) -> mx.array:
-        """`x` is the block; `new_context` the context vectors of the tokens from
-        `position` on, which the layer's context has not taken yet. The block's first
-        token is the one after them."""
+        """`x` ([rows, block, hidden]) are the blocks, each row's from its position on, which
+        follows the last token of its cache. The cache is read, and does not take them."""
         batch, length, _ = x.shape
-        block_position = position + new_context.shape[1]
-        if context.keep is not None and new_context.shape[1] > context.keep:
-            # Only the last of them are kept
-            position += new_context.shape[1] - context.keep
-            new_context = new_context[:, -context.keep :]
         rotate = cast(Callable[..., mx.array], rope)
         queries = rotate(
-            self.q_norm(self._heads(self.q_proj(x), self.n_heads)),
-            offset=block_position,
+            self.q_norm(self._heads(self.q_proj(x), self.n_heads)), offset=positions
         )
-        block_keys = rotate(
-            self.k_norm(self._heads(self.k_proj(x), self.n_kv_heads)),
-            offset=block_position,
+        keys = rotate(
+            self.k_norm(self._heads(self.k_proj(x), self.n_kv_heads)), offset=positions
         )
-        block_values = self._heads(self.v_proj(x), self.n_kv_heads)
-        if new_context.shape[1] > 0:
-            keys, values = context.extend(
-                rotate(
-                    self.k_norm(self._heads(self.k_proj(new_context), self.n_kv_heads)),
-                    offset=position,
-                ),
-                self._heads(self.v_proj(new_context), self.n_kv_heads),
-            )
-            keys = mx.concatenate([keys, block_keys], axis=2)
-            values = mx.concatenate([values, block_values], axis=2)
-        elif context.keys is not None and context.values is not None:
-            keys = mx.concatenate([context.keys, block_keys], axis=2)
-            values = mx.concatenate([context.values, block_values], axis=2)
-        else:
-            keys, values = block_keys, block_values
-        seen = keys.shape[2] - length
-
-        mask: mx.array | None = None
-        if self.window is not None:
-            # The kept context is in the tokens' order and ends just before the block, so
-            # an index here is a position less a constant
-            query = seen + mx.arange(length)[:, None]
-            key = mx.arange(seen + length)[None]
-            in_block = key >= seen
-            if self.causal:
-                in_block = in_block & (key <= query)
-            mask = ((key < seen) & (query - key < self.window)) | in_block
-        elif self.causal:
-            mask = create_causal_mask(length, offset=seen)
+        values = self._heads(self.v_proj(x), self.n_kv_heads)
+        cached = cache.in_order()
+        if cached is not None:
+            keys = mx.concatenate([cached[0], keys], axis=2)
+            values = mx.concatenate([cached[1], values], axis=2)
         output = mx.fast.scaled_dot_product_attention(
-            queries, keys, values, scale=self.scale, mask=mask
+            queries,
+            keys,
+            values,
+            scale=self.scale,
+            mask=self._mask(batch, length, keys.shape[2] - length, cache),
         )
         return self.o_proj(output.transpose(0, 2, 1, 3).reshape(batch, length, -1))
+
+    def _mask(
+        self, batch: int, length: int, cached: int, cache: LayerCache
+    ) -> mx.array | None:
+        """Which of the cache's `cached` columns, then of its block's, each position of a
+        block attends to; None for all of them."""
+        if self.window is None and not self.causal and batch == 1:
+            # A row alone has no padding
+            return None
+        column = mx.arange(cached)
+        visible = (column >= cache.left_padding[:, None])[:, None, None]
+        if self.window is not None:
+            # The cache ends just before the block: how far back a column is from a
+            # position is the difference of the two, whatever the row
+            back = cached + mx.arange(length)[:, None] - column
+            visible = visible & (back < self.window)
+        block = mx.ones((length, length), dtype=mx.bool_)
+        if self.causal:
+            block = mx.tril(block, 0)
+        return mx.concatenate(
+            [
+                mx.broadcast_to(visible, (batch, 1, length, cached)),
+                mx.broadcast_to(block, (batch, 1, length, length)),
+            ],
+            axis=-1,
+        )
 
 
 def _grouped_dynamic_convolve(
@@ -431,19 +431,16 @@ class DFlashDecoderLayer(nn.Module):
     def __call__(
         self,
         x: mx.array,
-        new_context: mx.array,
-        position: int,
+        positions: mx.array,
         rope: nn.Module,
-        context: LayerContext,
+        cache: LayerCache,
     ) -> mx.array:
         if not self.has_conv:
-            h = x + self.self_attn(
-                self.input_layernorm(x), new_context, position, rope, context
-            )
+            h = x + self.self_attn(self.input_layernorm(x), positions, rope, cache)
             return h + self.mlp(self.post_attention_layernorm(h))
         h, kernel = self.attention_conv.prepare(self.input_layernorm(x))
         h = x + self.attention_conv.finish(
-            self.self_attn(h, new_context, position, rope, context), kernel
+            self.self_attn(h, positions, rope, cache), kernel
         )
         m, kernel = self.mlp_conv.prepare(self.post_attention_layernorm(h))
         return h + self.mlp_conv.finish(self.mlp(m), kernel)
@@ -465,8 +462,8 @@ class CandidateSelector(nn.Module):
         )
 
     def __call__(self, hidden: mx.array, logits: mx.array, first: mx.array) -> mx.array:
-        """The tokens chosen for the positions of `hidden` and `logits` ([1, positions,
-        ...]), which follow the token `first` ([1])."""
+        """The tokens chosen for the positions of `hidden` and `logits` ([rows,
+        positions, ...]), which follow each row's token of `first` ([rows])."""
         top_k = min(self.top_k, logits.shape[-1])
         candidates = mx.argpartition(logits, -top_k, axis=-1)[..., -top_k:]
         unary = mx.take_along_axis(logits, candidates, axis=-1)
@@ -498,9 +495,9 @@ class MarkovHead(nn.Module):
         self.markov_w2 = nn.Linear(args.markov_rank, args.vocab_size, bias=False)
 
     def __call__(self, logits: mx.array, first: mx.array) -> mx.array:
-        """The tokens for the positions of `logits` ([1, positions, vocabulary]), each the
+        """The tokens for the positions of `logits` ([rows, positions, vocabulary]), each the
         likeliest once its logits are biased by the token before it, the first by the
-        token `first` ([1])."""
+        row's token of `first` ([rows])."""
         previous = first
         drafts: list[mx.array] = []
         for position in range(logits.shape[1]):
@@ -547,28 +544,46 @@ class DFlashDraftModel(nn.Module):
         if args.confidence_width:
             self.confidence_head = ConfidenceHead(args.confidence_width)
 
-    def make_contexts(self) -> list[LayerContext]:
-        return [LayerContext(window) for window in self.args.windows]
+    def prefill(self, features: mx.array, start: int) -> BatchList:
+        """The layers' caches of one row, of a sequence that joins: of the target's hidden
+        states of its tokens from position `start` on ([1, tokens, target layers *
+        hidden])."""
+        target_hidden = self.hidden_norm(self.fc(features))
+        return BatchList(
+            *(
+                layer.self_attn.prefill(target_hidden, start, self.rope)
+                for layer in self.layers
+            )
+        )
+
+    def update_cache(
+        self, features: mx.array, positions: mx.array, cache: BatchList
+    ) -> None:
+        """The layers' caches take the target's hidden states of its last pass ([rows, tokens,
+        target layers * hidden]), each row's tokens from its position on."""
+        target_hidden = self.hidden_norm(self.fc(features))
+        for layer, layer_cache in zip(self.layers, cache.caches, strict=True):
+            layer.self_attn.update_cache(
+                target_hidden, positions, self.rope, layer_cache
+            )
 
     def __call__(
         self,
         block: mx.array,
-        features: mx.array,
-        position: int,
-        contexts: list[LayerContext],
+        positions: mx.array,
+        cache: BatchList,
         embed: Embed,
         head: Embed,
     ) -> mx.array:
-        """The drafts: for the positions after the block's first ([1, block - 1]), or,
-        for a drafter whose first position drafts too, one for each position ([1, block]).
+        """The drafts: for the positions after the blocks' first ([rows, block - 1]), or,
+        for a drafter whose first position drafts too, one for each position ([rows,
+        block]).
 
-        `block` ([1, block]) is a token and the mask tokens after it; `features` ([1,
-        tokens, target layers * hidden]) are the model's hidden states of the tokens from
-        `position` up to the block's first, which the contexts have not taken yet."""
+        A row of `block` ([rows, block]) is a token, at the row's position, and the mask
+        tokens after it. The cache has the tokens before it."""
         h = embed(block) * self.args.input_embedding_scale
-        new_context = self.hidden_norm(self.fc(features))
-        for layer, context in zip(self.layers, contexts, strict=True):
-            h = layer(h, new_context, position, self.rope, context)
+        for layer, layer_cache in zip(self.layers, cache.caches, strict=True):
+            h = layer(h, positions, self.rope, layer_cache)
         hidden = self.norm(h if self.args.drafts_from_first else h[:, 1:])
         logits = head(hidden) * self.args.output_multiplier
         cap = self.args.final_logit_softcapping
@@ -617,74 +632,81 @@ def load_dflash_model(path: Path, config: Mapping[str, Any]) -> DFlashDraftModel
     return model
 
 
-class DFlashSession:
-    """One sequence's drafting: the contexts the drafter's layers keep of it, and the
-    model's hidden states of the tokens they have not taken yet."""
+class DFlashBatch:
+    """The drafting of a decode batch's rows (exo.engine.drafters.drafter.DraftBatch)."""
 
-    def __init__(
-        self,
-        model: DFlashDraftModel,
-        embed: Embed,
-        head: Embed,
-        keep: int | None,
-        start: int,
-    ):
+    def __init__(self, model: DFlashDraftModel, embed: Embed, head: Embed):
         self._model = model
         self._embed = embed
         self._head = head
-        self._contexts = model.make_contexts()
-        # The position of the first token the contexts have not taken
-        self._position = start
-        self._pending: list[mx.array] = []
-        # How many tokens back any layer sees; None for all the way
-        self._keep = keep
+        # The drafter's layers' caches, of the target's tokens; None while there are no rows
+        self._cache: BatchList | None = None
+        # The position of each row's next token
+        self._positions: list[int] = []
 
-    def observe(self, tokens: list[int], hidden: mx.array | None) -> None:
-        assert hidden is not None and hidden.shape[0] == len(tokens)
-        # [tokens, target layers, hidden], side by side as `fc` takes them
-        self._pending.append(hidden.reshape(len(tokens), -1))
-        if self._keep is None:
-            return
-        # Keep the pending hidden states within what a layer can see
-        extra = sum(pending.shape[0] for pending in self._pending) - self._keep
-        while extra > 0:
-            oldest = self._pending[0]
-            dropped = min(extra, oldest.shape[0])
-            if dropped == oldest.shape[0]:
-                self._pending.pop(0)
-            else:
-                self._pending[0] = oldest[dropped:]
-            self._position += dropped
-            extra -= dropped
+    def add(self, prompt: DraftPrompt) -> None:
+        args = self._model.args
+        width = len(args.target_layer_ids) * args.hidden_size
+        # The hidden states of the layers side by side, as `fc` takes them
+        features = (
+            mx.zeros((1, 0, width))
+            if prompt.hidden is None
+            else prompt.hidden.reshape(1, len(prompt.tokens), width)
+        )
+        joining = self._model.prefill(features, prompt.start)
+        if self._cache is None:
+            self._cache = joining
+        else:
+            self._cache.extend(joining)
+        self._positions.append(prompt.start + len(prompt.tokens))
 
-    def draft(self, next_token: int, count: int) -> list[int]:
+    def filter(self, rows: list[int]) -> None:
+        self._positions = [self._positions[row] for row in rows]
+        if not rows:
+            self._cache = None
+        if self._cache is not None:
+            self._cache.filter(rows)
+
+    def observe(
+        self, tokens: list[list[int]], hidden: mx.array | None, counts: list[int]
+    ) -> None:
+        assert hidden is not None, "it reads the target's layers"
+        assert self._cache is not None, "a pass of no rows"
+        features = hidden.reshape(*hidden.shape[:2], -1)
+        self._model.update_cache(features, mx.array(self._positions), self._cache)
+        # keep reads them where the counts differ: evaluated once, for all the layers
+        mx.eval(*(layer_cache.offset for layer_cache in self._cache.caches))
+        self._cache.keep(counts)
+        self._positions = [
+            position + count
+            for position, count in zip(self._positions, counts, strict=True)
+        ]
+
+    def draft(self, next_tokens: list[int], count: int) -> list[list[int]]:
+        assert self._cache is not None, "drafts for no rows"
         args = self._model.args
         count = min(count, args.draft_tokens)
-        if count <= 0:
-            return []
-        if not self._pending and self._contexts[0].keys is None:
-            # Nothing of the model's to draft from
-            return []
-        width = len(args.target_layer_ids) * args.hidden_size
-        features = (
-            mx.concatenate(self._pending, axis=0)
-            if self._pending
-            else mx.zeros((0, width))
-        )[None]
         masks = count - 1 if args.drafts_from_first else count
-        block = mx.array([[next_token] + [args.mask_token_id] * masks])
-        drafts = self._model(
-            block,
-            features,
-            self._position,
-            self._contexts,
-            self._embed,
-            self._head,
+        block = mx.array(
+            [[token] + [args.mask_token_id] * masks for token in next_tokens]
         )
-        mx.eval(drafts, *(a for context in self._contexts for a in context.state))
-        self._position += features.shape[1]
-        self._pending = []
-        return cast(list[int], drafts[0].tolist())
+        drafts = self._model(
+            block, mx.array(self._positions), self._cache, self._embed, self._head
+        )
+        # The caches too, or each step's would hold on to the graph of the one before
+        lazy = [
+            array
+            for layer_cache in self._cache.caches
+            for array in (
+                layer_cache.keys,
+                layer_cache.values,
+                layer_cache.offset,
+                layer_cache.left_padding,
+            )
+            if array is not None
+        ]
+        mx.eval(drafts, *lazy)
+        return cast(list[list[int]], drafts.tolist())
 
 
 def dflash_drafter(model: DFlashDraftModel, parts: Mapping[str, Any]) -> Drafter:
@@ -705,12 +727,11 @@ def dflash_drafter(model: DFlashDraftModel, parts: Mapping[str, Any]) -> Drafter
     head = cast(Embed, parts[HEAD])
     draft_tokens, layers, history = _reads_of(args)
 
-    def session(start: int) -> DraftSession:
-        state = DFlashSession(model, embed, head, history, start)
-        return DraftSession(observe=state.observe, draft=state.draft)
-
     return Drafter(
-        draft_tokens=draft_tokens, layers=layers, history=history, session=session
+        draft_tokens=draft_tokens,
+        layers=layers,
+        history=history,
+        batch=lambda: DFlashBatch(model, embed, head),
     )
 
 

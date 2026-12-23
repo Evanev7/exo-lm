@@ -1,3 +1,5 @@
+from typing import Any
+
 from mlx_lm.models.muse_spark import Model as MuseSparkModel
 
 from exo.engine.models.family import (
@@ -26,14 +28,28 @@ from exo.engine.models.taps import (
     EMBEDDING,
     HEAD,
     LAYERS,
+    TapRefusedError,
     Taps,
     head_or_tied,
 )
 
+
+def _spark_head(model: Any) -> Any:
+    """Its head, but for a model split by tensor: each rank then has the head's rows for a
+    part of the vocabulary, which the model gathers after them, and a drafter reads its
+    logits on one rank alone."""
+    if model.sharding_group is not None:
+        raise TapRefusedError(
+            "Muse Spark's head is split across the ranks by --sharding tensor, and a drafter "
+            "needs it whole: draft for it on one rank, or with --sharding pipeline"
+        )
+    return head_or_tied(model, model.model.language_model.embed_tokens)
+
+
 # What a drafter may read of the loaded model (exo.engine.models.taps)
 _SPARK_TAPS: Taps = {
     EMBEDDING: lambda m: m.model.language_model.embed_tokens,
-    HEAD: lambda m: head_or_tied(m, m.model.language_model.embed_tokens),
+    HEAD: _spark_head,
     LAYERS: lambda m: m.model.language_model.layers,
 }
 

@@ -28,7 +28,7 @@ class DrafterArchitecture:
     load: Callable[[Path, Mapping[str, Any], Mapping[str, Any]], Drafter]
     # What a drafter of this config.json is asked for and reads, without its weights: the
     # most tokens it drafts at once, the model's layers whose hidden states it reads, and
-    # how many of the last tokens' a new session is shown (Drafter.draft_tokens, .layers,
+    # how many of a prompt's last tokens it has a use for (Drafter.draft_tokens, .layers,
     # .history). For the ranks of a split model that hold no drafter.
     reads: Callable[[Mapping[str, Any]], tuple[int, tuple[int, ...], int | None]]
     # The drafter's own parameters as a module, from a config.json: what a checkpoint of it

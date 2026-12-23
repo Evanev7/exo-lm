@@ -16,7 +16,7 @@ import pytest
 from mlx import nn
 
 from exo.engine.caches.prefix import make_kv_cache
-from exo.engine.drafters.drafter import DraftSession
+from exo.engine.drafters.drafter import DraftPrompt
 from exo.engine.generator.batch_generate import clamp_rotating_caches
 from exo.engine.generator.decode_batch import DecodeBatch
 from exo.engine.generator.media_prefill import media_prefill
@@ -44,25 +44,20 @@ Wrong = Callable[[int], bool]
 
 
 class _KnowsTheAnswer:
-    """Drafts the sequence's own continuation, but for the tokens `wrong` picks, and checks
+    """Drafts a sequence's own continuation, but for the tokens `wrong` picks, and checks
     that it is told the truth: every token observed or drafted after is the sequence's."""
 
     def __init__(self, prompt: list[int], answer: list[int], wrong: Wrong) -> None:
         self.sequence = [*prompt, *answer]
         self.answer_from = len(prompt)
         self.wrong = wrong
-        # The cache holds the prompt but for its last two tokens when the row joins
-        self.observed = len(prompt) - 2
+        self.observed = 0
         self.drafted = 0
 
-    def observe(self, tokens: list[int], hidden: mx.array | None) -> None:
-        assert hidden is None
+    def observe(self, tokens: list[int]) -> None:
         end = self.observed + len(tokens)
         assert tokens == self.sequence[self.observed : end]
         self.observed = end
-
-    def session(self) -> DraftSession:
-        return DraftSession(observe=self.observe, draft=self.draft)
 
     def draft(self, next_token: int, count: int) -> list[int]:
         assert next_token == self.sequence[self.observed]
@@ -75,6 +70,37 @@ class _KnowsTheAnswer:
         ]
         self.drafted += len(drafts)
         return drafts
+
+
+class _TheyKnow:
+    """A decode batch's drafting (DraftBatch) by those who know: a sequence that joins is
+    the next of `joining`."""
+
+    def __init__(self, *joining: _KnowsTheAnswer) -> None:
+        self.joining = list(joining)
+        self.rows: list[_KnowsTheAnswer] = []
+
+    def add(self, prompt: DraftPrompt) -> None:
+        assert prompt.start == 0 and prompt.hidden is None
+        self.rows.append(self.joining.pop(0))
+        self.rows[-1].observe(prompt.tokens)
+
+    def filter(self, rows: list[int]) -> None:
+        self.rows = [self.rows[row] for row in rows]
+
+    def observe(
+        self, tokens: list[list[int]], hidden: mx.array | None, counts: list[int]
+    ) -> None:
+        assert hidden is None
+        for row, fed, count in zip(self.rows, tokens, counts, strict=True):
+            assert 1 <= count <= len(fed)
+            row.observe(fed[:count])
+
+    def draft(self, next_tokens: list[int], count: int) -> list[list[int]]:
+        return [
+            row.draft(token, count)
+            for row, token in zip(self.rows, next_tokens, strict=True)
+        ]
 
 
 WRONG: dict[str, Wrong] = {
@@ -130,11 +156,14 @@ def _drafted(
     """The request's tokens from exo's decode batch with the drafter, and the steps taken,
     each one pass of the model at most, whatever was refused"""
     counted = _CountsPasses(model)
-    batch = DecodeBatch(cast(Model, counted), frozenset(), draft_tokens=DRAFT_TOKENS)
+    batch = DecodeBatch(
+        cast(Model, counted), frozenset(), _TheyKnow(drafter), DRAFT_TOKENS
+    )
     cache = make_kv_cache(model)
     mx.eval(model(mx.array([prompt[:-2]]), cache=cache))
     clamp_rotating_caches(cache)
-    batch.add(prompt[-2:], cache, _greedy, [], max_tokens, None, drafter.session())
+    draft_prompt = DraftPrompt(0, prompt[:-2], None)
+    batch.add(prompt[-2:], cache, _greedy, [], max_tokens, None, draft_prompt)
     tokens: list[int] = []
     steps = 0
     while len(batch):
@@ -163,8 +192,8 @@ def test_a_drafted_sequence_gets_its_own_tokens(
         assert tokens == expected, f"prompt of {len(prompt)} tokens"
         assert drafter.drafted > 0
         if wrong == "never":
-            # Two steps for the prompt's last two tokens, then DRAFT_TOKENS + 1 a step
-            assert steps <= 2 + -(-max_tokens // (DRAFT_TOKENS + 1)) + 1
+            # One step for the prompt's last two tokens, then DRAFT_TOKENS + 1 a step
+            assert steps <= 1 + -(-max_tokens // (DRAFT_TOKENS + 1)) + 1
         if wrong == "always":
             assert steps >= max_tokens
 
@@ -175,92 +204,135 @@ def _prompt(length: int) -> list[int]:
 
 def _joined(model: Model, batch: DecodeBatch, prompt: list[int], **row: object) -> int:
     cache = make_kv_cache(model)
-    mx.eval(model(mx.array([prompt[:-2]]), cache=cache))
+    if prompt[:-2]:
+        mx.eval(model(mx.array([prompt[:-2]]), cache=cache))
     clamp_rotating_caches(cache)
-    return batch.add(prompt[-2:], cache, **row)  # type: ignore[arg-type]
+    draft_prompt = DraftPrompt(0, prompt[:-2], None)
+    return batch.add(prompt[-2:], cache, draft_prompt=draft_prompt, **row)  # type: ignore[arg-type]
 
 
-def test_a_sequence_drafts_before_and_after_another_shares_its_batch(
-    model: Model,
+# (prompt length, max_tokens, the step it joins at): each joins others under way or an empty
+# batch, on either side of the thresholds, and they end at different steps. The third is of
+# two tokens: its cache holds none when it joins.
+TOGETHER = [(30, 40, 0), (58, 12, 0), (2, 45, 2), (47, 20, 4), (9, 30, 40)]
+
+
+@pytest.mark.parametrize("wrong", [*WRONG, "each_its_own"])
+def test_sequences_drafted_together_get_their_own_tokens(
+    model: Model, wrong: str
 ) -> None:
-    """A drafted sequence that another joins goes on a token a step with it, and drafts
-    again once it is alone; both get their own tokens."""
-    first, second = _prompt(30), _prompt(47)
-    first_tokens, second_tokens = 60, 6
+    """Sequences that join and leave a batch that drafts, whose drafts stand as many at a
+    time as they happen to: "each_its_own" has one row's all stand beside another's that
+    never do."""
+    prompts = [_prompt(length) for length, _, _ in TOGETHER]
     expected = [
-        _alone(model, first, first_tokens),
-        _alone(model, second, second_tokens),
+        _alone(model, prompt, max_tokens)
+        for prompt, (_, max_tokens, _) in zip(prompts, TOGETHER, strict=True)
     ]
-    drafter = _KnowsTheAnswer(first, expected[0], WRONG["every_seventh"])
-    batch = DecodeBatch(model, frozenset(), draft_tokens=DRAFT_TOKENS)
-    row: dict[str, object] = {
-        "sampler": _greedy,
-        "logits_processors": [],
-        "history": None,
-    }
-    uids = [
+    wrongs = list(WRONG.values())
+    drafters = [
+        _KnowsTheAnswer(
+            prompt,
+            answer,
+            wrongs[at % len(wrongs)] if wrong == "each_its_own" else WRONG[wrong],
+        )
+        for at, (prompt, answer) in enumerate(zip(prompts, expected, strict=True))
+    ]
+    counted = _CountsPasses(model)
+    batch = DecodeBatch(
+        cast(Model, counted), frozenset(), _TheyKnow(*drafters), DRAFT_TOKENS
+    )
+    uids: list[int] = []
+    generated: dict[int, list[int]] = {}
+    step = 0
+    while len(batch) or len(uids) < len(TOGETHER):
+        for prompt, (_, max_tokens, joins_at) in zip(prompts, TOGETHER, strict=True):
+            if joins_at == step:
+                uids.append(
+                    _joined(
+                        model,
+                        batch,
+                        prompt,
+                        sampler=_greedy,
+                        logits_processors=[],
+                        max_tokens=max_tokens,
+                        history=None,
+                    )
+                )
+        for token in batch.step(want_top_k=False):
+            generated.setdefault(token.uid, []).append(token.token)
+        step += 1
+    assert [generated[uid] for uid in uids] == expected
+    assert counted.passes <= step
+    for uid, drafter in zip(uids, drafters, strict=True):
+        counts = batch.take_draft_counts(uid)
+        # Not every draft is fed: a row that joins has the rest of its prompt to take first
+        assert counts is not None and 0 < counts.drafted <= drafter.drafted
+        assert (counts.accepted == 0) == (drafter.wrong is WRONG["always"])
+
+
+def test_a_cancelled_sequence_leaves_a_batch_that_drafts(model: Model) -> None:
+    prompts = [_prompt(30), _prompt(47)]
+    answers = [_alone(model, prompt, 20) for prompt in prompts]
+    drafters = [
+        _KnowsTheAnswer(prompt, answer, WRONG["every_third"])
+        for prompt, answer in zip(prompts, answers, strict=True)
+    ]
+    batch = DecodeBatch(model, frozenset(), _TheyKnow(*drafters), DRAFT_TOKENS)
+    cancelled, other = [
         _joined(
             model,
             batch,
-            first,
-            max_tokens=first_tokens,
-            drafter=drafter.session(),
-            **row,
+            prompt,
+            sampler=_greedy,
+            logits_processors=[],
+            max_tokens=20,
+            history=None,
         )
+        for prompt in prompts
     ]
-    generated: dict[int, list[int]] = {uids[0]: []}
+    generated: dict[int, list[int]] = {cancelled: [], other: []}
     step = 0
-    drafted_alone: list[int] = []
     while len(batch):
-        if step == 4:
-            drafted_alone.append(drafter.drafted)
-            uids.append(_joined(model, batch, second, max_tokens=second_tokens, **row))
-            generated[uids[1]] = []
-        rows = len(batch)
-        before = drafter.drafted
+        if step == 3:
+            batch.cancel(cancelled)
+            before = len(generated[cancelled])
         for token in batch.step(want_top_k=False):
             generated[token.uid].append(token.token)
-        if rows == 2:
-            assert drafter.drafted == before
         step += 1
-    assert [generated[uid] for uid in uids] == expected
-    # It drafted before the other joined, and after it left
-    assert 0 < drafted_alone[0] < drafter.drafted
+    assert generated[other] == answers[1]
+    assert len(generated[cancelled]) == before < 20
 
 
 def test_a_short_sequence_drafts_after_a_long_one_leaves(model: Model) -> None:
     """The batch it joined was past every sliding window, which it is not: its row of the
-    window has padding when it starts to draft."""
+    window has padding when it goes on alone."""
     long, short = _prompt(58), _prompt(3)
-    long_tokens, short_tokens = 8, 45
-    expected = _alone(model, short, short_tokens)
-    drafter = _KnowsTheAnswer(short, expected, WRONG["every_third"])
-    batch = DecodeBatch(model, frozenset(), draft_tokens=DRAFT_TOKENS)
+    answers = [_alone(model, long, 8), _alone(model, short, 45)]
+    drafters = [
+        _KnowsTheAnswer(prompt, answer, WRONG[wrong])
+        for prompt, answer, wrong in zip(
+            (long, short), answers, ("always", "every_third"), strict=True
+        )
+    ]
+    batch = DecodeBatch(model, frozenset(), _TheyKnow(*drafters), DRAFT_TOKENS)
     row: dict[str, object] = {
         "sampler": _greedy,
         "logits_processors": [],
         "history": None,
     }
-    _joined(model, batch, long, max_tokens=long_tokens, **row)
+    _joined(model, batch, long, max_tokens=8, **row)
     generated: dict[int, list[int]] = {}
     joined: int | None = None
     step = 0
     while len(batch):
         if step == 6:
-            joined = _joined(
-                model,
-                batch,
-                short,
-                max_tokens=short_tokens,
-                drafter=drafter.session(),
-                **row,
-            )
+            joined = _joined(model, batch, short, max_tokens=45, **row)
         for token in batch.step(want_top_k=False):
             generated.setdefault(token.uid, []).append(token.token)
         step += 1
     assert joined is not None
-    assert generated[joined] == expected
-    assert drafter.drafted > 0
+    assert generated[joined] == answers[1]
 
 
 def _penalised(tokens: mx.array, logits: mx.array) -> mx.array:
@@ -291,9 +363,9 @@ def test_a_drafted_sequence_reports_what_it_reports_alone(model: Model) -> None:
 
     reports = []
     for drafter in (None, _KnowsTheAnswer(prompt, answer, WRONG["every_seventh"])):
-        batch = DecodeBatch(model, stop_tokens, draft_tokens=DRAFT_TOKENS)
-        session = None if drafter is None else drafter.session()
-        _joined(model, batch, prompt, drafter=session, **row)
+        drafting = None if drafter is None else _TheyKnow(drafter)
+        batch = DecodeBatch(model, stop_tokens, drafting, DRAFT_TOKENS)
+        _joined(model, batch, prompt, **row)
         steps = []
         while len(batch):
             steps += batch.step(want_top_k=True)
@@ -351,7 +423,7 @@ def test_a_drafted_sequence_after_images_gets_its_own_tokens(
         expected = _alone(model, tokens, max_tokens, prompt)
         for wrong in WRONG.values():
             drafter = _KnowsTheAnswer(tokens, expected, wrong)
-            batch = DecodeBatch(model, frozenset(), draft_tokens=DRAFT_TOKENS)
+            batch = DecodeBatch(model, frozenset(), _TheyKnow(drafter), DRAFT_TOKENS)
             cache = make_kv_cache(model)
             media_prefill(model, prompt, 0, len(tokens) - 2, cache, None, None, None)
             batch.add(
@@ -361,7 +433,7 @@ def test_a_drafted_sequence_after_images_gets_its_own_tokens(
                 [],
                 max_tokens,
                 None,
-                drafter.session(),
+                DraftPrompt(0, tokens[:-2], None),
                 prompt.position_gap,
             )
             generated: list[int] = []

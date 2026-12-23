@@ -7,47 +7,73 @@ without a drafter, sooner. exo.engine.generator.decode_batch does the checking; 
 only proposes.
 
 A drafter is loaded once, for the model it drafts for (exo.engine.drafters.registry), from
-the parts of the model its kind needs (exo.engine.models.taps), and gives each sequence a
-session.
+the parts of the model its kind needs (exo.engine.models.taps), and drafts for the sequences
+of a decode batch together, a row each, as the model runs them.
 """
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import final
+from typing import Protocol, final
 
 import mlx.core as mx
 
 
 @final
 @dataclass(frozen=True)
-class DraftSession:
-    """One sequence's drafter: it is told of every token as the model's cache takes it, and
-    asked for the tokens that may follow."""
+class DraftPrompt:
+    """A sequence's prompt as its drafting starts from it: the tokens the model's cache holds
+    as it joins the batch, from the `start`-th on. Those before are left out: no pass was made
+    over them, for the prefix cache held them, or they are further back than
+    Drafter.history."""
 
-    # observe(tokens, hidden): these tokens are now in the model's cache, after those
-    # observed before, and `hidden` is what the layers the drafter reads left for them in
-    # the model's pass ([tokens, layers, hidden]; None for a drafter that reads no layer).
-    # They are never taken back: a draft the model refused is not observed.
-    observe: Callable[[list[int], mx.array | None], None]
-    # draft(next_token, count): up to `count` tokens that may follow `next_token`, which
-    # follows the observed tokens and is not in the model's cache yet. Fewer, or none, when
-    # it has nothing to propose.
-    draft: Callable[[int, int], list[int]]
+    start: int
+    tokens: list[int]
+    # What the layers the drafter reads left for them, [tokens, layers, hidden]; None for a
+    # drafter that reads no layer, or for no tokens
+    hidden: mx.array | None
+
+
+class DraftBatch(Protocol):
+    """The drafting of the sequences of a decode batch, whose rows are its rows in the same
+    order. It is told of every token the model's cache keeps, and asked for those that may
+    follow."""
+
+    def add(self, prompt: DraftPrompt) -> None:
+        """A sequence joins, after the others."""
+        ...
+
+    def filter(self, rows: list[int]) -> None:
+        """These rows go on, in this order; none may."""
+        ...
+
+    def observe(
+        self, tokens: list[list[int]], hidden: mx.array | None, counts: list[int]
+    ) -> None:
+        """The model made a pass over `tokens`, of which its cache keeps the first counts[i]
+        of row i, one at least. `hidden` is what the layers the drafter reads left in the
+        pass: [rows, tokens, layers, hidden], as wide as its longest row; None for a
+        drafter that reads no layer. What is not kept is not the sequence's."""
+        ...
+
+    def draft(self, next_tokens: list[int], count: int) -> list[list[int]]:
+        """For each row up to `count` tokens, one at least, that may follow its next token.
+        That one follows the tokens observed, and is not in the model's cache yet. Fewer,
+        or none, for a row it has nothing to propose for."""
+        ...
 
 
 @final
 @dataclass(frozen=True)
 class Drafter:
-    """What drafts for a model's sequences."""
+    """What drafts for a model."""
 
     # The most tokens it drafts at once, as it was made to
     draft_tokens: int
     # The model's layers (indices into its LAYERS) whose hidden states it reads at every
     # forward pass; none for a drafter that reads the tokens alone
     layers: tuple[int, ...]
-    # How many of the last tokens' hidden states a new session is to be shown of what is
-    # already in the model's cache; None for all of them
+    # How many of the last tokens of a prompt it has a use for (DraftPrompt.tokens); None for
+    # all of them
     history: int | None
-    # session(start): a session for a sequence whose first `start` tokens it will not be
-    # shown (they were in the model's cache already, or are further back than `history`)
-    session: Callable[[int], DraftSession]
+    # Its drafting for a new decode batch, of no rows yet
+    batch: Callable[[], DraftBatch]

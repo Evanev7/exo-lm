@@ -33,7 +33,7 @@ from exo.engine.caches.prefix import (
 )
 from exo.engine.constants import DEFAULT_TOP_LOGPROBS, MAX_TOKENS
 from exo.engine.context_length import RequestRefusedError, check_context_length
-from exo.engine.drafters.drafter import Drafter, DraftSession
+from exo.engine.drafters.drafter import Drafter, DraftPrompt
 from exo.engine.generator.decode_batch import DecodeBatch
 from exo.engine.generator.generate import (
     ban_token_ids,
@@ -87,6 +87,23 @@ def clamp_rotating_caches(cache: KVCacheType) -> None:
             c.keys = c._trim(trim_size, c.keys)
             c.values = c._trim(trim_size, c.values)
             c._idx = c.max_size
+
+
+def _draft_prompt(
+    tokens: mx.array, start: int, hidden: mx.array | None, skipped: int
+) -> DraftPrompt:
+    """What a drafter starts from of a request that joins the batch: `tokens`, which its prefill
+    left in its cache from the `start`-th on, with what the layers the drafter reads left for
+    them in the prefill's passes (LayerOutputs.recorded: `hidden` is without the first
+    `skipped` tokens, and may run past the last). Not what the prefix cache held: the model
+    made no pass over it."""
+    skipped = min(skipped, len(tokens))
+    count = len(tokens) - skipped
+    return DraftPrompt(
+        start=start + skipped,
+        tokens=cast(list[int], tokens[skipped:].tolist()),
+        hidden=None if hidden is None or count == 0 else hidden[0, :count],
+    )
 
 
 def _generates_nothing(task_params: TextGenerationTaskParams) -> bool:
@@ -195,7 +212,8 @@ class ExoBatchGenerator:
         self._batch = DecodeBatch(
             self.model,
             frozenset(eos_ids_from_tokenizer(self.tokenizer)),
-            draft_tokens=self.draft_tokens if self.drafter is not None else 0,
+            drafter=None if self.drafter is None else self.drafter.batch(),
+            draft_tokens=self.draft_tokens,
             hidden_states=self.hidden_states,
         )
 
@@ -321,11 +339,9 @@ class ExoBatchGenerator:
                 if self.drafter is None or self.hidden_states is None
                 else self.hidden_states.recorded()
             )
-        draft_session: DraftSession | None = None
-        if self.drafter is not None:
-            draft_session = self._draft_session(
-                self.drafter, prompt_tokens, prefix_hit_length, *recorded
-            )
+        # All but the last two of the tokens prefilled: the passes ran past those, to the
+        # one before the last and a token of the model's own, which the cache does not keep
+        draft_prompt = _draft_prompt(prompt_tokens[:-2], prefix_hit_length, *recorded)
 
         prefix_cache_hit: Literal["none", "partial", "exact"] = "none"
         if matched_index is not None and prefix_hit_length > 0:
@@ -357,7 +373,7 @@ class ExoBatchGenerator:
             sampler,
             prompt_tokens[-2:],
             cache,
-            draft_session,
+            draft_prompt,
             position_gap,
         )
 
@@ -391,6 +407,7 @@ class ExoBatchGenerator:
         sampler = _seeded_sampler(task_params)
         cache = make_kv_cache(self.model)
         prefill_tps = 0.0
+        recorded: tuple[mx.array | None, int] = (None, 0)
         prompt_logprobs: list[PromptPositionLogprobs] | None = None
         if task_params.prompt_logprobs is not None:
 
@@ -398,6 +415,8 @@ class ExoBatchGenerator:
                 if on_prefill_progress is not None:
                     on_prefill_progress(processed, total, 0)
 
+            if self.drafter is not None and self.hidden_states is not None:
+                self.hidden_states.record(self.drafter.history)
             prefill_tps, scores = scored_prefill(
                 self.model,
                 all_prompt_tokens,
@@ -408,6 +427,8 @@ class ExoBatchGenerator:
                 report_prefill,
                 distributed_prompt_progress_callback,
             )
+            if self.drafter is not None and self.hidden_states is not None:
+                recorded = self.hidden_states.recorded()
             # Only rank 0 answers the API: the other ranks' replies go nowhere
             if self.group is None or self.group.rank() == 0:
                 prompt_logprobs = prompt_logprobs_rows(
@@ -448,7 +469,13 @@ class ExoBatchGenerator:
 
         clamp_rotating_caches(cache)
         # The cache holds all of the prompt but its last token, which the batch feeds it
-        uid = self._join_batch(task_params, sampler, all_prompt_tokens[-1:], cache)
+        uid = self._join_batch(
+            task_params,
+            sampler,
+            all_prompt_tokens[-1:],
+            cache,
+            _draft_prompt(all_prompt_tokens[:-1], 0, *recorded),
+        )
         self._active_tasks[uid] = _EngineTask(
             task_params=task_params,
             all_prompt_tokens=all_prompt_tokens,
@@ -515,12 +542,11 @@ class ExoBatchGenerator:
         sampler: Callable[[mx.array], mx.array],
         last_tokens: mx.array,
         cache: KVCacheType,
-        draft_session: DraftSession | None = None,
+        draft_prompt: DraftPrompt | None = None,
         position_gap: int = 0,
     ) -> int:
         """The request joins the decode batch: its cache holds its prompt but for
-        `last_tokens`, and its drafter's session, if it has one, was shown what the cache
-        holds. Returns its uid."""
+        `last_tokens`, and `draft_prompt` is what a drafter starts from. Returns its uid."""
         repetition_context_size = (
             task_params.repetition_context_size
             if task_params.repetition_context_size is not None
@@ -557,35 +583,9 @@ class ExoBatchGenerator:
             logits_processors,
             max_tokens,
             penalty_history,
-            draft_session,
+            draft_prompt,
             position_gap,
         )
-
-    @staticmethod
-    def _draft_session(
-        drafter: Drafter,
-        prompt_tokens: mx.array,
-        prefix_hit_length: int,
-        hidden: mx.array | None,
-        skipped: int,
-    ) -> DraftSession:
-        """The request's drafter session after its prefill: it has been shown the tokens
-        the prefill left in the cache (`prompt_tokens`, those the prefix cache did not
-        hold, but for the last two), with what the layers it reads left for them in the
-        prefill's passes (`hidden`, less the first `skipped` tokens; None for a drafter
-        that reads no layer, or if there was no pass). The passes ran past those tokens, to the one before the last and a token
-        of the model's own, which the cache does not keep: neither is shown.
-
-        It is not shown what the prefix cache held: the model made no pass over it."""
-        shown = max(len(prompt_tokens) - 2, 0)
-        skipped = min(skipped, shown)
-        session = drafter.session(prefix_hit_length + skipped)
-        if shown > skipped:
-            tokens = cast(list[int], prompt_tokens[skipped:shown].tolist())
-            session.observe(
-                tokens, None if hidden is None else hidden[0, : shown - skipped]
-            )
-        return session
 
     def step(self) -> list[tuple[int, GenerationResponse]]:
         if not self.has_work:

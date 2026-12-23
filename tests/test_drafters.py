@@ -6,11 +6,16 @@ offers (exo.engine.models.taps), reads the model's passes, and leaves the model'
 alone. tests/test_drafting.py checks the drafts that stand.
 """
 
-from dataclasses import replace
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, cast
+from types import SimpleNamespace
+from typing import Any, Literal, cast
 
 import mlx.core as mx
+import numpy as np
 import pytest
 from mlx import nn
 from mlx.utils import tree_flatten
@@ -18,7 +23,7 @@ from mlx.utils import tree_flatten
 from exo.engine.caches.prefix import KVPrefixCache, make_kv_cache
 from exo.engine.drafters.architecture import DrafterArchitecture
 from exo.engine.drafters.dflash import DFLASH, DFLASH2, DSPARK, DFlashArgs
-from exo.engine.drafters.drafter import Drafter, DraftSession
+from exo.engine.drafters.drafter import DraftBatch, Drafter, DraftPrompt
 from exo.engine.drafters.registry import (
     DRAFTER_ARCHITECTURES,
     UnknownDrafterError,
@@ -51,7 +56,7 @@ from exo.types.common import ModelId
 from exo.types.text_generation import ImageUrl, TextGenerationTaskParams
 from tests.asking import chat_request, completion_request, ok
 from tests.batching import device_tolerance, random_rows
-from tests.server import ExoServer
+from tests.server import ExoServer, free_port
 from tests.test_batching import _alone, _architectures, _greedy
 from tests.tiny import (
     MODEL_VOCABULARY_SIZE,
@@ -132,22 +137,20 @@ def test_an_architectures_taps_are_what_their_names_say(
 
 
 def _prefilled(
-    model: Model, drafter: Drafter, hidden_states: LayerOutputs, prompt: list[int]
-) -> tuple[KVCacheType, DraftSession]:
-    """The request's cache and its drafter's session, as exo's generator makes them: the
-    cache holds the prompt but for its last two tokens, which the session was shown."""
+    model: Model, hidden_states: LayerOutputs, prompt: list[int]
+) -> tuple[KVCacheType, DraftPrompt]:
+    """The request's cache and what its drafter is shown, as exo's generator makes them: the
+    cache holds the prompt but for its last two tokens."""
     cache = make_kv_cache(model)
     hidden_states.record(None)
     mx.eval(model(mx.array([prompt[:-2]]), cache=cache))
     hidden, skipped = hidden_states.recorded()
     assert hidden is not None and skipped == 0
     clamp_rotating_caches(cache)
-    session = drafter.session(0)
-    session.observe(prompt[:-2], hidden[0])
-    return cache, session
+    return cache, DraftPrompt(0, prompt[:-2], hidden[0])
 
 
-def test_a_sequence_drafted_for_gets_its_own_tokens(
+def test_sequences_drafted_for_get_their_own_tokens(
     architecture: Architecture,
     drafter_architecture: DrafterArchitecture,
     tmp_path: Path,
@@ -175,21 +178,26 @@ def test_a_sequence_drafted_for_gets_its_own_tokens(
     drafter, hidden_states = load_drafter(tmp_path / "drafter", model, architecture)
     assert hidden_states is not None
 
-    for prompt, (_, max_tokens), tokens in zip(
-        prompts, REQUESTS, expected, strict=True
-    ):
-        cache, session = _prefilled(model, drafter, hidden_states, prompt)
+    # Each alone, then the two together
+    for together in ([0], [1], [0, 1]):
         batch = DecodeBatch(
             model,
             frozenset(),
-            draft_tokens=drafter.draft_tokens,
+            drafter.batch(),
+            drafter.draft_tokens,
             hidden_states=hidden_states,
         )
-        batch.add(prompt[-2:], cache, _greedy, [], max_tokens, None, session)
-        generated: list[int] = []
+        generated: dict[int, list[int]] = {}
+        for at in together:
+            cache, draft_prompt = _prefilled(model, hidden_states, prompts[at])
+            max_tokens = REQUESTS[at][1]
+            last = prompts[at][-2:]
+            uid = batch.add(last, cache, _greedy, [], max_tokens, None, draft_prompt)
+            generated[uid] = []
         while len(batch):
-            generated += [step.token for step in batch.step(want_top_k=False)]
-        assert generated == tokens, f"prompt of {len(prompt)} tokens"
+            for step in batch.step(want_top_k=False):
+                generated[step.uid].append(step.token)
+        assert list(generated.values()) == [expected[at] for at in together]
 
 
 def _loaded(
@@ -213,49 +221,87 @@ def _hidden(model: Model, hidden_states: LayerOutputs, tokens: list[int]) -> mx.
     return hidden
 
 
+def _drafts_after(drafter: Drafter, prompt: DraftPrompt) -> list[int]:
+    """What it drafts after token 7, for a sequence alone with this prompt"""
+    batch = drafter.batch()
+    batch.add(prompt)
+    [drafts] = batch.draft([7], 4)
+    assert len(drafts) == 4
+    return drafts
+
+
 @pytest.mark.parametrize("kind", [DFLASH, DFLASH2, DSPARK], ids=lambda a: a.name)
-def test_a_session_drafts_the_same_however_it_was_shown_the_tokens(
+def test_a_drafter_drafts_the_same_however_it_was_shown_the_tokens(
     kind: DrafterArchitecture, tmp_path: Path
 ) -> None:
-    """A session shown its tokens a few at a time, drafting in between, drafts what one
-    shown them all at once does: what a layer keeps of the tokens is where they are."""
+    """Rows shown their tokens a few at a time, of passes some of whose tokens are not
+    theirs, beside others that join, leave and take another number of tokens each time, draft
+    what a sequence alone does that was shown them all at once: what a layer keeps of the
+    tokens is where they are, and whose."""
     model, drafter, hidden_states = _loaded(kind, "qwen3", tmp_path)
-    tokens = random_rows(MODEL_VOCABULARY_SIZE, [(40, 0, 0)])[0].tokens
-    hidden = _hidden(model, hidden_states, tokens)
+    shapes = [(40, 0, 0), (33, 0, 0), (21, 0, 0)]
+    sequences = [row.tokens for row in random_rows(MODEL_VOCABULARY_SIZE, shapes)]
+    hidden = [_hidden(model, hidden_states, tokens) for tokens in sequences]
 
-    at_once = drafter.session(0)
-    at_once.observe(tokens, hidden)
-    piecewise = drafter.session(0)
-    for start, end in [(0, 1), (1, 9), (9, 10), (10, 33), (33, 40)]:
-        piecewise.observe(tokens[start:end], hidden[start:end])
-        if end < 40:
-            assert len(piecewise.draft(tokens[end], 4)) == 4
-    assert piecewise.draft(7, 4) == at_once.draft(7, 4)
+    def prompt_of(of: int, end: int) -> DraftPrompt:
+        return DraftPrompt(0, sequences[of][:end], hidden[of][:end] if end else None)
+
+    batch = drafter.batch()
+    # (the sequences in the batch, how many of its tokens each has been shown)
+    rows, at = [0, 1], [1, 9]
+    for of, end in zip(rows, at, strict=True):
+        batch.add(prompt_of(of, end))
+    width = 5
+    for step, counts in enumerate(
+        [[5, 1], [1, 1], [2, 5], [4, 3, 1], [1, 5, 2], [5, 2]]
+    ):
+        if step == 3:
+            # It has been shown nothing yet
+            rows, at = [*rows, 2], [*at, 0]
+            batch.add(prompt_of(2, 0))
+        if step == 5:
+            batch.filter([2, 0])
+            rows, at = [2, 0], [at[2], at[0]]
+        tokens: list[list[int]] = []
+        states: list[mx.array] = []
+        for of, start, count in zip(rows, at, counts, strict=True):
+            own = hidden[of][start : start + count]
+            tokens.append(
+                [*sequences[of][start : start + count], *[3] * (width - count)]
+            )
+            # A refused token leaves hidden states too: others
+            states.append(
+                mx.concatenate([own, mx.ones((width - count, *own.shape[1:]))])
+            )
+        batch.observe(tokens, mx.stack(states), counts)
+        at = [start + count for start, count in zip(at, counts, strict=True)]
+        assert batch.draft([7] * len(rows), 4) == [
+            _drafts_after(drafter, prompt_of(of, end))
+            for of, end in zip(rows, at, strict=True)
+        ], f"step {step}"
 
 
 @pytest.mark.parametrize("kind", [DFLASH2, DSPARK], ids=lambda a: a.name)
-def test_a_session_with_a_window_needs_only_the_tokens_in_it(
+def test_a_drafter_with_a_window_needs_only_the_tokens_in_it(
     kind: DrafterArchitecture, tmp_path: Path
 ) -> None:
-    """A drafter whose layers all slide drafts from the last tokens alone: a session that
-    was not shown the tokens before them drafts the same, and one shown fewer does not."""
+    """A drafter whose layers all slide drafts from the last tokens alone: a sequence that
+    was not shown the tokens before them is drafted the same, and one shown fewer is not."""
     model, drafter, hidden_states = _loaded(kind, "qwen3", tmp_path)
     seen = drafter.history
     assert seen is not None
     tokens = random_rows(MODEL_VOCABULARY_SIZE, [(40, 0, 0)])[0].tokens
     hidden = _hidden(model, hidden_states, tokens)
 
-    whole = drafter.session(0)
-    whole.observe(tokens, hidden)
-    recent = drafter.session(40 - seen)
-    recent.observe(tokens[-seen:], hidden[-seen:])
-    drafts = whole.draft(7, 4)
-    assert drafts == recent.draft(7, 4)
+    def last(count: int) -> list[int]:
+        return _drafts_after(
+            drafter, DraftPrompt(40 - count, tokens[-count:], hidden[-count:])
+        )
+
+    assert last(40) == last(seen)
     # Half of them: one token fewer moves the first position's logits alone, and a tiny
     # drafter's likeliest token can survive that
-    fewer = drafter.session(40 - seen // 2)
-    fewer.observe(tokens[-(seen // 2) :], hidden[-(seen // 2) :])
-    assert drafts != fewer.draft(7, 4)
+    assert last(40) != last(seen // 2)
 
 
 def test_a_checkpoint_that_is_no_drafter_is_refused(tmp_path: Path) -> None:
@@ -278,53 +324,63 @@ def test_a_drafter_made_for_another_model_is_refused(tmp_path: Path) -> None:
         load_drafter(tmp_path / "deeper", model, architecture)
 
 
-class _CheckedSession:
-    """A drafter's session that checks what it is shown: the sequence's own tokens, in
-    order from where it starts, each with the hidden states the model leaves for it."""
+@dataclass
+class _Sequence:
+    """A sequence as a drafter should be told of it: prompt and answer, with the hidden
+    states the model leaves for each token; and how far it has been, and drafted for."""
 
-    def __init__(
-        self, session: DraftSession, start: int, tokens: list[int], hidden: mx.array
-    ) -> None:
-        self.session = session
-        self.start = self.position = start
-        self.tokens = tokens
-        self.hidden = hidden
-        self.drafted = 0
+    tokens: list[int]
+    hidden: mx.array
+    start: int = -1
+    position: int = -1
+    drafted: int = 0
 
-    def observe(self, tokens: list[int], hidden: mx.array | None) -> None:
-        assert hidden is not None
+    def check(self, tokens: list[int], hidden: mx.array) -> None:
         end = self.position + len(tokens)
         assert tokens == self.tokens[self.position : end]
         expected = self.hidden[self.position : end]
         scale = max(mx.abs(expected).max().item(), 1.0)
         assert mx.abs(hidden - expected).max().item() <= device_tolerance() * scale
         self.position = end
-        self.session.observe(tokens, hidden)
-
-    def draft(self, next_token: int, count: int) -> list[int]:
-        assert next_token == self.tokens[self.position]
-        drafts = self.session.draft(next_token, count)
-        self.drafted += len(drafts)
-        return drafts
 
 
 class _Checks:
-    """Sessions of a drafter that check what exo's generator shows them, against the
-    sequence (prompt and answer) and the model's hidden states of it they are told to
-    expect."""
+    """A drafter's batch that checks what exo's generator tells it of the sequences that
+    join, in the order of `expected`."""
 
-    def __init__(self, drafter: Drafter) -> None:
-        self.drafter = drafter
-        self.sessions: list[_CheckedSession] = []
-        self.expected: list[int] = []
-        self.expected_hidden = mx.zeros((0,))
+    def __init__(self, own: DraftBatch, expected: list[_Sequence]) -> None:
+        self.own = own
+        self.joining = list(expected)
+        self.rows: list[_Sequence] = []
 
-    def session(self, start: int) -> DraftSession:
-        checked = _CheckedSession(
-            self.drafter.session(start), start, self.expected, self.expected_hidden
-        )
-        self.sessions.append(checked)
-        return DraftSession(observe=checked.observe, draft=checked.draft)
+    def add(self, prompt: DraftPrompt) -> None:
+        sequence = self.joining.pop(0)
+        sequence.start = sequence.position = prompt.start
+        if prompt.tokens:
+            assert prompt.hidden is not None
+            sequence.check(prompt.tokens, prompt.hidden)
+        self.rows.append(sequence)
+        self.own.add(prompt)
+
+    def filter(self, rows: list[int]) -> None:
+        self.rows = [self.rows[row] for row in rows]
+        self.own.filter(rows)
+
+    def observe(
+        self, tokens: list[list[int]], hidden: mx.array | None, counts: list[int]
+    ) -> None:
+        assert hidden is not None
+        for i, (row, count) in enumerate(zip(self.rows, counts, strict=True)):
+            row.check(tokens[i][:count], hidden[i, :count])
+        self.own.observe(tokens, hidden, counts)
+
+    def draft(self, next_tokens: list[int], count: int) -> list[list[int]]:
+        for row, token in zip(self.rows, next_tokens, strict=True):
+            assert token == row.tokens[row.position]
+        drafts = self.own.draft(next_tokens, count)
+        for row, drafted in zip(self.rows, drafts, strict=True):
+            row.drafted += len(drafted)
+        return drafts
 
 
 @pytest.mark.parametrize("model_type", ["qwen3", "qwen3_5", "gemma4"])
@@ -333,7 +389,7 @@ def test_exos_generator_shows_a_drafter_the_sequence_it_generates(
 ) -> None:
     """Through exo's generator (its prefill, its prefix cache, its decode batch), on models
     whose caches go back by trimming, by a snapshot (qwen3_5's gated delta state) and past
-    a sliding window (gemma4): a request's session is shown its prompt, but for what the
+    a sliding window (gemma4): the drafter is shown a request's prompt, but for what the
     prefix cache held, and then its answer, each token with the hidden states the model leaves for it;
     and the answer is the model's own."""
     model, loaded, hidden_states = _loaded(DFLASH2, model_type, tmp_path)
@@ -347,8 +403,11 @@ def test_exos_generator_shows_a_drafter_the_sequence_it_generates(
     max_tokens = 20
     answers = [_alone(model, prompt, max_tokens) for prompt in (first, second)]
 
-    checks = _Checks(loaded)
-    drafter = replace(loaded, session=checks.session)
+    expected = [
+        _Sequence([*prompt, *answer], _hidden(model, hidden_states, [*prompt, *answer]))
+        for prompt, answer in zip((first, second), answers, strict=True)
+    ]
+    drafter = replace(loaded, batch=lambda: _Checks(loaded.batch(), expected))
     generator = ExoBatchGenerator(
         model=model,
         tokenizer=tokenizer,
@@ -365,9 +424,9 @@ def test_exos_generator_shows_a_drafter_the_sequence_it_generates(
         hidden_states=hidden_states,
         draft_tokens=drafter.draft_tokens,
     )
-    for prompt, answer in zip((first, second), answers, strict=True):
-        checks.expected = [*prompt, *answer]
-        checks.expected_hidden = _hidden(model, hidden_states, checks.expected)
+    for prompt, answer, sequence in zip(
+        (first, second), answers, expected, strict=True
+    ):
         generator.submit(
             TextGenerationTaskParams(
                 model=ModelId("tiny"),
@@ -382,23 +441,23 @@ def test_exos_generator_shows_a_drafter_the_sequence_it_generates(
         while generator.has_work:
             generated += [response.token for _, response in generator.step()]
         assert generated == answer
-        session = checks.sessions[-1]
-        # Every token but the last, which no pass was made over
-        assert session.position == len(prompt) + max_tokens - 1
-        assert session.drafted > 0
+        # Up to its last tokens: a pass is over a token and those drafted after it, and the
+        # answer can end among them or before it
+        assert len(prompt) < sequence.position < len(prompt) + max_tokens
+        assert sequence.drafted > 0
     # The first was shown its prompt from the start. The second from where the prefix
     # cache's copy of the first's stood in for its own: qwen3's cache is trimmed to the
     # shared tokens; the others go back only to a snapshot, and prompts this short have
     # none, so their prefills start over
-    assert checks.sessions[0].start == 0
-    assert checks.sessions[1].start == (50 if model_type == "qwen3" else 0)
+    assert expected[0].start == 0
+    assert expected[1].start == (50 if model_type == "qwen3" else 0)
 
 
 @pytest.mark.parametrize("model_type", ["qwen3_5", "qwen3_5_moe"])
 def test_exos_generator_shows_a_drafter_a_prompt_with_an_image(
     model_type: str, tmp_path: Path
 ) -> None:
-    """A request with an image is drafted for as one without: its session is shown the
+    """A request with an image is drafted for as one without: the drafter is shown the
     prompt, the image's tokens among it, with the hidden states the model leaves for them
     given the image, and then its answer."""
     model, loaded, hidden_states = _loaded(DFLASH2, model_type, tmp_path)
@@ -415,8 +474,6 @@ def test_exos_generator_shows_a_drafter_a_prompt_with_an_image(
     tokens, max_tokens = list(prompt.tokens), 20
     answer = _alone(model, tokens, max_tokens, prompt)
 
-    checks = _Checks(loaded)
-    checks.expected = [*tokens, *answer]
     # In one pass over the prompt, and one over the answer after it
     cache = make_kv_cache(model)
     forward = cast(Any, model)
@@ -428,7 +485,7 @@ def test_exos_generator_shows_a_drafter_a_prompt_with_an_image(
         mx.eval(forward(mx.array([part]), cache=cache, **given))
         parts.append(hidden_states.last()[0])
         mx.eval(parts[-1])
-    checks.expected_hidden = mx.concatenate(parts)
+    expected = _Sequence([*tokens, *answer], mx.concatenate(parts))
 
     tokenizer = load_checkpoint_tokenizer(tmp_path / "model")
     served = identify(
@@ -444,7 +501,7 @@ def test_exos_generator_shows_a_drafter_a_prompt_with_an_image(
         served=replace(served, media=media),
         group=None,
         kv_prefix_cache=KVPrefixCache(None),
-        drafter=replace(loaded, session=checks.session),
+        drafter=replace(loaded, batch=lambda: _Checks(loaded.batch(), [expected])),
         hidden_states=hidden_states,
         draft_tokens=loaded.draft_tokens,
     )
@@ -463,10 +520,62 @@ def test_exos_generator_shows_a_drafter_a_prompt_with_an_image(
     while generator.has_work:
         generated += [response.token for _, response in generator.step()]
     assert generated == answer
-    [session] = checks.sessions
-    assert session.start == 0
-    assert session.position == len(tokens) + max_tokens - 1
-    assert session.drafted > 0
+    assert expected.start == 0
+    assert len(tokens) < expected.position < len(tokens) + max_tokens
+    assert expected.drafted > 0
+
+
+def test_exos_generator_drafts_for_a_scored_completion_and_a_chat_together(
+    tmp_path: Path,
+) -> None:
+    """A completion whose prompt is scored has a prefill of its own, in chunks: the drafter
+    is shown that prompt as any other, and drafts for it beside a request that joins."""
+    model, loaded, hidden_states = _loaded(DFLASH2, "qwen3", tmp_path)
+    tokenizer = load_checkpoint_tokenizer(tmp_path / "model")
+    shapes = [(50, 0, 0), (31, 0, 0)]
+    prompts = [row.tokens for row in random_rows(MODEL_VOCABULARY_SIZE, shapes)]
+    answers = [_alone(model, prompt, 20) for prompt in prompts]
+    expected = [
+        _Sequence([*prompt, *answer], _hidden(model, hidden_states, [*prompt, *answer]))
+        for prompt, answer in zip(prompts, answers, strict=True)
+    ]
+    generator = ExoBatchGenerator(
+        model=model,
+        tokenizer=tokenizer,
+        served=identify(
+            family_for_model_type("qwen3"),
+            model,
+            tokenizer,
+            model_type="qwen3",
+            model_id=ModelId("tiny"),
+        ),
+        group=None,
+        kv_prefix_cache=None,
+        drafter=replace(loaded, batch=lambda: _Checks(loaded.batch(), expected)),
+        hidden_states=hidden_states,
+        draft_tokens=loaded.draft_tokens,
+        scored_prefill_chunk=7,
+    )
+    uids = [
+        generator.submit(
+            TextGenerationTaskParams(
+                model=ModelId("tiny"),
+                input=[],
+                prompt=prompt,
+                max_output_tokens=20,
+                temperature=0.0,
+                prompt_logprobs=scored,
+            ),
+            prompt,
+        )
+        for prompt, scored in zip(prompts, (1, None), strict=True)
+    ]
+    generated: dict[int, list[int]] = {uid: [] for uid in uids}
+    while generator.has_work:
+        for uid, response in generator.step():
+            generated[uid].append(response.token)
+    assert list(generated.values()) == answers
+    assert all(sequence.drafted > 0 for sequence in expected)
 
 
 # The config.json of Inferact/Kimi-K3.1-Pro-DSpark (Hugging Face, read 2026-12-23), less
@@ -553,6 +662,69 @@ def test_kimi_k31_pros_dspark_is_read_as_it_was_published() -> None:
     assert {name: tuple(weight.shape) for name, weight in built.items()} == expected
 
 
+def _on_ranks(ranks: int, sharding: str, directory: Path) -> list[dict[str, Any]]:
+    """What each rank's tests/drafting_rank.py wrote, of the model and drafter in the
+    directory"""
+    hosts = ",".join(f"127.0.0.1:{free_port()}" for _ in range(ranks))
+    outputs = [directory / f"{sharding}-{ranks}-{rank}.npz" for rank in range(ranks)]
+    processes = [
+        subprocess.Popen(  # noqa: S603
+            [
+                *(sys.executable, "-m", "tests.drafting_rank"),
+                *(str(rank), hosts, sharding),
+                *(str(directory / "model"), str(directory / "drafter"), str(output)),
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        for rank, output in enumerate(outputs)
+    ]
+    try:
+        for process in processes:
+            log, _ = process.communicate(timeout=120)
+            assert process.returncode == 0, log
+    finally:
+        for process in processes:
+            process.kill()
+    return [dict(np.load(output)) for output in outputs]
+
+
+@pytest.mark.parametrize("sharding", ["pipeline", "tensor"])
+@pytest.mark.parametrize(
+    ("model_type", "kind"),
+    [("qwen3", DFLASH2), ("qwen3_5", DFLASH2), ("kimi_k31", DSPARK)],
+    ids=lambda value: value if isinstance(value, str) else value.name,
+)
+def test_a_drafter_reads_of_a_split_model_what_it_reads_of_a_whole_one(
+    model_type: str, kind: DrafterArchitecture, sharding: str, tmp_path: Path
+) -> None:
+    """On every rank, the hidden states one rank's layers leave, and rank 0's drafts from
+    them. The model's answer would not tell: it is its own whatever is drafted, and a drafter
+    that reads something else only drafts worse."""
+    architecture = _architecture(model_type)
+    model = _load_model(architecture, tmp_path / "model")
+    write_tiny_drafter(kind, *_shape(model, architecture), tmp_path / "drafter")
+    del model
+    [whole] = _on_ranks(1, sharding, tmp_path)
+    scale = max(float(np.abs(whole["hidden"]).max()), 1.0)
+    assert len(whole["drafts"]) > 0
+    for split in _on_ranks(2, sharding, tmp_path):
+        assert split["hidden"].shape == whole["hidden"].shape
+        difference = float(np.abs(split["hidden"] - whole["hidden"]).max())
+        # A sum of halves rounds otherwise than the whole
+        assert difference <= device_tolerance() * scale
+        assert split["drafts"].tolist() == whole["drafts"].tolist()
+
+
+def test_muse_sparks_split_head_is_not_a_drafters() -> None:
+    taps = _architecture("muse_spark").taps
+    split = SimpleNamespace(sharding_group=object())
+    with pytest.raises(TapRefusedError, match="--sharding pipeline"):
+        taps[HEAD](cast(nn.Module, split))
+
+
+@pytest.mark.parametrize("sharding", ["pipeline", "tensor"])
 @pytest.mark.parametrize(
     ("model_type", "kind"),
     [
@@ -567,14 +739,16 @@ def test_kimi_k31_pros_dspark_is_read_as_it_was_published() -> None:
     ],
     ids=lambda value: value if isinstance(value, str) else value.name,
 )
-def test_two_ranks_by_pipeline_with_a_drafter_give_the_answer_one_does_without(
-    model_type: str, kind: DrafterArchitecture, tmp_path: Path
+def test_two_ranks_with_a_drafter_give_the_answer_one_does_without(
+    model_type: str,
+    kind: DrafterArchitecture,
+    sharding: Literal["pipeline", "tensor"],
+    tmp_path: Path,
 ) -> None:
-    """The model's layers split across two processes on this machine, with a drafter: rank
-    0 drafts and tells the other rank, each rank reads its own layers' hidden states and
-    they are brought together, and the answer is what one rank gives with no drafter. The
-    tiny drafter's weights are random, so nearly every draft is refused: the ranks go
-    back together at every step."""
+    """The model split across two processes on this machine, with a drafter: rank 0 drafts
+    and tells the other rank, and the answer is what one rank gives with no drafter. The
+    tiny drafter's weights are random, so nearly every draft is refused: each rank's caches
+    let go of the same tokens at every step."""
     architecture = _architecture(model_type)
     model = _load_model(architecture, tmp_path / "model")
     write_tiny_drafter(kind, *_shape(model, architecture), tmp_path / "drafter")
@@ -582,45 +756,40 @@ def test_two_ranks_by_pipeline_with_a_drafter_give_the_answer_one_does_without(
     directory = str(tmp_path / "model")
     prompt = random_rows(MODEL_VOCABULARY_SIZE, [(50, 0, 0)])[0].tokens
 
-    def ask(server: ExoServer) -> tuple[dict[str, Any], dict[str, Any]]:
-        return (
-            ok(
-                server.client.post(
-                    "/v1/chat/completions",
-                    json=chat_request(server.model, max_tokens=24),
-                )
-            ),
-            ok(
-                server.client.post(
-                    "/v1/completions",
-                    json=completion_request(
-                        server.model,
-                        prompt,
-                        max_tokens=40,
-                        prompt_logprobs=None,
-                        return_tokens_as_token_ids=True,
-                    ),
-                )
-            ),
+    def chat_on(server: ExoServer) -> dict[str, Any]:
+        body = chat_request(server.model, max_tokens=24)
+        return ok(server.client.post("/v1/chat/completions", json=body))
+
+    def completion_on(server: ExoServer) -> dict[str, Any]:
+        body = completion_request(
+            server.model,
+            prompt,
+            max_tokens=40,
+            prompt_logprobs=None,
+            return_tokens_as_token_ids=True,
         )
+        return ok(server.client.post("/v1/completions", json=body))
 
     with ExoServer(directory) as alone:
-        chat_alone, completion_alone = ask(alone)
+        chat_alone, completion_alone = chat_on(alone), completion_on(alone)
     with ExoServer(
         directory,
         "--drafter",
         str(tmp_path / "drafter"),
         ranks=2,
-        sharding="pipeline",
+        sharding=sharding,
     ) as group:
-        chat, completion = ask(group)
+        # At once: the ranks draft for a batch of them. Once each: a prompt that is asked
+        # again is taken from the prefix cache, which goes wrong on a rank with no
+        # attention layer, as qwen3_5's first has none (tests/tiny_vision.py)
+        with ThreadPoolExecutor() as pool:
+            asked = pool.submit(chat_on, group), pool.submit(completion_on, group)
+            chat, completion = asked[0].result(), asked[1].result()
         log = group.log()
 
     assert chat["choices"][0]["message"] == chat_alone["choices"][0]["message"]
     assert chat["usage"] == chat_alone["usage"]
-    assert completion["choices"][0]["text"] == completion_alone["choices"][0]["text"]
-    assert (
-        completion["choices"][0]["logprobs"]["tokens"]
-        == (completion_alone["choices"][0]["logprobs"]["tokens"])
-    )
+    [choice], [expected] = completion["choices"], completion_alone["choices"]
+    assert choice["text"] == expected["text"]
+    assert choice["logprobs"]["tokens"] == expected["logprobs"]["tokens"]
     assert "Drafting: the model kept" in log

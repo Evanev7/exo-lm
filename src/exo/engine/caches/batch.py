@@ -84,6 +84,13 @@ class BatchKV(BatchKVCache):
         self._fed = keys.shape[2]
         return super().update_and_fetch(keys, values)
 
+    def in_order(self) -> tuple[mx.array, mx.array] | None:
+        """The keys and values, every row's last token's in the last column; None for none"""
+        if self.keys is None:
+            return None
+        keys, values = self.keys_and_values()
+        return keys, values
+
     def keep(self, counts: Sequence[int]) -> None:
         back = refused(counts, self._fed)
         if len(set(back)) == 1:
@@ -130,6 +137,13 @@ class BatchWindow(BatchRotatingKVCache):
             # The pass puts the keys in this order itself.
             self._temporal_order()
         return cast(mx.array, super().make_mask(N, window_size, return_array))
+
+    def in_order(self) -> tuple[mx.array, mx.array] | None:
+        """BatchKV.in_order, of the window: a one-token pass writes round its end"""
+        if self.keys is None or self.values is None:
+            return None
+        self._temporal_order()
+        return self.keys[..., : self._idx, :], self.values[..., : self._idx, :]
 
     def keep(self, counts: Sequence[int]) -> None:
         back = refused(counts, self._fed)
