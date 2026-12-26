@@ -48,7 +48,7 @@ stdenvNoCC.mkDerivation {
     MACOSX_DEPLOYMENT_TARGET=26.0 uv pip install --offline --no-index --no-compile \
       --find-links ${lock-wheels} ${lib.concatMapStringsSep " " (wheel: "--find-links ${wheel}") wheels} \
       --python ${python313.interpreter} --python-platform aarch64-apple-darwin --python-version 3.13 \
-      --target "$site" --constraints constraints.txt exo
+      --target "$site" --constraints constraints.txt exo-lm
 
     # Console scripts name the build's Python; bin/ holds the bundle's own launcher instead.
     rm -rf "$site/bin"

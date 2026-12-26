@@ -43,7 +43,7 @@
         in
         rec {
           exo-wheel = buildWheel {
-            pname = "exo";
+            pname = "exo-lm";
             # Only these reach the build, so an edit elsewhere in the repository rebuilds nothing.
             src = lib.fileset.toSource {
               root = ./.;

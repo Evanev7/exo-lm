@@ -1,5 +1,5 @@
 [project]
-name = "exo"
+name = "exo-lm"
 version = "0.4.0"
 description = "exo-lm: one MLX model's tokens over HTTP"
 readme = "README.md"
@@ -42,6 +42,9 @@ dev = [
 [build-system]
 requires = ["uv_build>=0.8.9,<0.14.0"]
 build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "exo" # not the package's name, exo_lm
 
 [tool.uv]
 required-version = ">=0.8.6"
