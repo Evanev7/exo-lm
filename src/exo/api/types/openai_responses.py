@@ -144,6 +144,13 @@ class Reasoning(BaseModel, frozen=True):
     summary: Literal["auto", "concise", "detailed"] | None = None
 
 
+class ResponsesTextConfig(BaseModel, frozen=True):
+    """What a request says of its reply's text."""
+
+    # Taken so that any but plain text can be refused, not dropped
+    format: dict[str, Any] | None = None
+
+
 class ResponsesRequest(BaseModel, frozen=True):
     """Request body for OpenAI Responses API.
 
@@ -164,6 +171,7 @@ class ResponsesRequest(BaseModel, frozen=True):
     tool_choice: str | dict[str, Any] | None = None
     metadata: dict[str, str] | None = None
     reasoning: Reasoning | None = None
+    text: ResponsesTextConfig | None = None
     # This server keeps no responses: a request that continues one is refused
     previous_response_id: str | None = None
 

@@ -7,7 +7,7 @@ vllm/entrypoints/openai/completion/protocol.py; for the canonical internal task 
 see ``exo.types.text_generation.TextGenerationTaskParams``.
 """
 
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -51,6 +51,8 @@ class CompletionRequest(BaseModel):
     n: int = 1
     echo: bool | None = False
     suffix: str | None = None
+    response_format: dict[str, Any] | None = None
+    logit_bias: dict[str, float] | None = None
     user: str | None = None
 
 

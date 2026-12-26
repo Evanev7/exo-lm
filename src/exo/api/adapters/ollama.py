@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import json
 from collections.abc import AsyncGenerator
+from http import HTTPStatus
 from typing import Any
+
+from fastapi import HTTPException
 
 from exo.api.adapters.media import base64_image, message_content
 from exo.api.collected_response import GenerationFailedError
@@ -91,10 +94,19 @@ def _error_line(chunk: ErrorChunk) -> str:
     return json.dumps({"error": chunk.error_message}) + "\n"
 
 
+def _refuse_format(request: OllamaChatRequest | OllamaGenerateRequest) -> None:
+    if request.format:
+        raise HTTPException(
+            status_code=HTTPStatus.BAD_REQUEST,
+            detail="This server does not constrain a reply's format: format is not supported",
+        )
+
+
 def ollama_request_to_text_generation(
     request: OllamaChatRequest,
 ) -> TextGenerationTaskParams:
     """Convert Ollama chat request to exo's internal text generation format."""
+    _refuse_format(request)
     instructions: str | None = None
     input_messages: list[InputMessage] = []
     chat_template_messages: list[dict[str, Any]] = []
@@ -314,6 +326,7 @@ def ollama_generate_request_to_text_generation(
     request: OllamaGenerateRequest,
 ) -> TextGenerationTaskParams:
     """Convert Ollama generate request to exo's internal text generation format."""
+    _refuse_format(request)
     chat_template_messages: list[dict[str, Any]] = []
     if request.system:
         chat_template_messages.append({"role": "system", "content": request.system})

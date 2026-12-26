@@ -117,6 +117,11 @@ def _strip_volatile_headers(text: str) -> str:
 def claude_request_to_text_generation(
     request: ClaudeMessagesRequest,
 ) -> TextGenerationTaskParams:
+    if request.tool_choice is not None and request.tool_choice.type in ("any", "tool"):
+        raise HTTPException(
+            status_code=HTTPStatus.BAD_REQUEST,
+            detail="This server cannot make the model call a tool: tool_choice must be auto or none",
+        )
     # Handle system message
     instructions: str | None = None
     chat_template_messages: list[dict[str, ChatTemplateValue]] = []

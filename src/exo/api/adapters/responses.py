@@ -193,6 +193,15 @@ def responses_request_to_text_generation(
         raise _refuse(
             "This server keeps no responses: send the whole conversation as input, not previous_response_id"
         )
+    output_format = request.text.format if request.text is not None else None
+    if output_format and output_format.get("type") != "text":
+        raise _refuse(
+            "This server does not constrain a reply's format: text.format must be text"
+        )
+    if request.tool_choice not in (None, "auto", "none"):
+        raise _refuse(
+            "This server cannot make the model call a tool: tool_choice must be auto or none"
+        )
     input_value: list[InputMessage]
     built_chat_template: list[dict[str, Any]] | None = None
     images: list[ImageUrl] = []

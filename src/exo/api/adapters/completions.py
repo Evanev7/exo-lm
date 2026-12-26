@@ -61,6 +61,12 @@ def completion_request_to_text_generation(
         raise _refuse("echo is not supported: ask for prompt_logprobs instead")
     if request.suffix is not None:
         raise _refuse("suffix is not supported")
+    if request.response_format and request.response_format.get("type") != "text":
+        raise _refuse(
+            "This server does not constrain a reply's format: response_format must be text"
+        )
+    if request.logit_bias:
+        raise _refuse("logit_bias is not supported")
     if isinstance(request.prompt, list) and not request.prompt:
         raise _refuse("The prompt has no tokens")
     if request.max_tokens is not None and request.max_tokens < 0:

@@ -41,13 +41,25 @@ from exo.types.text_generation import (
 )
 
 
+def _refuse(detail: str) -> HTTPException:
+    return HTTPException(status_code=HTTPStatus.BAD_REQUEST, detail=detail)
+
+
 def chat_request_to_text_generation(
     request: ChatCompletionRequest,
 ) -> TextGenerationTaskParams:
+    """The request as the engine runs it; raises a 400 for what this server doesn't do."""
     if request.n is not None and request.n > 1:
-        raise HTTPException(
-            status_code=HTTPStatus.BAD_REQUEST,
-            detail="This server makes one choice per request: n must be 1",
+        raise _refuse("This server makes one choice per request: n must be 1")
+    if request.response_format and request.response_format.get("type") != "text":
+        raise _refuse(
+            "This server does not constrain a reply's format: response_format must be text"
+        )
+    if request.logit_bias:
+        raise _refuse("logit_bias is not supported")
+    if request.tool_choice not in (None, "auto", "none"):
+        raise _refuse(
+            "This server cannot make the model call a tool: tool_choice must be auto or none"
         )
     instructions: str | None = None
     input_messages: list[InputMessage] = []
